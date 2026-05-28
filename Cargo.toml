@@ -1,0 +1,68 @@
+[package]
+name = "rustytrace"
+version = "0.1.0"
+edition = "2021"
+description = "Network traffic monitoring and process filtering using WFP - Pure Rust"
+authors = ["NetTrace Development Team"]
+license = "MIT"
+repository = "https://github.com/nettrace/rustytrace"
+readme = "README.md"
+
+[dependencies]
+# Async Runtime
+tokio = { version = "1", features = ["full"] }
+
+# GUI
+eframe = { version = "0.30", features = ["default"] }
+egui = { version = "0.30", features = ["default"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Windows
+windows = { version = "0.58", features = [
+    "Win32_Networking_WinSock",
+    "Win32_Networking_WFP",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_Security",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_SystemServices",
+    "Win32_System_Diagnostics",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+]}
+
+# IPC
+zeromq = { version = "0.4", features = ["tokio"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Utilities
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+
+# Crypto for entropy calculation
+data-encoding = "2"
+
+# Config
+dirs = "5"
+toml = "0.8"
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bin]]
+name = "rustytrace"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1
