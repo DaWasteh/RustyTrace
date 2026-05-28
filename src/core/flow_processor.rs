@@ -1,13 +1,15 @@
 use crate::core::encryption_detector::{calculate_shannon_entropy, detect_encryption_type};
 use crate::core::flow_metrics::{FlowAggregation, FlowMetrics, FlowStatistics, NetworkFlow};
+use crate::types::{EncryptionType, ProtocolType};
+use crate::wfp::flows::FlowData;
+use chrono::Utc;
+
 /// Flow Processor - Network Flow Data Processing Pipeline
 ///
 /// Processes WFP flow data and converts it to NetworkFlow objects.
-/// Provides flow aggregation and statistics calculation.
-use crate::types::{EncryptionType, ProtocolType};
-use chrono::Utc;
+/// Provides flow aggregation by PID, IP, and process name.
 
-/// Raw WFP flow data structure
+/// Raw WFP flow data structure (legacy, kept for compatibility)
 #[derive(Debug, Clone)]
 pub struct WFPFlowData {
     pub flow_id: u64,
@@ -59,7 +61,44 @@ impl FlowProcessor {
         }
     }
 
-    /// Process raw WFP flow data
+    // ---------------------------------------------------------------------------
+    // FlowData (WFP) -> NetworkFlow conversion
+    // ---------------------------------------------------------------------------
+
+    /// Convert a WFP `FlowData` into a `NetworkFlow` and store it.
+    ///
+    /// This is the primary entry point for real-time flow processing.
+    pub fn process_flow_data(&mut self, flow: &FlowData) -> NetworkFlow {
+        let protocol = match flow.protocol.as_str() {
+            "TCP" => ProtocolType::Tcp,
+            "UDP" => ProtocolType::Udp,
+            "ICMP" => ProtocolType::Icmp,
+            _ => ProtocolType::Unknown,
+        };
+
+        let network_flow = NetworkFlow::new(
+            self.flow_counter,
+            &flow.process_name,
+            protocol,
+            &flow.local_ip,
+            flow.local_port,
+            &flow.remote_ip,
+            flow.remote_port,
+        );
+
+        let mut nf = network_flow;
+        nf.process_pid = flow.process_id;
+        nf.direction = flow.direction.clone();
+        nf.timestamp = flow.timestamp;
+
+        self.flows.insert(self.flow_counter, nf.clone());
+        self.statistics.add_flow(&nf);
+        self.flow_counter += 1;
+
+        nf
+    }
+
+    /// Process raw WFP flow data (legacy, uses WFPFlowData)
     pub fn process_wfp_flow(&mut self, wfp_data: &WFPFlowData) -> NetworkFlow {
         let protocol = WFPFlowData::protocol_from_number(wfp_data.protocol);
 
@@ -105,6 +144,158 @@ impl FlowProcessor {
         flow
     }
 
+    // ---------------------------------------------------------------------------
+    // Aggregation
+    // ---------------------------------------------------------------------------
+
+    /// Aggregate flows by process name
+    pub fn aggregate_by_process(&mut self) -> Vec<FlowAggregation> {
+        self.aggregations.clear();
+
+        for flow in self.flows.values() {
+            let key = format!("proc_{}_{}", flow.process_pid, flow.process_name);
+
+            let agg = self.aggregations.entry(key).or_insert_with(|| FlowAggregation {
+                process_name: flow.process_name.clone(),
+                process_path: flow.process_path.clone(),
+                process_pid: flow.process_pid,
+                protocol: flow.protocol,
+                local_ip: flow.local_ip.clone(),
+                local_port: flow.local_port,
+                remote_ip: flow.remote_ip.clone(),
+                remote_port: flow.remote_port,
+                encryption_type: flow.encryption_type,
+                is_encrypted: flow.is_encrypted(),
+                total_bytes_sent: 0,
+                total_bytes_received: 0,
+                total_packets: 0,
+                flow_count: 0,
+                first_seen: None,
+                last_seen: None,
+            });
+
+            agg.total_bytes_sent += flow.metrics.bytes_sent;
+            agg.total_bytes_received += flow.metrics.bytes_received;
+            agg.total_packets += flow.metrics.packet_count;
+            agg.flow_count += 1;
+
+            if agg.first_seen.is_none() || flow.timestamp < agg.first_seen.unwrap() {
+                agg.first_seen = Some(flow.timestamp);
+            }
+            if agg.last_seen.is_none() || flow.timestamp > agg.last_seen.unwrap() {
+                agg.last_seen = Some(flow.timestamp);
+            }
+        }
+
+        let mut result: Vec<FlowAggregation> = self.aggregations.values().cloned().collect();
+        result.sort_by(|a, b| {
+            let total_a = a.total_bytes_sent + a.total_bytes_received;
+            let total_b = b.total_bytes_sent + b.total_bytes_received;
+            total_b.cmp(&total_a)
+        });
+        result
+    }
+
+    /// Aggregate flows by remote IP
+    pub fn aggregate_by_remote_ip(&mut self) -> Vec<FlowAggregation> {
+        self.aggregations.clear();
+
+        for flow in self.flows.values() {
+            let key = format!("ip_{}", flow.remote_ip);
+
+            let agg = self.aggregations.entry(key).or_insert_with(|| FlowAggregation {
+                process_name: "Multiple".to_string(),
+                process_path: String::new(),
+                process_pid: 0,
+                protocol: flow.protocol,
+                local_ip: flow.local_ip.clone(),
+                local_port: flow.local_port,
+                remote_ip: flow.remote_ip.clone(),
+                remote_port: flow.remote_port,
+                encryption_type: flow.encryption_type,
+                is_encrypted: flow.is_encrypted(),
+                total_bytes_sent: 0,
+                total_bytes_received: 0,
+                total_packets: 0,
+                flow_count: 0,
+                first_seen: None,
+                last_seen: None,
+            });
+
+            agg.total_bytes_sent += flow.metrics.bytes_sent;
+            agg.total_bytes_received += flow.metrics.bytes_received;
+            agg.total_packets += flow.metrics.packet_count;
+            agg.flow_count += 1;
+
+            if agg.first_seen.is_none() || flow.timestamp < agg.first_seen.unwrap() {
+                agg.first_seen = Some(flow.timestamp);
+            }
+            if agg.last_seen.is_none() || flow.timestamp > agg.last_seen.unwrap() {
+                agg.last_seen = Some(flow.timestamp);
+            }
+        }
+
+        let mut result: Vec<FlowAggregation> = self.aggregations.values().cloned().collect();
+        result.sort_by(|a, b| {
+            let total_a = a.total_bytes_sent + a.total_bytes_received;
+            let total_b = b.total_bytes_sent + b.total_bytes_received;
+            total_b.cmp(&total_a)
+        });
+        result
+    }
+
+    /// Aggregate flows by PID
+    pub fn aggregate_by_pid(&mut self) -> Vec<FlowAggregation> {
+        self.aggregations.clear();
+
+        for flow in self.flows.values() {
+            let key = format!("pid_{}", flow.process_pid);
+
+            let agg = self.aggregations.entry(key).or_insert_with(|| FlowAggregation {
+                process_name: flow.process_name.clone(),
+                process_path: flow.process_path.clone(),
+                process_pid: flow.process_pid,
+                protocol: flow.protocol,
+                local_ip: flow.local_ip.clone(),
+                local_port: flow.local_port,
+                remote_ip: flow.remote_ip.clone(),
+                remote_port: flow.remote_port,
+                encryption_type: flow.encryption_type,
+                is_encrypted: flow.is_encrypted(),
+                total_bytes_sent: 0,
+                total_bytes_received: 0,
+                total_packets: 0,
+                flow_count: 0,
+                first_seen: None,
+                last_seen: None,
+            });
+
+            agg.total_bytes_sent += flow.metrics.bytes_sent;
+            agg.total_bytes_received += flow.metrics.bytes_received;
+            agg.total_packets += flow.metrics.packet_count;
+            agg.flow_count += 1;
+
+            if agg.first_seen.is_none() || flow.timestamp < agg.first_seen.unwrap() {
+                agg.first_seen = Some(flow.timestamp);
+            }
+            if agg.last_seen.is_none() || flow.timestamp > agg.last_seen.unwrap() {
+                agg.last_seen = Some(flow.timestamp);
+            }
+        }
+
+        let mut result: Vec<FlowAggregation> = self.aggregations.values().cloned().collect();
+        result.sort_by(|a, b| {
+            let total_a = a.total_bytes_sent + a.total_bytes_received;
+            let total_b = b.total_bytes_sent + b.total_bytes_received;
+            total_b.cmp(&total_a)
+        });
+        result
+    }
+
+    // ---------------------------------------------------------------------------
+    // Query
+    // ---------------------------------------------------------------------------
+
     /// Get all flows
     pub fn get_flows(&self) -> Vec<&NetworkFlow> {
         self.flows.values().collect()
@@ -139,7 +330,7 @@ impl Default for FlowProcessor {
     }
 }
 
-// Singleton Pattern - FIX: Uses LazyLock instead of static mut
+// Singleton Pattern - Uses LazyLock instead of static mut
 static FLOW_PROCESSOR_INSTANCE: std::sync::LazyLock<std::sync::Mutex<FlowProcessor>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(FlowProcessor::new()));
 

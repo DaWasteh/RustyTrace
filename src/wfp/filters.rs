@@ -3,7 +3,7 @@
 /// Manages the lifecycle of WFP filters.
 use crate::error::WfpError;
 use crate::types::RuleAction;
-use crate::wfp::backend::WFPBackend;
+use crate::wfp::backend::{FilterInfo, WFPBackend};
 
 /// Filter manager for creating and removing WFP filters
 pub struct FilterManager {
@@ -32,7 +32,7 @@ impl FilterManager {
     }
 
     /// Get all active filters
-    pub fn get_active_filters(&self) -> Vec<crate::wfp::backend::FilterInfo> {
+    pub fn get_active_filters(&self) -> Vec<FilterInfo> {
         self.backend.get_active_filters()
     }
 }

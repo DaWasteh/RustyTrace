@@ -27,6 +27,8 @@ pub struct RustyTraceApp {
 
     // Internal: track last refresh time for periodic updates
     last_refresh_time: std::time::Instant,
+    // Track flow counter to detect new flows
+    last_flow_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +84,7 @@ impl RustyTraceApp {
             refresh_interval: 1.0,
             selected_process: None,
             last_refresh_time: std::time::Instant::now(),
+            last_flow_count: 0,
         }
     }
 
@@ -110,6 +113,31 @@ impl RustyTraceApp {
             procs.len()
         );
         self.processes = procs;
+        // Also refresh the WFP process name cache
+        self.wfp_backend.refresh_process_cache();
+    }
+
+    /// Pull new flows from WFP backend and process them
+    fn refresh_flows(&mut self) {
+        let wfp_flows = self.wfp_backend.get_flows();
+        let current_count = wfp_flows.len() as u64;
+
+        // Only process new flows (avoid re-processing)
+        if current_count > self.last_flow_count {
+            let new_flows = &wfp_flows[self.last_flow_count as usize..];
+            let mut processed = 0;
+
+            for flow in new_flows {
+                self.flow_processor.process_flow_data(flow);
+                processed += 1;
+            }
+
+            self.last_flow_count = current_count;
+            tracing::info!("[UI] Processed {} new flows (total: {})", processed, current_count);
+        }
+
+        // Update the display flows from the processor
+        self.flows = self.flow_processor.get_flows().iter().cloned().collect();
     }
 
     /// Main update loop
@@ -122,6 +150,7 @@ impl RustyTraceApp {
         let elapsed = now.duration_since(self.last_refresh_time).as_secs_f32();
         if elapsed >= self.refresh_interval {
             self.refresh_processes();
+            self.refresh_flows();
             self.last_refresh_time = now;
             // Request repaint so the UI updates after data refresh
             ctx.request_repaint();
@@ -150,6 +179,10 @@ impl RustyTraceApp {
                     }
                     if ui.button("Clear All").clicked() {
                         self.rule_engine.clear_rules();
+                        self.flow_processor.clear();
+                        self.wfp_backend.clear_flows();
+                        self.last_flow_count = 0;
+                        self.flows.clear();
                     }
                 });
                 ui.label(format!("WFP: {}", self.wfp_status));
@@ -169,20 +202,19 @@ impl RustyTraceApp {
                 WFPStatus::NoAdminRights => egui::Color32::LIGHT_BLUE,
             };
             ui.label("WFP Status: ");
-            let mut status_text = self.wfp_status.to_string();
-            if let WFPStatus::Initializing = &self.wfp_status {
-                status_text += " (WFP backend is running but flow capture is not yet active)";
-            }
+            let status_text = self.wfp_status.to_string();
             ui.colored_label(status_color, status_text);
 
             // Debug info - shows raw backend state
             ui.horizontal(|ui| {
                 ui.label("[DEBUG] ");
                 ui.label(format!(
-                    "initialized={} admin={} wfp_avail={}",
+                    "initialized={} admin={} wfp_avail={} flows_captured={} flows_processed={}",
                     self.wfp_backend.is_initialized(),
                     self.wfp_backend.has_admin_rights(),
-                    self.wfp_backend.is_wfp_available()
+                    self.wfp_backend.is_wfp_available(),
+                    self.wfp_backend.flow_count(),
+                    self.flow_processor.flow_count(),
                 ));
             });
             ui.separator();
@@ -191,8 +223,71 @@ impl RustyTraceApp {
                 ui.heading("Network Flows");
                 ui.label(format!("Active flows: {}", self.flows.len()));
                 if self.flows.is_empty() {
-                    ui.label("No flows captured yet. Flow capture requires real WFP engine integration.");
-                    ui.label("The WFP backend is initialized — flows will appear once flow capture is implemented.");
+                    if self.wfp_status == WFPStatus::NoAdminRights {
+                        ui.colored_label(egui::Color32::YELLOW, "No admin rights — running in monitoring stub mode. Flows will appear with administrator privileges.");
+                    } else if self.wfp_status == WFPStatus::Ready {
+                        ui.colored_label(egui::Color32::GREEN, "WFP is active and capturing flows. Network traffic will appear here in real-time.");
+                    } else {
+                        ui.label("Waiting for flows...");
+                    }
+                } else {
+                    // Flow table
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .show(ui, |ui| {
+                            // Column headers
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{:<6}", "ID"));
+                                ui.label(format!("{:<12}", "PID"));
+                                ui.label(format!("{:<20}", "Process"));
+                                ui.label(format!("{:<8}", "Proto"));
+                                ui.label(format!("{:<10}", "Dir"));
+                                ui.label(format!("{:<20}", "Remote"));
+                                ui.label(format!("{:<12}", "Bytes"));
+                            });
+                            ui.separator();
+
+                            // Show most recent flows first (limit to 100)
+                            let display_flows: Vec<_> = self.flows.iter().rev().take(100).collect();
+                            for flow in display_flows {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{:<6}", flow.flow_id));
+                                    ui.label(format!("{:<12}", flow.process_pid));
+                                    let truncated_name = if flow.process_name.len() > 18 {
+                                        format!("{}..", &flow.process_name[..15])
+                                    } else {
+                                        flow.process_name.clone()
+                                    };
+                                    ui.label(format!("{:<20}", truncated_name));
+                                    ui.colored_label(
+                                        match flow.protocol {
+                                            crate::types::ProtocolType::Tcp => egui::Color32::LIGHT_GREEN,
+                                            crate::types::ProtocolType::Udp => egui::Color32::LIGHT_CYAN,
+                                            _ => egui::Color32::LIGHT_YELLOW,
+                                        },
+                                        format!("{:<8}", flow.protocol),
+                                    );
+                                    ui.colored_label(
+                                        if flow.direction == "OUTBOUND" {
+                                            egui::Color32::LIGHT_GREEN
+                                        } else {
+                                            egui::Color32::LIGHT_CYAN
+                                        },
+                                        format!("{:<10}", flow.direction),
+                                    );
+                                    ui.label(format!("{:<20}", format!("{}:{}", flow.remote_ip, flow.remote_port)));
+                                    let total = flow.metrics.bytes_sent + flow.metrics.bytes_received;
+                                    let bytes_str = if total > 1_048_576 {
+                                        format!("{:.1} MB", total as f64 / 1_048_576.0)
+                                    } else if total > 1024 {
+                                        format!("{:.1} KB", total as f64 / 1024.0)
+                                    } else {
+                                        format!("{} B", total)
+                                    };
+                                    ui.label(format!("{:<12}", bytes_str));
+                                });
+                            }
+                        });
                 }
                 ui.separator();
             }
@@ -211,6 +306,13 @@ impl RustyTraceApp {
                                     ui.label(format!("Name: {}", proc.name));
                                     if !proc.path.is_empty() {
                                         ui.label(format!("Path: {}", proc.path));
+                                    }
+                                    // Check if this process has network activity
+                                    let has_activity = self.flows.iter().any(|f| f.process_pid == proc.pid);
+                                    if has_activity {
+                                        ui.colored_label(egui::Color32::GREEN, "●");
+                                    } else {
+                                        ui.colored_label(egui::Color32::DARK_GRAY, "○");
                                     }
                                 });
                             }
