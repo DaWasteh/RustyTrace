@@ -2,7 +2,6 @@
 ///
 /// Provides a unified error type for the application with proper
 /// error chaining and context.
-
 use thiserror::Error;
 
 /// Main application error type

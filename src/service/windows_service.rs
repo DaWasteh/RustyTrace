@@ -3,7 +3,6 @@
 /// Implements the NetTracer++ Windows Service using sc.exe commands.
 ///
 /// FIX: Full implementation using Windows Service Control Manager API.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Service state
@@ -40,7 +39,14 @@ pub fn install_service() -> crate::error::Result<()> {
 
     // Use sc.exe to install the service
     let output = std::process::Command::new("sc.exe")
-        .args(["create", "NetTracer", "binPath=", &format!("\"{}\"", exe_path_str), "start=", "auto"])
+        .args([
+            "create",
+            "NetTracer",
+            "binPath=",
+            &format!("\"{}\"", exe_path_str),
+            "start=",
+            "auto",
+        ])
         .output();
 
     match output {

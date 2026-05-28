@@ -1,10 +1,9 @@
 /// Configuration management for RustyTrace
 ///
 /// Handles loading, saving, and accessing application configuration.
-
-use serde::{Serialize, Deserialize};
-use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// Application configuration
@@ -50,7 +49,7 @@ impl AppConfig {
     }
 
     /// Load configuration from file
-    pub fn load() -> Result<Self, config::ConfigError> {
+    pub fn load() -> Result<Self, ConfigError> {
         let path = Self::config_path();
 
         if path.exists() {
@@ -74,7 +73,8 @@ impl AppConfig {
             fs::create_dir_all(parent)?;
         }
 
-        let content = toml::to_string_pretty(self)?;
+        let content = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
         fs::write(&path, content)?;
         tracing::info!("Configuration saved to {:?}", path);
         Ok(())
@@ -82,9 +82,8 @@ impl AppConfig {
 }
 
 /// Global configuration instance
-pub static APP_CONFIG: LazyLock<AppConfig> = LazyLock::new(|| {
-    AppConfig::load().unwrap_or_default()
-});
+pub static APP_CONFIG: LazyLock<AppConfig> =
+    LazyLock::new(|| AppConfig::load().unwrap_or_default());
 
 /// Configuration error type
 #[derive(thiserror::Error, Debug)]
@@ -93,4 +92,6 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("TOML parse error: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error("TOML serialize error: {0}")]
+    Serialize(#[from] toml::ser::Error),
 }

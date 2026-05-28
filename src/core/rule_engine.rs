@@ -1,3 +1,4 @@
+use crate::types::{current_timestamp_ms, RuleAction};
 /// Rule Engine - Access Control Rules for Process Network Filtering
 ///
 /// Implements priority-based rule matching with TTL support.
@@ -14,11 +15,9 @@
 /// This would check if "notepad.exe" contains "C:\Windows\System32\notepad.exe" -> false
 ///
 /// Correct Rust: `process_path.contains(&self.process_path)`
-
-use serde::{Serialize, Deserialize};
-use std::sync::{Arc, RwLock};
+use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
-use crate::types::{RuleAction, current_timestamp_ms};
+use std::sync::{Arc, RwLock};
 
 /// Access rule for process-based network filtering
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,7 +226,10 @@ mod tests {
             engine.evaluate(r"C:\Windows\System32\notepad.exe"),
             RuleAction::Block
         );
-        assert_eq!(engine.evaluate(r"C:\Windows\System32\calc.exe"), RuleAction::Allow);
+        assert_eq!(
+            engine.evaluate(r"C:\Windows\System32\calc.exe"),
+            RuleAction::Allow
+        );
     }
 
     #[test]

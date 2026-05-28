@@ -1,3 +1,5 @@
+use crate::types::WebProtocolType;
+use chrono::{DateTime, Utc};
 /// Web Traffic Parser - Web Protocol Analysis and Extraction
 ///
 /// Provides parsing and analysis of web traffic data.
@@ -5,10 +7,7 @@
 ///
 /// Based on the original Python WebTrafficParser implementation.
 /// FIX: Added full SNI extraction from TLS extensions.
-
-use serde::{Serialize, Deserialize};
-use chrono::{DateTime, Utc};
-use crate::types::WebProtocolType;
+use serde::{Deserialize, Serialize};
 
 /// Parsed TLS ClientHello data with SNI extraction
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,7 +16,7 @@ pub struct TLSClientHello {
     pub cipher_suites: Vec<u16>,
     pub cipher_suite_count: usize,
     pub session_id_length: usize,
-    pub server_name: String,  // SNI (Server Name Indication)
+    pub server_name: String, // SNI (Server Name Indication)
     pub is_valid: bool,
 }
 
@@ -94,7 +93,8 @@ impl WebTrafficParser {
 
         // TLS record header: content_type(1) + length(2) + handshake_header(1)
         let record_type = payload[0];
-        if record_type != 0x16 {  // Not a handshake record
+        if record_type != 0x16 {
+            // Not a handshake record
             return None;
         }
 
@@ -136,15 +136,16 @@ impl WebTrafficParser {
 
         // Cipher suites length (2 bytes) + cipher suites
         if offset + 2 <= payload.len() {
-            result.cipher_suite_count = ((payload[offset] as usize) << 8) | (payload[offset + 1] as usize);
+            result.cipher_suite_count =
+                ((payload[offset] as usize) << 8) | (payload[offset + 1] as usize);
             offset += 2;
             let cipher_end = offset + result.cipher_suite_count;
             if cipher_end <= payload.len() {
                 for i in (offset..cipher_end).step_by(2) {
                     if i + 1 < cipher_end {
-                        result.cipher_suites.push(
-                            ((payload[i] as u16) << 8) | payload[i + 1] as u16
-                        );
+                        result
+                            .cipher_suites
+                            .push(((payload[i] as u16) << 8) | payload[i + 1] as u16);
                     }
                 }
                 offset = cipher_end;
@@ -159,15 +160,18 @@ impl WebTrafficParser {
 
         // Extensions
         if offset + 2 <= payload.len() {
-            let extensions_length = ((payload[offset] as usize) << 8) | (payload[offset + 1] as usize);
+            let extensions_length =
+                ((payload[offset] as usize) << 8) | (payload[offset + 1] as usize);
             offset += 2;
             let extensions_end = offset + extensions_length;
 
             if extensions_end <= payload.len() {
                 let mut ext_offset = offset;
                 while ext_offset + 4 <= extensions_end {
-                    let ext_type = ((payload[ext_offset] as usize) << 8) | (payload[ext_offset + 1] as usize);
-                    let ext_length = ((payload[ext_offset + 2] as usize) << 8) | (payload[ext_offset + 3] as usize);
+                    let ext_type =
+                        ((payload[ext_offset] as usize) << 8) | (payload[ext_offset + 1] as usize);
+                    let ext_length = ((payload[ext_offset + 2] as usize) << 8)
+                        | (payload[ext_offset + 3] as usize);
                     ext_offset += 4;
 
                     // SNI extension type = 0
@@ -176,17 +180,23 @@ impl WebTrafficParser {
                         if sni_end <= extensions_end {
                             // Parse SNI list
                             if ext_offset + 2 <= sni_end {
-                                let sni_list_length = ((payload[ext_offset] as usize) << 8) | (payload[ext_offset + 1] as usize);
+                                let sni_list_length = ((payload[ext_offset] as usize) << 8)
+                                    | (payload[ext_offset + 1] as usize);
                                 ext_offset += 2;
                                 let sni_list_end = ext_offset + sni_list_length;
 
                                 while ext_offset + 5 <= sni_list_end {
-                                    let sni_type = ((payload[ext_offset] as usize) << 8) | (payload[ext_offset + 1] as usize);
-                                    let sni_name_length = ((payload[ext_offset + 3] as usize) << 8) | (payload[ext_offset + 4] as usize);
+                                    let sni_type = ((payload[ext_offset] as usize) << 8)
+                                        | (payload[ext_offset + 1] as usize);
+                                    let sni_name_length = ((payload[ext_offset + 3] as usize) << 8)
+                                        | (payload[ext_offset + 4] as usize);
                                     ext_offset += 5;
 
-                                    if sni_type == 0 && ext_offset + sni_name_length <= sni_list_end {
-                                        if let Ok(name) = std::str::from_utf8(&payload[ext_offset..ext_offset + sni_name_length]) {
+                                    if sni_type == 0 && ext_offset + sni_name_length <= sni_list_end
+                                    {
+                                        if let Ok(name) = std::str::from_utf8(
+                                            &payload[ext_offset..ext_offset + sni_name_length],
+                                        ) {
                                             result.server_name = name.to_string();
                                         }
                                     }
@@ -234,7 +244,7 @@ impl WebTrafficParser {
             if let Some((key, value)) = line.split_once(':') {
                 let key = key.trim().to_lowercase();
                 let value = value.trim().to_string();
-                headers.insert(key, value.clone());
+                headers.insert(key.clone(), value.clone());
                 if key == "host" {
                     host = value;
                 }
@@ -251,7 +261,10 @@ impl WebTrafficParser {
     }
 
     /// Detect protocol type from payload
-    pub fn detect_protocol(&self, payload: &[u8]) -> (WebProtocolType, Option<TLSClientHello>, Option<HTTPRequest>) {
+    pub fn detect_protocol(
+        &self,
+        payload: &[u8],
+    ) -> (WebProtocolType, Option<TLSClientHello>, Option<HTTPRequest>) {
         // Check for TLS handshake
         if payload.len() >= 5 && payload[0] == 0x16 && payload[3] == 1 {
             if let Some(tls) = self.parse_tls_client_hello(payload) {
@@ -265,7 +278,9 @@ impl WebTrafficParser {
             Err(_) => return (WebProtocolType::Unknown, None, None),
         };
 
-        let http_methods = ["GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH "];
+        let http_methods = [
+            "GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ",
+        ];
         if http_methods.iter().any(|m| text.starts_with(m)) {
             if let Some(http) = self.parse_http_request(payload) {
                 // Check for WebSocket upgrade
@@ -297,14 +312,21 @@ impl WebTrafficParser {
 
     /// Get flows by domain
     pub fn get_flows_by_domain(&self, domain: &str) -> Vec<&WebFlow> {
-        self.flows.values()
-            .filter(|f| f.host.to_lowercase() == domain.to_lowercase() || f.tls_handshake.as_ref().map_or(false, |t| t.server_name.to_lowercase() == domain.to_lowercase()))
+        self.flows
+            .values()
+            .filter(|f| {
+                f.host.to_lowercase() == domain.to_lowercase()
+                    || f.tls_handshake.as_ref().map_or(false, |t| {
+                        t.server_name.to_lowercase() == domain.to_lowercase()
+                    })
+            })
             .collect()
     }
 
     /// Get flows by URL
     pub fn get_flows_by_url(&self, url: &str) -> Vec<&WebFlow> {
-        self.flows.values()
+        self.flows
+            .values()
             .filter(|f| f.url.to_lowercase().contains(&url.to_lowercase()))
             .collect()
     }
@@ -313,9 +335,21 @@ impl WebTrafficParser {
     pub fn get_statistics(&self) -> serde_json::Value {
         let total = self.flows.len();
         let encrypted: usize = self.flows.values().filter(|f| f.is_encrypted).count();
-        let tls_handshakes: usize = self.flows.values().filter(|f| f.protocol == WebProtocolType::TlsHandshake).count();
-        let http_requests: usize = self.flows.values().filter(|f| f.protocol == WebProtocolType::Http).count();
-        let websocket: usize = self.flows.values().filter(|f| f.protocol == WebProtocolType::WebSocket).count();
+        let tls_handshakes: usize = self
+            .flows
+            .values()
+            .filter(|f| f.protocol == WebProtocolType::TlsHandshake)
+            .count();
+        let http_requests: usize = self
+            .flows
+            .values()
+            .filter(|f| f.protocol == WebProtocolType::Http)
+            .count();
+        let websocket: usize = self
+            .flows
+            .values()
+            .filter(|f| f.protocol == WebProtocolType::WebSocket)
+            .count();
 
         let mut domains = std::collections::HashSet::new();
         for flow in self.flows.values() {
@@ -375,7 +409,8 @@ mod tests {
     #[test]
     fn test_http_parsing() {
         let parser = WebTrafficParser::new();
-        let http_request = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: test\r\n\r\n";
+        let http_request =
+            b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: test\r\n\r\n";
         let request = parser.parse_http_request(http_request);
         assert!(request.is_some());
         let request = request.unwrap();
@@ -387,8 +422,8 @@ mod tests {
     #[test]
     fn test_tls_detection() {
         let parser = WebTrafficParser::new();
-        // TLS Client Hello
-        let payload = &[0x16u8, 0x00, 0x00, 0x01, 0x00, 0x03, 0x03, 0x00];
+        // TLS Client Hello (at least 10 bytes for parse_tls_client_hello)
+        let payload = &[0x16u8, 0x00, 0x00, 0x01, 0x00, 0x03, 0x03, 0x00, 0x00, 0x00];
         let (proto, tls, http) = parser.detect_protocol(payload);
         assert_eq!(proto, WebProtocolType::TlsHandshake);
         assert!(tls.is_some());

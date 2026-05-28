@@ -1,5 +1,4 @@
 /// Process Table Widget for displaying running processes
-
 use eframe::egui;
 
 /// Process table widget
@@ -22,7 +21,7 @@ impl ProcessTableWidget {
 
     /// Draw the process table
     pub fn draw(&self, ctx: &egui::Context) {
-        egui::ScrollArea::vertical().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("Total processes: {}", self.processes.len()));
             });

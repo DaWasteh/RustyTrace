@@ -1,13 +1,12 @@
+use crate::types::{EncryptionType, ProtocolType};
+use chrono::{DateTime, Utc};
 /// Flow Metrics - Network Flow Data Model
 ///
 /// Represents network flow metrics for monitoring and analysis.
 /// Uses structs with serde for type safety and serialization.
 ///
 /// Based on the original Python NetworkFlow and FlowMetrics dataclasses.
-
-use serde::{Serialize, Deserialize};
-use chrono::{DateTime, Utc};
-use crate::types::{ProtocolType, EncryptionType};
+use serde::{Deserialize, Serialize};
 
 /// Network flow metrics
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,8 +126,15 @@ pub struct NetworkFlow {
 
 impl NetworkFlow {
     /// Create a new NetworkFlow
-    pub fn new(flow_id: u64, process_name: &str, protocol: ProtocolType,
-               local_ip: &str, local_port: u16, remote_ip: &str, remote_port: u16) -> Self {
+    pub fn new(
+        flow_id: u64,
+        process_name: &str,
+        protocol: ProtocolType,
+        local_ip: &str,
+        local_port: u16,
+        remote_ip: &str,
+        remote_port: u16,
+    ) -> Self {
         Self {
             flow_id,
             process_name: process_name.to_string(),
@@ -192,8 +198,14 @@ impl FlowStatistics {
         self.total_bytes_received += flow.metrics.bytes_received;
         self.total_packets += flow.metrics.packet_count;
 
-        *self.protocol_counts.entry(flow.protocol.to_string()).or_insert(0) += 1;
-        *self.encryption_counts.entry(flow.encryption_type.to_string()).or_insert(0) += 1;
+        *self
+            .protocol_counts
+            .entry(flow.protocol.to_string())
+            .or_insert(0) += 1;
+        *self
+            .encryption_counts
+            .entry(flow.encryption_type.to_string())
+            .or_insert(0) += 1;
 
         if self.first_seen.is_none() || flow.timestamp < self.first_seen.unwrap() {
             self.first_seen = Some(flow.timestamp);
@@ -208,7 +220,9 @@ impl FlowStatistics {
         if self.total_flows == 0 {
             return 0.0;
         }
-        let encrypted: u64 = self.encryption_counts.iter()
+        let encrypted: u64 = self
+            .encryption_counts
+            .iter()
             .filter(|(enc, _)| *enc != "NONE" && *enc != "UNKNOWN")
             .map(|(_, count)| count)
             .sum();
@@ -290,7 +304,15 @@ mod tests {
     #[test]
     fn test_flow_statistics_add_flow() {
         let mut stats = FlowStatistics::default();
-        let flow = NetworkFlow::new(0, "test", ProtocolType::Tcp, "127.0.0.1", 80, "192.168.1.1", 443);
+        let flow = NetworkFlow::new(
+            0,
+            "test",
+            ProtocolType::Tcp,
+            "127.0.0.1",
+            80,
+            "192.168.1.1",
+            443,
+        );
         stats.add_flow(&flow);
         assert_eq!(stats.total_flows, 1);
     }

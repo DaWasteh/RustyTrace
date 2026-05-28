@@ -7,8 +7,7 @@
 /// - Rule removal
 /// - Empty ruleset behavior
 /// - TTL (stub - rules never expire in MVP)
-
-use rustytrace::core::{RuleEngine, AccessRule};
+use rustytrace::core::{AccessRule, RuleEngine};
 use rustytrace::RuleAction;
 
 // ── Basic Matching ───────────────────────────────────────────────────
@@ -176,14 +175,8 @@ fn test_case_sensitive_matching() {
     engine.add_rule(AccessRule::new(1, "Notepad.exe", RuleAction::Block));
 
     // Rust string matching is case-sensitive
-    assert_eq!(
-        engine.evaluate("notepad.exe"),
-        RuleAction::Allow
-    );
-    assert_eq!(
-        engine.evaluate("Notepad.exe"),
-        RuleAction::Block
-    );
+    assert_eq!(engine.evaluate("notepad.exe"), RuleAction::Allow);
+    assert_eq!(engine.evaluate("Notepad.exe"), RuleAction::Block);
 }
 
 #[test]

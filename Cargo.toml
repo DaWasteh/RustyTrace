@@ -21,9 +21,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Windows
-windows = { version = "0.58", features = [
+windows = { version = "0.60", features = [
     "Win32_Networking_WinSock",
-    "Win32_Networking_WFP",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_Debug",
     "Win32_Security",
@@ -40,7 +39,7 @@ zeromq = { version = "0.4", features = ["tokio"] }
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
 
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }

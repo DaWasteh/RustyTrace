@@ -1,11 +1,10 @@
+use crate::core::encryption_detector::{calculate_shannon_entropy, detect_encryption_type};
+use crate::core::flow_metrics::{FlowAggregation, FlowMetrics, FlowStatistics, NetworkFlow};
 /// Flow Processor - Network Flow Data Processing Pipeline
 ///
 /// Processes WFP flow data and converts it to NetworkFlow objects.
 /// Provides flow aggregation and statistics calculation.
-
-use crate::types::{ProtocolType, EncryptionType};
-use crate::core::flow_metrics::{NetworkFlow, FlowMetrics, FlowStatistics, FlowAggregation};
-use crate::core::encryption_detector::{calculate_shannon_entropy, detect_encryption_type};
+use crate::types::{EncryptionType, ProtocolType};
 use chrono::Utc;
 
 /// Raw WFP flow data structure
@@ -91,7 +90,11 @@ impl FlowProcessor {
     }
 
     /// Process flow with payload for encryption detection
-    pub fn process_wfp_flow_with_payload(&mut self, wfp_data: &WFPFlowData, payload: &[u8]) -> NetworkFlow {
+    pub fn process_wfp_flow_with_payload(
+        &mut self,
+        wfp_data: &WFPFlowData,
+        payload: &[u8],
+    ) -> NetworkFlow {
         let entropy = calculate_shannon_entropy(payload);
         let encryption_type = detect_encryption_type(payload, entropy);
 

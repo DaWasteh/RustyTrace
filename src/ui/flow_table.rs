@@ -1,5 +1,4 @@
 /// Flow Table Widget for displaying network flows
-
 use eframe::egui;
 
 /// Flow table widget
@@ -22,7 +21,7 @@ impl FlowTableWidget {
 
     /// Draw the flow table
     pub fn draw(&self, ctx: &egui::Context) {
-        egui::ScrollArea::vertical().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("Total flows: {}", self.flows.len()));
             });

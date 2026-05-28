@@ -1,9 +1,8 @@
+use chrono::{DateTime, Utc};
 /// Flow Tracking for WFP Backend
 ///
 /// Tracks active network flows.
-
 use std::collections::HashMap;
-use chrono::{DateTime, Utc};
 
 /// Tracked flow metadata
 #[derive(Debug, Clone)]

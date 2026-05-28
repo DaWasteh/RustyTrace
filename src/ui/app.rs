@@ -1,8 +1,7 @@
-/// Main Application State for egui
-
-use eframe::egui;
-use crate::core::{RuleEngine, FlowProcessor, ProcessInfo};
+use crate::core::{FlowProcessor, ProcessInfo, RuleEngine};
 use crate::wfp::WFPBackend;
+/// Main Application State for egui
+use eframe::egui;
 
 /// Main application state
 pub struct RustyTraceApp {
@@ -25,6 +24,9 @@ pub struct RustyTraceApp {
     // UI controls
     refresh_interval: f32,
     selected_process: Option<u32>,
+
+    // Internal: track last refresh time for periodic updates
+    last_refresh_time: std::time::Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -49,14 +51,22 @@ impl std::fmt::Display for WFPStatus {
 impl RustyTraceApp {
     /// Create a new application instance
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        if let Some(visuals) = &cc.egui_ctx.style() {
-            cc.egui_ctx.set_visuals(egui::Visuals::light());
-        }
+        cc.egui_ctx.set_visuals(egui::Visuals::light());
 
         tracing::info!("RustyTraceApp created");
 
         let mut wfp = WFPBackend::new().unwrap_or_default();
-        let _ = wfp.initialize();
+        match wfp.initialize() {
+            Ok(_) => tracing::info!("[UI] WFP backend initialized successfully"),
+            Err(e) => tracing::error!("[UI] WFP backend init failed: {}", e),
+        }
+
+        tracing::info!(
+            "[UI] Initial WFP state: initialized={}, admin={}, wfp_available={}",
+            wfp.is_initialized(),
+            wfp.has_admin_rights(),
+            wfp.is_wfp_available()
+        );
 
         Self {
             show_flow_table: true,
@@ -71,13 +81,20 @@ impl RustyTraceApp {
             wfp_backend: wfp,
             refresh_interval: 1.0,
             selected_process: None,
+            last_refresh_time: std::time::Instant::now(),
         }
     }
 
     /// Update WFP status
     fn update_wfp_status(&mut self) {
-        if self.wfp_backend.is_initialized() {
-            if self.wfp_backend.has_admin_rights() {
+        let initialized = self.wfp_backend.is_initialized();
+        let has_admin = self.wfp_backend.has_admin_rights();
+        tracing::debug!(
+            "[UI] WFP status check: initialized={}, has_admin={}, current={:?}",
+            initialized, has_admin, self.wfp_status
+        );
+        if initialized {
+            if has_admin {
                 self.wfp_status = WFPStatus::Ready;
             } else {
                 self.wfp_status = WFPStatus::NoAdminRights;
@@ -87,11 +104,29 @@ impl RustyTraceApp {
 
     /// Refresh process list
     fn refresh_processes(&mut self) {
-        self.processes = crate::core::enumerate_processes();
+        let procs = crate::core::enumerate_processes();
+        tracing::info!(
+            "[UI] Refreshed processes: {} processes found",
+            procs.len()
+        );
+        self.processes = procs;
     }
 
     /// Main update loop
     fn update_ui(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Update WFP status every frame (cheap check)
+        self.update_wfp_status();
+
+        // Periodic refresh based on refresh_interval
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(self.last_refresh_time).as_secs_f32();
+        if elapsed >= self.refresh_interval {
+            self.refresh_processes();
+            self.last_refresh_time = now;
+            // Request repaint so the UI updates after data refresh
+            ctx.request_repaint();
+        }
+
         // Menu bar
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -126,20 +161,69 @@ impl RustyTraceApp {
             ui.heading("RustyTrace Network Monitor");
             ui.separator();
 
+            // WFP status indicator with color
+            let status_color = match &self.wfp_status {
+                WFPStatus::Initializing => egui::Color32::YELLOW,
+                WFPStatus::Ready => egui::Color32::GREEN,
+                WFPStatus::Error(_) => egui::Color32::RED,
+                WFPStatus::NoAdminRights => egui::Color32::LIGHT_BLUE,
+            };
+            ui.label("WFP Status: ");
+            let mut status_text = self.wfp_status.to_string();
+            if let WFPStatus::Initializing = &self.wfp_status {
+                status_text += " (WFP backend is running but flow capture is not yet active)";
+            }
+            ui.colored_label(status_color, status_text);
+
+            // Debug info - shows raw backend state
+            ui.horizontal(|ui| {
+                ui.label("[DEBUG] ");
+                ui.label(format!(
+                    "initialized={} admin={} wfp_avail={}",
+                    self.wfp_backend.is_initialized(),
+                    self.wfp_backend.has_admin_rights(),
+                    self.wfp_backend.is_wfp_available()
+                ));
+            });
+            ui.separator();
+
             if self.show_flow_table {
                 ui.heading("Network Flows");
                 ui.label(format!("Active flows: {}", self.flows.len()));
+                if self.flows.is_empty() {
+                    ui.label("No flows captured yet. Flow capture requires real WFP engine integration.");
+                    ui.label("The WFP backend is initialized — flows will appear once flow capture is implemented.");
+                }
                 ui.separator();
             }
 
             if self.show_process_table {
                 ui.heading("Processes");
                 ui.label(format!("Running processes: {}", self.processes.len()));
+                if !self.processes.is_empty() {
+                    // Show a scrollable list of processes
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .show(ui, |ui| {
+                            for proc in &self.processes {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("PID: {}", proc.pid));
+                                    ui.label(format!("Name: {}", proc.name));
+                                    if !proc.path.is_empty() {
+                                        ui.label(format!("Path: {}", proc.path));
+                                    }
+                                });
+                            }
+                        });
+                } else {
+                    ui.label("No processes found.");
+                }
                 ui.separator();
             }
 
             if self.show_web_traffic {
                 ui.heading("Web Traffic");
+                ui.label("Web traffic capture not yet implemented.");
             }
         });
 
@@ -149,7 +233,10 @@ impl RustyTraceApp {
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.heading("Settings");
-                    ui.add(egui::Slider::new(&mut self.refresh_interval, 0.1..=5.0).text("Refresh (s)"));
+                    ui.add(
+                        egui::Slider::new(&mut self.refresh_interval, 0.1..=5.0)
+                            .text("Refresh (s)"),
+                    );
                     if ui.button("Save").clicked() {
                         // TODO: Save settings
                     }

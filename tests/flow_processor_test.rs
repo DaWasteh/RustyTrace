@@ -6,50 +6,34 @@
 /// - Encryption detection via entropy
 /// - Statistics tracking
 /// - Flow retrieval
-
 use rustytrace::core::{FlowProcessor, WFPFlowData};
-use rustytrace::types::{ProtocolType, EncryptionType};
+use rustytrace::types::{EncryptionType, ProtocolType};
 
 // ── WFPFlowData Protocol Mapping ─────────────────────────────────────
 
 #[test]
 fn test_protocol_tcp() {
-    assert_eq!(
-        WFPFlowData::protocol_from_number(6),
-        ProtocolType::Tcp
-    );
+    assert_eq!(WFPFlowData::protocol_from_number(6), ProtocolType::Tcp);
 }
 
 #[test]
 fn test_protocol_udp() {
-    assert_eq!(
-        WFPFlowData::protocol_from_number(17),
-        ProtocolType::Udp
-    );
+    assert_eq!(WFPFlowData::protocol_from_number(17), ProtocolType::Udp);
 }
 
 #[test]
 fn test_protocol_icmp() {
-    assert_eq!(
-        WFPFlowData::protocol_from_number(1),
-        ProtocolType::Icmp
-    );
+    assert_eq!(WFPFlowData::protocol_from_number(1), ProtocolType::Icmp);
 }
 
 #[test]
 fn test_protocol_icmpv6() {
-    assert_eq!(
-        WFPFlowData::protocol_from_number(58),
-        ProtocolType::IcmpV6
-    );
+    assert_eq!(WFPFlowData::protocol_from_number(58), ProtocolType::IcmpV6);
 }
 
 #[test]
 fn test_protocol_unknown() {
-    assert_eq!(
-        WFPFlowData::protocol_from_number(99),
-        ProtocolType::Unknown
-    );
+    assert_eq!(WFPFlowData::protocol_from_number(99), ProtocolType::Unknown);
 }
 
 // ── Flow Processing ──────────────────────────────────────────────────
@@ -165,7 +149,7 @@ fn test_low_entropy_not_encrypted() {
 #[test]
 fn test_high_entropy_detected_as_encrypted() {
     // Random-looking data has high entropy
-    let data: Vec<u8> = (0..256).cycle().take(1000).collect();
+    let data: Vec<u8> = (0..=255).cycle().take(1000).collect();
     let entropy = rustytrace::core::calculate_shannon_entropy(&data);
     assert!(entropy > 7.0, "Random data should have high entropy");
 
@@ -180,7 +164,7 @@ fn test_tls_handshake_detection() {
         0x16, // Content type: Handshake
         0x03, 0x03, // Version: TLS 1.2
         0x00, 0xdc, // Length
-        // ... rest of ClientHello omitted
+              // ... rest of ClientHello omitted
     ];
 
     let entropy = rustytrace::core::calculate_shannon_entropy(&tls_hello);

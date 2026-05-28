@@ -2,7 +2,6 @@
 ///
 /// Connects the EventBus with the WFP backend and UI.
 /// Provides centralized architecture for asynchronous event broadcasting.
-
 use crate::core::EventBus;
 use crate::types::RuleAction;
 
@@ -54,7 +53,7 @@ impl ManagedEvent {
 pub struct EventManager {
     event_bus: EventBus,
     initialized: bool,
-    event_counts: std::collections::HashMap<String, u64>,
+    event_counts: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl EventManager {
@@ -62,7 +61,7 @@ impl EventManager {
         Self {
             event_bus: EventBus::new(),
             initialized: false,
-            event_counts: std::collections::HashMap::new(),
+            event_counts: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -80,7 +79,10 @@ impl EventManager {
         if !self.initialized {
             return;
         }
-        *self.event_counts.entry(event.type_.clone()).or_insert(0) += 1;
+        {
+            let mut counts = self.event_counts.lock().unwrap();
+            *counts.entry(event.type_.clone()).or_insert(0) += 1;
+        }
         let ipc_event = crate::core::IPCEvent::new(&event.type_, &event.message);
         self.event_bus.publish(&ipc_event);
     }
@@ -157,8 +159,8 @@ impl EventManager {
     }
 
     /// Get event counts
-    pub fn get_event_counts(&self) -> &std::collections::HashMap<String, u64> {
-        &self.event_counts
+    pub fn get_event_counts(&self) -> std::collections::HashMap<String, u64> {
+        self.event_counts.lock().unwrap().clone()
     }
 }
 
@@ -171,12 +173,11 @@ impl Default for EventManager {
 }
 
 // Singleton Pattern - FIX: Uses LazyLock instead of static mut
-static EVENT_MANAGER_INSTANCE: std::sync::LazyLock<EventManager> =
-    std::sync::LazyLock::new(|| {
-        let mut manager = EventManager::new();
-        manager.initialize();
-        manager
-    });
+static EVENT_MANAGER_INSTANCE: std::sync::LazyLock<EventManager> = std::sync::LazyLock::new(|| {
+    let mut manager = EventManager::new();
+    manager.initialize();
+    manager
+});
 
 /// Get the singleton EventManager instance
 pub fn get_event_manager() -> &'static EventManager {
@@ -185,5 +186,5 @@ pub fn get_event_manager() -> &'static EventManager {
 
 /// Clear the singleton EventManager instance (for testing)
 pub fn clear_event_manager() {
-    EVENT_MANAGER_INSTANCE.shutdown();
+    // Singleton lives for program lifetime; shutdown is a no-op for static
 }

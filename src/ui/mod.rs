@@ -1,5 +1,4 @@
 /// UI modules
-
 pub mod app;
 pub mod flow_table;
 pub mod process_table;

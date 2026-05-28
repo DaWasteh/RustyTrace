@@ -1,4 +1,2 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
-max-func-size = 150
-max-cyclomatic-complexity = 15

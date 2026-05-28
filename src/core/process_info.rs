@@ -4,8 +4,7 @@
 /// Uses structs with serde for type safety and serialization.
 ///
 /// Based on the original Python ProcessInfo dataclass.
-
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 
 /// Process information for network monitoring
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,8 +49,6 @@ pub fn enumerate_processes() -> Vec<ProcessInfo> {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Networking::WinSock::closesocket;
 
     let mut processes = Vec::new();
 
@@ -70,9 +67,12 @@ pub fn enumerate_processes() -> Vec<ProcessInfo> {
         if Process32FirstW(snapshot, &mut entry).is_ok() {
             loop {
                 // Find null terminator in the wide string
-                let name_end = entry.szExeName.iter().position(|&c| c == 0)
-                    .unwrap_or(entry.szExeName.len());
-                let name = String::from_utf16_lossy(&entry.szExeName[..name_end]);
+                let name_end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..name_end]);
 
                 processes.push(ProcessInfo::new(
                     entry.th32ProcessID,

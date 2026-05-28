@@ -1,3 +1,5 @@
+use crate::types::current_timestamp_ms;
+use std::sync::LazyLock;
 /// EventBus - Thread-safe Event Broadcasting System
 ///
 /// Implements a singleton-based event bus for inter-component communication.
@@ -6,10 +8,7 @@
 ///
 /// Based on the original Python EventBus implementation but adapted for Rust.
 /// FIX: Uses LazyLock instead of static mut for thread-safe singleton.
-
 use std::sync::{Arc, RwLock};
-use std::sync::LazyLock;
-use crate::types::current_timestamp_ms;
 
 /// Event types for IPC communication
 pub struct EventType;
@@ -135,21 +134,24 @@ pub fn clear_event_bus() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn test_event_bus_subscribe_publish() {
         let bus = EventBus::new();
-        let mut received = false;
+        let received = Arc::new(AtomicBool::new(false));
+        let received_clone = received.clone();
 
-        bus.subscribe(Box::new(|event: &IPCEvent| {
-            received = true;
+        bus.subscribe(Box::new(move |event: &IPCEvent| {
+            received_clone.store(true, Ordering::SeqCst);
             assert_eq!(event.type_, EventType::FLOW_UPDATE);
         }));
 
         let event = IPCEvent::new(EventType::FLOW_UPDATE, "test");
         bus.publish(&event);
 
-        assert!(received);
+        assert!(received.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -168,17 +170,18 @@ mod tests {
     #[test]
     fn test_event_bus_multiple_handlers() {
         let bus = EventBus::new();
-        let mut count = 0;
+        let count = Arc::new(AtomicUsize::new(0));
 
         for _ in 0..5 {
+            let count_clone = count.clone();
             bus.subscribe(Box::new(move |_event: &IPCEvent| {
-                count += 1;
+                count_clone.fetch_add(1, Ordering::SeqCst);
             }));
         }
 
         let event = IPCEvent::new(EventType::FLOW_UPDATE, "test");
         bus.publish(&event);
 
-        assert_eq!(count, 5);
+        assert_eq!(count.load(Ordering::SeqCst), 5);
     }
 }

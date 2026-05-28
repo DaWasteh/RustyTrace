@@ -6,40 +6,49 @@
 /// - Multiple concurrent handlers
 /// - Event type constants
 /// - Timestamp generation
-
-use rustytrace::core::{EventBus, IPCEvent, EventType};
+use rustytrace::core::{EventBus, EventType, IPCEvent};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 // ── Subscribe / Publish ──────────────────────────────────────────────
 
 #[test]
 fn test_subscribe_and_publish() {
     let bus = EventBus::new();
-    let mut received = false;
+    let received = Arc::new(AtomicBool::new(false));
+    let received_clone = received.clone();
 
-    bus.subscribe(Box::new(|event: &IPCEvent| {
-        received = true;
+    bus.subscribe(Box::new(move |event: &IPCEvent| {
+        received_clone.store(true, Ordering::SeqCst);
         assert_eq!(event.type_, EventType::FLOW_UPDATE);
     }));
 
     let event = IPCEvent::new(EventType::FLOW_UPDATE, "test message");
     bus.publish(&event);
 
-    assert!(received, "Handler should have been called");
+    assert!(
+        received.load(Ordering::SeqCst),
+        "Handler should have been called"
+    );
 }
 
 #[test]
 fn test_event_contains_timestamp() {
     let bus = EventBus::new();
-    let mut captured_ts: Option<u64> = None;
+    let captured_ts = Arc::new(std::sync::Mutex::new(None::<u64>));
+    let ts_clone = captured_ts.clone();
 
-    bus.subscribe(Box::new(|event: &IPCEvent| {
-        captured_ts = Some(event.timestamp_ms);
+    bus.subscribe(Box::new(move |event: &IPCEvent| {
+        *ts_clone.lock().unwrap() = Some(event.timestamp_ms);
     }));
 
     let event = IPCEvent::new(EventType::PROCESS_ADDED, "chrome.exe");
     bus.publish(&event);
 
-    let ts = captured_ts.expect("Timestamp should be set");
+    let ts = captured_ts
+        .lock()
+        .unwrap()
+        .expect("Timestamp should be set");
     assert!(ts > 0, "Timestamp should be positive");
 }
 
@@ -48,19 +57,27 @@ fn test_event_contains_timestamp() {
 #[test]
 fn test_unsubscribe_removes_handler() {
     let bus = EventBus::new();
-    let mut call_count = 0;
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_clone = call_count.clone();
 
-    let handler = Box::new(move |_event: &IPCEvent| {
-        call_count += 1;
-    });
+    bus.subscribe(Box::new(move |_event: &IPCEvent| {
+        call_count_clone.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert_eq!(bus.handler_count(), 1);
 
-    bus.subscribe(handler.clone());
-    bus.unsubscribe(|h| std::ptr::eq(h.as_ref() as *const _, handler.as_ref() as *const _));
+    // Remove the handler - predicate returns true to remove it
+    bus.unsubscribe(|_| true);
+    assert_eq!(bus.handler_count(), 0);
 
-    let event = IPCEvent::new(EventType::FLOW_UPDATE, "should not reach handler");
+    // Publish should not call any handler
+    let event = IPCEvent::new(EventType::FLOW_UPDATE, "test");
     bus.publish(&event);
 
-    assert_eq!(call_count, 0, "Handler should have been removed");
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        0,
+        "Handler should have been removed"
+    );
 }
 
 // ── Panic Safety ─────────────────────────────────────────────────────
@@ -75,16 +92,20 @@ fn test_handler_panic_does_not_crash_bus() {
     }));
 
     // Register a second handler that should still be called
-    let mut second_called = false;
-    bus.subscribe(Box::new(|_event: &IPCEvent| {
-        second_called = true;
+    let second_called = Arc::new(AtomicBool::new(false));
+    let second_clone = second_called.clone();
+    bus.subscribe(Box::new(move |_event: &IPCEvent| {
+        second_clone.store(true, Ordering::SeqCst);
     }));
 
     // Publishing should not propagate the panic
     let event = IPCEvent::new(EventType::ERROR_GENERAL, "test error");
     bus.publish(&event);
 
-    assert!(second_called, "Second handler should still be called after first panics");
+    assert!(
+        second_called.load(Ordering::SeqCst),
+        "Second handler should still be called after first panics"
+    );
 }
 
 #[test]
@@ -107,30 +128,37 @@ fn test_multiple_panic_handlers() {
 #[test]
 fn test_multiple_handlers_all_called() {
     let bus = EventBus::new();
-    let mut counts = vec![0usize; 5];
+    let counts: Vec<Arc<AtomicUsize>> = (0..5).map(|_| Arc::new(AtomicUsize::new(0))).collect();
 
-    for (i, count) in counts.iter_mut().enumerate() {
+    for (i, count) in counts.iter().enumerate() {
         let idx = i;
+        let count_clone = count.clone();
         bus.subscribe(Box::new(move |_event: &IPCEvent| {
-            counts[idx] += 1;
+            count_clone.fetch_add(1, Ordering::SeqCst);
         }));
     }
 
     let event = IPCEvent::new(EventType::FLOW_UPDATE, "broadcast");
     bus.publish(&event);
 
-    for count in &counts {
-        assert_eq!(*count, 1, "Each handler should be called exactly once");
+    for (i, count) in counts.iter().enumerate() {
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "Handler {} should be called exactly once",
+            i
+        );
     }
 }
 
 #[test]
 fn test_clear_removes_all_handlers() {
     let bus = EventBus::new();
-    let mut called = false;
+    let called = Arc::new(AtomicBool::new(false));
+    let called_clone = called.clone();
 
-    bus.subscribe(Box::new(|_event: &IPCEvent| {
-        called = true;
+    bus.subscribe(Box::new(move |_event: &IPCEvent| {
+        called_clone.store(true, Ordering::SeqCst);
     }));
 
     bus.clear();
@@ -138,7 +166,10 @@ fn test_clear_removes_all_handlers() {
     let event = IPCEvent::new(EventType::FLOW_UPDATE, "after clear");
     bus.publish(&event);
 
-    assert!(!called, "No handlers should be called after clear");
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "No handlers should be called after clear"
+    );
 }
 
 // ── Event Type Constants ─────────────────────────────────────────────
@@ -161,10 +192,10 @@ fn test_handler_count() {
     let bus = EventBus::new();
     assert_eq!(bus.handler_count(), 0);
 
-    bus.subscribe(Box::new(|_event: &IPCEvent {}));
+    bus.subscribe(Box::new(|_event: &IPCEvent| {}));
     assert_eq!(bus.handler_count(), 1);
 
-    bus.subscribe(Box::new(|_event: &IPCEvent {}));
+    bus.subscribe(Box::new(|_event: &IPCEvent| {}));
     assert_eq!(bus.handler_count(), 2);
 
     bus.clear();

@@ -1,8 +1,8 @@
 /// ZeroMQ IPC Client - Client-side for IPC Communication
 ///
 /// Receives events from the ZMQ Server and distributes them to subscribers.
-
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Flow Update Event from server
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,7 +34,7 @@ pub struct RuleUpdateEvent {
 /// ZeroMQ Client for IPC communication
 pub struct ZMQClient {
     address: String,
-    running: std::sync::AtomicBool,
+    running: AtomicBool,
 }
 
 impl ZMQClient {
@@ -42,7 +42,7 @@ impl ZMQClient {
     pub fn new(address: &str) -> Self {
         Self {
             address: address.to_string(),
-            running: std::sync::AtomicBool::new(false),
+            running: AtomicBool::new(false),
         }
     }
 
@@ -60,21 +60,19 @@ impl ZMQClient {
 
     /// Start receiving loop
     pub fn start_receive_loop(&self) {
-        self.running.store(true, std::sync::Ordering::SeqCst);
+        self.running.store(true, Ordering::SeqCst);
         tracing::info!("[ZMQ-Client] Receive loop started");
     }
 
     /// Stop receiving loop
     pub fn stop_receive_loop(&self) {
-        self.running.store(false, std::sync::Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
     }
 }
 
 // Singleton Pattern - FIX: Uses LazyLock instead of static mut
-static ZMQ_CLIENT_INSTANCE: std::sync::LazyLock<ZMQClient> = std::sync::LazyLock::new(|| {
-    let config = crate::config::APP_CONFIG.clone();
-    ZMQClient::new(&config.ipc_address)
-});
+static ZMQ_CLIENT_INSTANCE: std::sync::LazyLock<ZMQClient> =
+    std::sync::LazyLock::new(|| ZMQClient::new("tcp://localhost:5555"));
 
 /// Get the singleton ZMQClient instance
 pub fn get_zmq_client() -> &'static ZMQClient {

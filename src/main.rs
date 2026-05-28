@@ -8,20 +8,19 @@
 ///     cargo run -- --service       # Run as Windows Service
 ///     cargo run -- --install-svc   # Install Windows Service
 ///     cargo run -- --uninstall-svc # Uninstall Windows Service
-
 use std::env;
 
 mod config;
-mod error;
-mod types;
 mod core;
+mod error;
 mod ipc;
-mod wfp;
-mod ui;
 mod service;
+mod types;
+mod ui;
+mod wfp;
 
-use tracing::{info, error, warn};
-use tracing_subscriber::{fmt::Layer, EnvFilter};
+use tracing::{error, info};
+use tracing_subscriber::{fmt::Layer, prelude::__tracing_subscriber_SubscriberExt, EnvFilter};
 
 /// Application entry point
 fn main() -> error::Result<()> {
@@ -57,7 +56,10 @@ fn main() -> error::Result<()> {
             _ => {
                 error!("Unknown argument: {}", args[1]);
                 print_usage();
-                return Err(error::AppError::CliError(format!("Unknown argument: {}", args[1])));
+                return Err(error::AppError::CliError(format!(
+                    "Unknown argument: {}",
+                    args[1]
+                )));
             }
         }
     }

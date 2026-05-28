@@ -1,7 +1,6 @@
 /// Filter Management for WFP Backend
 ///
 /// Manages the lifecycle of WFP filters.
-
 use crate::error::WfpError;
 use crate::types::RuleAction;
 use crate::wfp::backend::WFPBackend;

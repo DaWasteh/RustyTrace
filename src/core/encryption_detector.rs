@@ -4,7 +4,6 @@
 /// Uses entropy analysis and protocol signatures.
 ///
 /// Based on the original Python EncryptionDetector implementation.
-
 use crate::types::EncryptionType;
 
 /// Result of encryption analysis
@@ -121,9 +120,11 @@ impl EntropyAnalyzer {
             return serde_json::json!({"insufficient_data": true});
         }
         let avg_entropy: f64 = chunk_entropies.iter().sum::<f64>() / chunk_entropies.len() as f64;
-        let variance: f64 = chunk_entropies.iter()
+        let variance: f64 = chunk_entropies
+            .iter()
             .map(|e| (e - avg_entropy) * (e - avg_entropy))
-            .sum::<f64>() / chunk_entropies.len() as f64;
+            .sum::<f64>()
+            / chunk_entropies.len() as f64;
         serde_json::json!({
             "average_entropy": avg_entropy,
             "entropy_variance": variance,
@@ -144,25 +145,26 @@ pub fn calculate_shannon_entropy(data: &[u8]) -> f64 {
 
 /// Detect encryption type from payload data
 ///
-/// Uses entropy analysis and protocol signature matching.
+/// Uses protocol signature matching first, then entropy as fallback.
 pub fn detect_encryption_type(payload: &[u8], entropy: f64) -> EncryptionType {
     if payload.is_empty() {
         return EncryptionType::None;
     }
-    // High entropy (> 7.0) typically indicates encryption
+    // Check for specific protocol signatures first (regardless of entropy)
+    // TLS Client Hello: content_type=0x16, version starts with 0x03
+    if payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
+        return EncryptionType::Tls;
+    }
+    // SSH banner
+    if payload.len() >= 7 && &payload[..7] == b"SSH-2.0" {
+        return EncryptionType::Ssh;
+    }
+    // WireGuard magic bytes
+    if payload.len() >= 4 && &payload[..4] == b"\x17\x2b\x8c\x8e" {
+        return EncryptionType::Wireguard;
+    }
+    // High entropy (> 7.0) without specific signature indicates generic encryption
     if entropy > 7.0 {
-        // Check for TLS handshake patterns
-        if payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
-            return EncryptionType::Tls;
-        }
-        // Check for SSH banner
-        if payload.len() >= 7 && &payload[..7] == b"SSH-2.0" {
-            return EncryptionType::Ssh;
-        }
-        // Check for WireGuard magic bytes
-        if payload.len() >= 4 && &payload[..4] == b"\x17\x2b\x8c\x8e" {
-            return EncryptionType::Wireguard;
-        }
         return EncryptionType::Encrypted;
     }
     EncryptionType::None
@@ -203,19 +205,19 @@ impl EncryptionDetector {
         let mut max_confidence = 0.0;
         let mut encryption_type = EncryptionType::None;
 
-        let entropy = self.entropy_analyzer.calculate_shannon_entropy(payload);
+        let entropy = EntropyAnalyzer::calculate_shannon_entropy(payload);
         indicators.push(format!("Entropy: {:.2}", entropy));
 
         // Check TLS
-        if let (true, msg) = self.tls_analyzer.analyze_tls_client_hello(payload) {
-            indicators.push(msg.clone());
+        if let (true, msg) = TLSHandshakeAnalyzer::analyze_tls_client_hello(payload) {
+            indicators.push(msg);
             max_confidence = 0.9;
             encryption_type = EncryptionType::Tls;
         }
 
         // Check SSH
-        if let (true, msg) = self.ssh_analyzer.analyze_ssh_banner(payload) {
-            indicators.push(msg.clone());
+        if let (true, msg) = SSHBannerAnalyzer::analyze_ssh_banner(payload) {
+            indicators.push(msg);
             if 0.95 > max_confidence {
                 max_confidence = 0.95;
                 encryption_type = EncryptionType::Ssh;
@@ -223,8 +225,8 @@ impl EncryptionDetector {
         }
 
         // Check WireGuard
-        if let (true, msg) = self.wg_analyzer.analyze_wireguard_magic(payload) {
-            indicators.push(msg.clone());
+        if let (true, msg) = WireGuardAnalyzer::analyze_wireguard_magic(payload) {
+            indicators.push(msg);
             if 0.95 > max_confidence {
                 max_confidence = 0.95;
                 encryption_type = EncryptionType::Wireguard;
