@@ -389,9 +389,8 @@ impl FlowTableWidget {
         scroll_area.show(ui, |ui| {
             let cursor_x = header_rect.min.x;
             let mut row_y = header_rect.max.y;
-            let total_rows = display_flows.len().min(self.max_rows);
 
-            for (row_idx, flow) in display_flows.iter().enumerate().take(self.max_rows) {
+            for flow in display_flows.iter().take(self.max_rows) {
                 let is_selected = self.selected_flow_id == Some(flow.flow_id);
                 let row_y_start = row_y;
                 let row_rect = egui::Rect::from_min_size(

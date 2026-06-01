@@ -10,15 +10,7 @@
 ///     cargo run -- --uninstall-svc # Uninstall Windows Service
 use std::env;
 
-mod config;
-mod core;
-mod error;
-mod ipc;
-mod service;
-mod types;
-mod ui;
-mod wfp;
-
+use rustytrace::{error, service, ui};
 use tracing::{error, info};
 use tracing_subscriber::{fmt::Layer, prelude::__tracing_subscriber_SubscriberExt, EnvFilter};
 

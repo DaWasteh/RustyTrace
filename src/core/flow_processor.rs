@@ -1,9 +1,8 @@
 use crate::core::encryption_detector::{calculate_shannon_entropy, detect_encryption_type};
-use crate::core::flow_metrics::{FlowAggregation, FlowMetrics, FlowStatistics, NetworkFlow};
+use crate::core::flow_metrics::{FlowAggregation, FlowStatistics, NetworkFlow};
 use crate::core::web_traffic_parser::{self, WebFlow};
 use crate::types::{EncryptionType, ProtocolType, WebProtocolType};
 use crate::wfp::flows::FlowData;
-use chrono::Utc;
 
 /// Flow Processor - Network Flow Data Processing Pipeline
 ///

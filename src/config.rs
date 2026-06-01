@@ -3,7 +3,7 @@
 /// Handles loading, saving, and accessing application configuration.
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 /// Application configuration

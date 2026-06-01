@@ -125,7 +125,7 @@ impl RuleDialogState {
 pub fn draw_rule_dialog(
     ctx: &egui::Context,
     state: &mut RuleDialogState,
-    on_save: impl FnOnce(&str, RuleAction, RuleDirection, bool, u64),
+    _on_save: impl FnOnce(&str, RuleAction, RuleDirection, bool, u64),
 ) {
     if !state.open {
         return;

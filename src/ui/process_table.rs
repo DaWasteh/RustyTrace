@@ -271,7 +271,7 @@ impl ProcessTableWidget {
         ui.separator();
 
         // ── Header ────────────────────────────────────────────────────────
-        let (header_rect, header_resp) =
+        let (header_rect, _header_resp) =
             ui.allocate_exact_size(egui::vec2(available, header_h), egui::Sense::hover());
 
         let mut cx = header_rect.min.x;

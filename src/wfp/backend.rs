@@ -1,3 +1,6 @@
+#![allow(dead_code)]
+#![allow(non_snake_case)]
+
 /// WFP Backend - Windows Filtering Platform Backend
 ///
 /// NOTE: The windows 0.60 crate has a significantly different WFP API.

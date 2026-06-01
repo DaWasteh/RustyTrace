@@ -1,7 +1,7 @@
 /// Rule Table - Display and manage access rules
 /// Phase 6: Bidirectional sync with FlowTable and WebTraffic
 use crate::core::AccessRule;
-use crate::types::{RuleAction, RuleDirection};
+use crate::types::RuleAction;
 use eframe::egui;
 
 /// State for the rule table widget
@@ -209,6 +209,16 @@ impl RuleTableWidget {
                 self.toggle_sort(RuleSortColumn::RuleId);
             }
             if ui
+                .button(if self.sort_column == RuleSortColumn::ProcessPath {
+                    "↑ Path"
+                } else {
+                    "Path"
+                })
+                .clicked()
+            {
+                self.toggle_sort(RuleSortColumn::ProcessPath);
+            }
+            if ui
                 .button(if self.sort_column == RuleSortColumn::Action {
                     "↑ Action"
                 } else {
@@ -217,6 +227,16 @@ impl RuleTableWidget {
                 .clicked()
             {
                 self.toggle_sort(RuleSortColumn::Action);
+            }
+            if ui
+                .button(if self.sort_column == RuleSortColumn::Direction {
+                    "↑ Direction"
+                } else {
+                    "Direction"
+                })
+                .clicked()
+            {
+                self.toggle_sort(RuleSortColumn::Direction);
             }
 
             ui.separator();
@@ -285,14 +305,7 @@ impl RuleTableWidget {
             .show(ui, |ui| {
                 // Header row
                 ui.horizontal(|ui| {
-                    ui.strong("ID");
-                    ui.strong("Status");
-                    ui.strong("Process Path");
-                    ui.strong("Action");
-                    ui.strong("Direction");
-                    ui.strong("TTL");
-                    ui.strong("");
-                    ui.strong("");
+                    self.draw_header_row(ui);
                 });
                 ui.separator();
 
@@ -404,6 +417,9 @@ impl RuleTableWidget {
                 }
                 if let Some((rule_id, was_selected, ref process_path)) = click_result {
                     self.selected_rule_id = if was_selected { None } else { Some(rule_id) };
+                    if let Some(ref mut callback) = self.on_flow_selected {
+                        callback(None);
+                    }
 
                     // Phase 6: Bidirectional sync — set PID filter for matching process
                     if !was_selected {
@@ -442,13 +458,13 @@ impl RuleTableWidget {
     }
 
     fn draw_header_row(&self, ui: &mut egui::Ui) {
-        ui.label("ID");
-        ui.label("Status");
-        ui.label("Process Path");
-        ui.label("Action");
-        ui.label("Direction");
-        ui.label("TTL");
-        ui.label("Actions");
+        ui.strong("ID");
+        ui.strong("Status");
+        ui.strong("Process Path");
+        ui.strong("Action");
+        ui.strong("Direction");
+        ui.strong("TTL");
+        ui.strong("Actions");
     }
 
     fn get_filtered_rules(&self) -> Vec<&AccessRule> {

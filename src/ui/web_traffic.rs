@@ -291,7 +291,7 @@ impl WebTrafficWidget {
         let mut click_result: Option<(u64, Option<u32>)> = None;
 
         for flow in &filtered {
-            let is_selected = selected_flow_id == Some(flow.flow_id);
+            let _is_selected = selected_flow_id == Some(flow.flow_id);
 
             // Domain / SNI
             let domain = if !flow.host.is_empty() {

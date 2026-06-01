@@ -130,8 +130,7 @@ fn test_multiple_handlers_all_called() {
     let bus = EventBus::new();
     let counts: Vec<Arc<AtomicUsize>> = (0..5).map(|_| Arc::new(AtomicUsize::new(0))).collect();
 
-    for (i, count) in counts.iter().enumerate() {
-        let idx = i;
+    for count in &counts {
         let count_clone = count.clone();
         bus.subscribe(Box::new(move |_event: &IPCEvent| {
             count_clone.fetch_add(1, Ordering::SeqCst);

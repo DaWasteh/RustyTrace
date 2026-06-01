@@ -172,21 +172,11 @@ pub fn detect_encryption_type(payload: &[u8], entropy: f64) -> EncryptionType {
 
 /// Main encryption detection class
 /// Combines TLS, SSH, WireGuard, and entropy-based detection.
-pub struct EncryptionDetector {
-    tls_analyzer: TLSHandshakeAnalyzer,
-    ssh_analyzer: SSHBannerAnalyzer,
-    wg_analyzer: WireGuardAnalyzer,
-    entropy_analyzer: EntropyAnalyzer,
-}
+pub struct EncryptionDetector;
 
 impl EncryptionDetector {
     pub fn new() -> Self {
-        Self {
-            tls_analyzer: TLSHandshakeAnalyzer,
-            ssh_analyzer: SSHBannerAnalyzer,
-            wg_analyzer: WireGuardAnalyzer,
-            entropy_analyzer: EntropyAnalyzer,
-        }
+        Self
     }
 
     /// Perform full encryption analysis

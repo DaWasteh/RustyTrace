@@ -5,7 +5,7 @@
 use crate::core::AccessRule;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 /// Stored rules file name
