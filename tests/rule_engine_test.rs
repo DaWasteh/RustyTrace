@@ -15,7 +15,7 @@ use rustytrace::RuleAction;
 #[test]
 fn test_block_rule_matches_full_path() {
     let engine = RuleEngine::new();
-    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block));
+    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block), None);
 
     assert_eq!(
         engine.evaluate(r"C:\Windows\System32\notepad.exe"),
@@ -26,7 +26,7 @@ fn test_block_rule_matches_full_path() {
 #[test]
 fn test_block_rule_matches_substring() {
     let engine = RuleEngine::new();
-    engine.add_rule(AccessRule::new(1, "chrome", RuleAction::Block));
+    engine.add_rule(AccessRule::new(1, "chrome", RuleAction::Block), None);
 
     assert_eq!(
         engine.evaluate(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
@@ -37,7 +37,7 @@ fn test_block_rule_matches_substring() {
 #[test]
 fn test_no_match_returns_default_allow() {
     let engine = RuleEngine::new();
-    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block));
+    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block), None);
 
     // calc.exe is not blocked
     assert_eq!(
@@ -59,9 +59,9 @@ fn test_lower_rule_id_has_higher_priority() {
     let engine = RuleEngine::new();
 
     // Add allow rule first (higher ID = lower priority)
-    engine.add_rule(AccessRule::new(2, "chrome.exe", RuleAction::Allow));
+    engine.add_rule(AccessRule::new(2, "chrome.exe", RuleAction::Allow), None);
     // Add block rule second (lower ID = higher priority)
-    engine.add_rule(AccessRule::new(1, "chrome.exe", RuleAction::Block));
+    engine.add_rule(AccessRule::new(1, "chrome.exe", RuleAction::Block), None);
 
     assert_eq!(engine.evaluate("chrome.exe"), RuleAction::Block);
 }
@@ -69,8 +69,8 @@ fn test_lower_rule_id_has_higher_priority() {
 #[test]
 fn test_multiple_rules_different_processes() {
     let engine = RuleEngine::new();
-    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block));
-    engine.add_rule(AccessRule::new(2, "chrome.exe", RuleAction::Allow));
+    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block), None);
+    engine.add_rule(AccessRule::new(2, "chrome.exe", RuleAction::Allow), None);
 
     assert_eq!(
         engine.evaluate(r"C:\Windows\System32\notepad.exe"),
@@ -87,7 +87,7 @@ fn test_multiple_rules_different_processes() {
 #[test]
 fn test_remove_rule() {
     let engine = RuleEngine::new();
-    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block));
+    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block), None);
 
     // Rule is active
     assert_eq!(
@@ -118,8 +118,8 @@ fn test_remove_nonexistent_rule_does_not_panic() {
 #[test]
 fn test_clear_rules() {
     let engine = RuleEngine::new();
-    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block));
-    engine.add_rule(AccessRule::new(2, "chrome.exe", RuleAction::Block));
+    engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block), None);
+    engine.add_rule(AccessRule::new(2, "chrome.exe", RuleAction::Block), None);
 
     assert_eq!(engine.get_rules().len(), 2);
 
@@ -144,18 +144,19 @@ fn test_rule_default_ttl() {
 }
 
 #[test]
-fn test_temporary_rule_not_expired_in_mvp() {
+fn test_temporary_rule_expires_after_ttl() {
     let rule = AccessRule {
         rule_id: 1,
         process_path: "test.exe".to_string(),
         action: RuleAction::Block,
+        direction: Default::default(),
+        enabled: true,
         temporary: true,
         ttl_seconds: 60,
         created_at: 0, // Old timestamp
     };
 
-    // MVP: rules never expire
-    assert!(!rule.is_expired(), "MVP should not expire rules");
+    assert!(rule.is_expired(), "Temporary rules should expire after TTL");
 }
 
 // ── Edge Cases ───────────────────────────────────────────────────────
@@ -163,7 +164,7 @@ fn test_temporary_rule_not_expired_in_mvp() {
 #[test]
 fn test_empty_process_path_does_not_match() {
     let engine = RuleEngine::new();
-    engine.add_rule(AccessRule::new(1, "", RuleAction::Block));
+    engine.add_rule(AccessRule::new(1, "", RuleAction::Block), None);
 
     // Empty process_path should not match anything
     assert_eq!(engine.evaluate("anything.exe"), RuleAction::Allow);
@@ -172,7 +173,7 @@ fn test_empty_process_path_does_not_match() {
 #[test]
 fn test_case_sensitive_matching() {
     let engine = RuleEngine::new();
-    engine.add_rule(AccessRule::new(1, "Notepad.exe", RuleAction::Block));
+    engine.add_rule(AccessRule::new(1, "Notepad.exe", RuleAction::Block), None);
 
     // Rust string matching is case-sensitive
     assert_eq!(engine.evaluate("notepad.exe"), RuleAction::Allow);
@@ -182,7 +183,7 @@ fn test_case_sensitive_matching() {
 #[test]
 fn test_get_rules_returns_copy() {
     let engine = RuleEngine::new();
-    engine.add_rule(AccessRule::new(1, "test.exe", RuleAction::Block));
+    engine.add_rule(AccessRule::new(1, "test.exe", RuleAction::Block), None);
 
     let rules = engine.get_rules();
     assert_eq!(rules.len(), 1);

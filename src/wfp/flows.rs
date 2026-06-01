@@ -1,7 +1,6 @@
 /// Flow Tracking for WFP Backend
 ///
 /// Tracks active network flows captured from WFP callouts.
-
 use chrono::{DateTime, Utc};
 
 /// Captured flow data from WFP callout callback
@@ -13,6 +12,8 @@ pub struct FlowData {
     pub process_id: u32,
     /// Process name (resolved from PID)
     pub process_name: String,
+    /// Process executable path
+    pub process_path: String,
     /// Direction: "INBOUND" or "OUTBOUND"
     pub direction: String,
     /// Protocol: "TCP", "UDP", "ICMP", etc.
@@ -33,6 +34,8 @@ pub struct FlowData {
     pub bytes_received: u64,
     /// Timestamp when the flow was captured
     pub timestamp: DateTime<Utc>,
+    /// Packet payload (first packet only, for web traffic analysis)
+    pub payload: Option<Vec<u8>>,
 }
 
 impl FlowData {

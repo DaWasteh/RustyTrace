@@ -7,7 +7,7 @@
 /// - Statistics tracking
 /// - Flow retrieval
 use rustytrace::core::{FlowProcessor, WFPFlowData};
-use rustytrace::types::{EncryptionType, ProtocolType};
+use rustytrace::types::{EncryptionType, ProtocolType, WebProtocolType};
 
 // ── WFPFlowData Protocol Mapping ─────────────────────────────────────
 
@@ -270,6 +270,35 @@ fn test_clear_resets_processor() {
 }
 
 // ── UDP Flow ─────────────────────────────────────────────────────────
+
+#[test]
+fn test_web_traffic_inferred_from_https_port() {
+    let mut processor = FlowProcessor::new();
+
+    let wfp_data = WFPFlowData {
+        flow_id: 0,
+        direction: "OUTBOUND".to_string(),
+        process_pid: 4242,
+        process_name: "browser.exe".to_string(),
+        process_path: r"C:\Browser\browser.exe".to_string(),
+        local_ip: "192.168.1.100".to_string(),
+        local_port: 50000,
+        remote_ip: "93.184.216.34".to_string(),
+        remote_port: 443,
+        protocol: 6,
+        ip_version: 4,
+        packet_count: 1,
+        bytes_sent: 0,
+        bytes_received: 0,
+    };
+
+    processor.process_wfp_flow(&wfp_data);
+    let web_flows = processor.get_web_flows();
+    assert_eq!(web_flows.len(), 1);
+    assert_eq!(web_flows[0].process_pid, 4242);
+    assert_eq!(web_flows[0].protocol, WebProtocolType::Https);
+    assert!(web_flows[0].is_encrypted);
+}
 
 #[test]
 fn test_process_udp_flow() {

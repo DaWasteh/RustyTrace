@@ -1,6 +1,7 @@
 use crate::core::encryption_detector::{calculate_shannon_entropy, detect_encryption_type};
 use crate::core::flow_metrics::{FlowAggregation, FlowMetrics, FlowStatistics, NetworkFlow};
-use crate::types::{EncryptionType, ProtocolType};
+use crate::core::web_traffic_parser::{self, WebFlow};
+use crate::types::{EncryptionType, ProtocolType, WebProtocolType};
 use crate::wfp::flows::FlowData;
 use chrono::Utc;
 
@@ -47,6 +48,8 @@ impl WFPFlowData {
 pub struct FlowProcessor {
     flows: std::collections::HashMap<u64, NetworkFlow>,
     aggregations: std::collections::HashMap<String, FlowAggregation>,
+    web_flows: Vec<WebFlow>,
+    web_flow_counter: u64,
     flow_counter: u64,
     statistics: FlowStatistics,
 }
@@ -56,6 +59,8 @@ impl FlowProcessor {
         Self {
             flows: std::collections::HashMap::new(),
             aggregations: std::collections::HashMap::new(),
+            web_flows: Vec::new(),
+            web_flow_counter: 0,
             flow_counter: 0,
             statistics: FlowStatistics::default(),
         }
@@ -88,8 +93,38 @@ impl FlowProcessor {
 
         let mut nf = network_flow;
         nf.process_pid = flow.process_id;
+        nf.process_path = flow.process_path.clone();
         nf.direction = flow.direction.clone();
         nf.timestamp = flow.timestamp;
+        nf.metrics.bytes_sent = flow.bytes_sent;
+        nf.metrics.bytes_received = flow.bytes_received;
+        nf.metrics.packet_count = 1;
+        nf.metrics.protocol = protocol;
+        nf.metrics.local_port = flow.local_port;
+        nf.metrics.remote_port = flow.remote_port;
+        nf.metrics.start_time = Some(flow.timestamp);
+        nf.metrics.end_time = Some(flow.timestamp);
+        if let Some(ref payload) = flow.payload {
+            if !payload.is_empty() {
+                nf.entropy = calculate_shannon_entropy(payload);
+                nf.encryption_type = detect_encryption_type(payload, nf.entropy);
+            }
+        }
+
+        // Detect web traffic from payload if available. If no payload is
+        // available (e.g. IP Helper polling fallback), infer common web
+        // protocols from metadata/ports so the Web Traffic tab is still useful.
+        let parsed_from_payload = flow
+            .payload
+            .as_ref()
+            .filter(|payload| !payload.is_empty())
+            .map(|payload| {
+                self.analyze_web_traffic(&nf, payload, &flow.process_name, &flow.process_path)
+            })
+            .unwrap_or(false);
+        if !parsed_from_payload {
+            self.analyze_web_traffic_from_metadata(&nf, &flow.process_name, &flow.process_path);
+        }
 
         self.flows.insert(self.flow_counter, nf.clone());
         self.statistics.add_flow(&nf);
@@ -120,6 +155,16 @@ impl FlowProcessor {
         flow.metrics.bytes_received = wfp_data.bytes_received;
         flow.metrics.packet_count = wfp_data.packet_count;
         flow.metrics.protocol = protocol;
+        flow.metrics.local_port = wfp_data.local_port;
+        flow.metrics.remote_port = wfp_data.remote_port;
+        flow.metrics.start_time = Some(flow.timestamp);
+        flow.metrics.end_time = Some(flow.timestamp);
+
+        self.analyze_web_traffic_from_metadata(
+            &flow,
+            &wfp_data.process_name,
+            &wfp_data.process_path,
+        );
 
         self.flows.insert(self.flow_counter, flow.clone());
         self.statistics.add_flow(&flow);
@@ -128,7 +173,7 @@ impl FlowProcessor {
         flow
     }
 
-    /// Process flow with payload for encryption detection
+    /// Process flow with payload for encryption and web-traffic detection.
     pub fn process_wfp_flow_with_payload(
         &mut self,
         wfp_data: &WFPFlowData,
@@ -137,9 +182,34 @@ impl FlowProcessor {
         let entropy = calculate_shannon_entropy(payload);
         let encryption_type = detect_encryption_type(payload, entropy);
 
+        let web_count_before = self.web_flows.len();
+        let web_counter_before = self.web_flow_counter;
         let mut flow = self.process_wfp_flow(wfp_data);
         flow.encryption_type = encryption_type;
         flow.entropy = entropy;
+
+        if let Some(stored) = self.flows.get_mut(&flow.flow_id) {
+            stored.encryption_type = encryption_type;
+            stored.entropy = entropy;
+        }
+
+        if !payload.is_empty() {
+            // Replace a metadata-only web entry with the richer payload-derived one.
+            self.web_flows.truncate(web_count_before);
+            self.web_flow_counter = web_counter_before;
+            if !self.analyze_web_traffic(
+                &flow,
+                payload,
+                &wfp_data.process_name,
+                &wfp_data.process_path,
+            ) {
+                self.analyze_web_traffic_from_metadata(
+                    &flow,
+                    &wfp_data.process_name,
+                    &wfp_data.process_path,
+                );
+            }
+        }
 
         flow
     }
@@ -155,24 +225,27 @@ impl FlowProcessor {
         for flow in self.flows.values() {
             let key = format!("proc_{}_{}", flow.process_pid, flow.process_name);
 
-            let agg = self.aggregations.entry(key).or_insert_with(|| FlowAggregation {
-                process_name: flow.process_name.clone(),
-                process_path: flow.process_path.clone(),
-                process_pid: flow.process_pid,
-                protocol: flow.protocol,
-                local_ip: flow.local_ip.clone(),
-                local_port: flow.local_port,
-                remote_ip: flow.remote_ip.clone(),
-                remote_port: flow.remote_port,
-                encryption_type: flow.encryption_type,
-                is_encrypted: flow.is_encrypted(),
-                total_bytes_sent: 0,
-                total_bytes_received: 0,
-                total_packets: 0,
-                flow_count: 0,
-                first_seen: None,
-                last_seen: None,
-            });
+            let agg = self
+                .aggregations
+                .entry(key)
+                .or_insert_with(|| FlowAggregation {
+                    process_name: flow.process_name.clone(),
+                    process_path: flow.process_path.clone(),
+                    process_pid: flow.process_pid,
+                    protocol: flow.protocol,
+                    local_ip: flow.local_ip.clone(),
+                    local_port: flow.local_port,
+                    remote_ip: flow.remote_ip.clone(),
+                    remote_port: flow.remote_port,
+                    encryption_type: flow.encryption_type,
+                    is_encrypted: flow.is_encrypted(),
+                    total_bytes_sent: 0,
+                    total_bytes_received: 0,
+                    total_packets: 0,
+                    flow_count: 0,
+                    first_seen: None,
+                    last_seen: None,
+                });
 
             agg.total_bytes_sent += flow.metrics.bytes_sent;
             agg.total_bytes_received += flow.metrics.bytes_received;
@@ -203,24 +276,27 @@ impl FlowProcessor {
         for flow in self.flows.values() {
             let key = format!("ip_{}", flow.remote_ip);
 
-            let agg = self.aggregations.entry(key).or_insert_with(|| FlowAggregation {
-                process_name: "Multiple".to_string(),
-                process_path: String::new(),
-                process_pid: 0,
-                protocol: flow.protocol,
-                local_ip: flow.local_ip.clone(),
-                local_port: flow.local_port,
-                remote_ip: flow.remote_ip.clone(),
-                remote_port: flow.remote_port,
-                encryption_type: flow.encryption_type,
-                is_encrypted: flow.is_encrypted(),
-                total_bytes_sent: 0,
-                total_bytes_received: 0,
-                total_packets: 0,
-                flow_count: 0,
-                first_seen: None,
-                last_seen: None,
-            });
+            let agg = self
+                .aggregations
+                .entry(key)
+                .or_insert_with(|| FlowAggregation {
+                    process_name: "Multiple".to_string(),
+                    process_path: String::new(),
+                    process_pid: 0,
+                    protocol: flow.protocol,
+                    local_ip: flow.local_ip.clone(),
+                    local_port: flow.local_port,
+                    remote_ip: flow.remote_ip.clone(),
+                    remote_port: flow.remote_port,
+                    encryption_type: flow.encryption_type,
+                    is_encrypted: flow.is_encrypted(),
+                    total_bytes_sent: 0,
+                    total_bytes_received: 0,
+                    total_packets: 0,
+                    flow_count: 0,
+                    first_seen: None,
+                    last_seen: None,
+                });
 
             agg.total_bytes_sent += flow.metrics.bytes_sent;
             agg.total_bytes_received += flow.metrics.bytes_received;
@@ -251,24 +327,27 @@ impl FlowProcessor {
         for flow in self.flows.values() {
             let key = format!("pid_{}", flow.process_pid);
 
-            let agg = self.aggregations.entry(key).or_insert_with(|| FlowAggregation {
-                process_name: flow.process_name.clone(),
-                process_path: flow.process_path.clone(),
-                process_pid: flow.process_pid,
-                protocol: flow.protocol,
-                local_ip: flow.local_ip.clone(),
-                local_port: flow.local_port,
-                remote_ip: flow.remote_ip.clone(),
-                remote_port: flow.remote_port,
-                encryption_type: flow.encryption_type,
-                is_encrypted: flow.is_encrypted(),
-                total_bytes_sent: 0,
-                total_bytes_received: 0,
-                total_packets: 0,
-                flow_count: 0,
-                first_seen: None,
-                last_seen: None,
-            });
+            let agg = self
+                .aggregations
+                .entry(key)
+                .or_insert_with(|| FlowAggregation {
+                    process_name: flow.process_name.clone(),
+                    process_path: flow.process_path.clone(),
+                    process_pid: flow.process_pid,
+                    protocol: flow.protocol,
+                    local_ip: flow.local_ip.clone(),
+                    local_port: flow.local_port,
+                    remote_ip: flow.remote_ip.clone(),
+                    remote_port: flow.remote_port,
+                    encryption_type: flow.encryption_type,
+                    is_encrypted: flow.is_encrypted(),
+                    total_bytes_sent: 0,
+                    total_bytes_received: 0,
+                    total_packets: 0,
+                    flow_count: 0,
+                    first_seen: None,
+                    last_seen: None,
+                });
 
             agg.total_bytes_sent += flow.metrics.bytes_sent;
             agg.total_bytes_received += flow.metrics.bytes_received;
@@ -315,12 +394,188 @@ impl FlowProcessor {
     pub fn clear(&mut self) {
         self.flows.clear();
         self.aggregations.clear();
+        self.web_flows.clear();
+        self.web_flow_counter = 0;
         self.statistics = FlowStatistics::default();
     }
 
     /// Get flow count
     pub fn flow_count(&self) -> usize {
         self.flows.len()
+    }
+
+    // ---------------------------------------------------------------------------
+    // Web Traffic Analysis
+    // ---------------------------------------------------------------------------
+
+    /// Analyze a flow's payload for web traffic (TLS SNI, HTTP request).
+    /// Returns `true` when the payload was recognized as web traffic.
+    fn analyze_web_traffic(
+        &mut self,
+        flow: &NetworkFlow,
+        payload: &[u8],
+        process_name: &str,
+        process_path: &str,
+    ) -> bool {
+        let (proto, tls_hello, http_req) =
+            web_traffic_parser::get_web_traffic_parser_mut().detect_protocol(payload);
+
+        if proto == WebProtocolType::Unknown {
+            return false;
+        }
+
+        let entropy = calculate_shannon_entropy(payload);
+        let encryption_type = detect_encryption_type(payload, entropy);
+        let is_encrypted = encryption_type != EncryptionType::None
+            || matches!(
+                proto,
+                WebProtocolType::TlsHandshake | WebProtocolType::Https
+            );
+
+        let display_proto = match proto {
+            WebProtocolType::TlsHandshake => WebProtocolType::Https,
+            WebProtocolType::Http => WebProtocolType::Http,
+            WebProtocolType::WebSocket => WebProtocolType::WebSocket,
+            other => other,
+        };
+
+        let host = tls_hello
+            .as_ref()
+            .and_then(|t| (!t.server_name.is_empty()).then(|| t.server_name.clone()))
+            .or_else(|| {
+                http_req
+                    .as_ref()
+                    .and_then(|h| (!h.host.is_empty()).then(|| h.host.clone()))
+            })
+            .unwrap_or_else(|| flow.remote_ip.clone());
+
+        let url = http_req.as_ref().map(|h| h.url.clone()).unwrap_or_default();
+
+        let tls_version = tls_hello
+            .as_ref()
+            .map(|t| format_tls_version(t.version))
+            .unwrap_or_default();
+
+        self.push_web_flow(WebFlow {
+            flow_id: self.web_flow_counter,
+            process_pid: flow.process_pid,
+            process_name: process_name.to_string(),
+            process_path: process_path.to_string(),
+            local_ip: flow.local_ip.clone(),
+            local_port: flow.local_port,
+            remote_ip: flow.remote_ip.clone(),
+            remote_port: flow.remote_port,
+            direction: flow.direction.clone(),
+            protocol: display_proto,
+            tls_version,
+            is_encrypted,
+            http_method: http_req
+                .as_ref()
+                .map(|h| h.method.clone())
+                .unwrap_or_default(),
+            url,
+            host,
+            bytes_sent: flow.metrics.bytes_sent,
+            bytes_received: flow.metrics.bytes_received,
+            packet_count: flow.metrics.packet_count,
+            start_time: Some(flow.timestamp),
+            end_time: None,
+            tls_handshake: tls_hello,
+            http_request: http_req,
+            entropy,
+            encryption_type: encryption_type.to_string(),
+        });
+        true
+    }
+
+    /// Infer web traffic without payload from protocol/port metadata.
+    /// This is used by the IP Helper polling fallback where Windows exposes
+    /// connection tuples but not packet contents.
+    fn analyze_web_traffic_from_metadata(
+        &mut self,
+        flow: &NetworkFlow,
+        process_name: &str,
+        process_path: &str,
+    ) -> bool {
+        let port = flow.remote_port;
+        let protocol = match (flow.protocol, port) {
+            (ProtocolType::Tcp, 80 | 8080 | 8000 | 8888) => WebProtocolType::Http,
+            (ProtocolType::Tcp, 443 | 8443) => WebProtocolType::Https,
+            (ProtocolType::Udp, 443 | 8443) => WebProtocolType::Http3,
+            _ => return false,
+        };
+
+        let is_encrypted = !matches!(protocol, WebProtocolType::Http);
+        let (tls_version, encryption_type) = if is_encrypted {
+            ("TLS/QUIC".to_string(), "TLS".to_string())
+        } else {
+            (String::new(), EncryptionType::None.to_string())
+        };
+
+        self.push_web_flow(WebFlow {
+            flow_id: self.web_flow_counter,
+            process_pid: flow.process_pid,
+            process_name: process_name.to_string(),
+            process_path: process_path.to_string(),
+            local_ip: flow.local_ip.clone(),
+            local_port: flow.local_port,
+            remote_ip: flow.remote_ip.clone(),
+            remote_port: flow.remote_port,
+            direction: flow.direction.clone(),
+            protocol,
+            tls_version,
+            is_encrypted,
+            http_method: String::new(),
+            url: String::new(),
+            host: flow.remote_ip.clone(),
+            bytes_sent: flow.metrics.bytes_sent,
+            bytes_received: flow.metrics.bytes_received,
+            packet_count: flow.metrics.packet_count,
+            start_time: Some(flow.timestamp),
+            end_time: None,
+            tls_handshake: None,
+            http_request: None,
+            entropy: 0.0,
+            encryption_type,
+        });
+        true
+    }
+
+    fn push_web_flow(&mut self, web_flow: WebFlow) {
+        self.web_flows.push(web_flow);
+        self.web_flow_counter += 1;
+    }
+
+    /// Get all captured web traffic flows
+    pub fn get_web_flows(&self) -> Vec<&WebFlow> {
+        self.web_flows.iter().collect()
+    }
+
+    /// Get web flow count
+    pub fn web_flow_count(&self) -> usize {
+        self.web_flows.len()
+    }
+
+    /// Aggregate flows by PID → (bytes_sent, bytes_received, flow_count)
+    /// Returns a HashMap for direct lookup by process PID.
+    pub fn aggregate_flows_by_pid(&self) -> std::collections::HashMap<u32, (u64, u64, u64)> {
+        let mut map = std::collections::HashMap::new();
+        for flow in self.flows.values() {
+            let entry = map.entry(flow.process_pid).or_insert((0u64, 0u64, 0u64));
+            entry.0 += flow.metrics.bytes_sent;
+            entry.1 += flow.metrics.bytes_received;
+            entry.2 += 1;
+        }
+        map
+    }
+}
+
+fn format_tls_version(version: u32) -> String {
+    match version {
+        0x0301 => "TLS 1.0".to_string(),
+        0x0302 => "TLS 1.1".to_string(),
+        0x0303 => "TLS 1.2/1.3".to_string(),
+        other => format!("TLS 0x{:04X}", other),
     }
 }
 

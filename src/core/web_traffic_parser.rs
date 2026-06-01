@@ -34,6 +34,7 @@ pub struct HTTPRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebFlow {
     pub flow_id: u64,
+    pub process_pid: u32,
     pub process_name: String,
     pub process_path: String,
     pub local_ip: String,
@@ -82,25 +83,31 @@ impl WebTrafficParser {
         tracing::info!("WebTrafficParser initialized");
     }
 
-    /// Parse TLS ClientHello with full SNI extraction
+    /// Parse a TLS ClientHello record and extract SNI (Server Name Indication).
     ///
-    /// FIX: This is the complete implementation that was missing from the plan.
-    /// The plan only returned a stub TLSClientHello without parsing extensions.
+    /// TLS records use a 5-byte record header followed by a 4-byte handshake
+    /// header. Older code in this project looked at `payload[3]` for the
+    /// handshake type; in real TLS packets that byte is part of the record
+    /// length. The handshake type is at offset 5.
     pub fn parse_tls_client_hello(&self, payload: &[u8]) -> Option<TLSClientHello> {
-        if payload.len() < 10 {
+        if payload.len() < 9 || payload[0] != 0x16 {
             return None;
         }
 
-        // TLS record header: content_type(1) + length(2) + handshake_header(1)
-        let record_type = payload[0];
-        if record_type != 0x16 {
-            // Not a handshake record
+        // TLSPlaintext: type(1), legacy_record_version(2), length(2)
+        let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+        if record_len == 0 {
             return None;
         }
 
-        // Handshake type: 1 = ClientHello
-        let handshake_type = payload[3];
-        if handshake_type != 1 {
+        // Handshake: msg_type(1), length(3), ClientHello body...
+        if payload[5] != 0x01 {
+            return None;
+        }
+        let handshake_len =
+            ((payload[6] as usize) << 16) | ((payload[7] as usize) << 8) | payload[8] as usize;
+        let handshake_end = (9 + handshake_len).min(payload.len());
+        if handshake_end <= 9 {
             return None;
         }
 
@@ -113,103 +120,108 @@ impl WebTrafficParser {
             is_valid: true,
         };
 
-        // Parse from offset 5 (after TLS record header + handshake header)
-        let mut offset = 5;
+        let mut offset = 9;
 
-        // ClientHello version (2 bytes)
-        if offset + 2 <= payload.len() {
-            result.version = ((payload[offset] as u32) << 8) | (payload[offset + 1] as u32);
-            offset += 2;
+        // ClientHello.legacy_version (2 bytes)
+        if offset + 2 > handshake_end {
+            return None;
         }
+        result.version = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as u32;
+        offset += 2;
 
-        // Random (32 bytes)
-        if offset + 32 <= payload.len() {
-            offset += 32;
+        // random (32 bytes)
+        if offset + 32 > handshake_end {
+            return None;
         }
+        offset += 32;
 
-        // Session ID length (1 byte)
-        if offset + 1 <= payload.len() {
-            result.session_id_length = payload[offset] as usize;
-            offset += 1;
-            offset += result.session_id_length; // Skip session ID
+        // legacy_session_id
+        if offset + 1 > handshake_end {
+            return Some(result);
         }
+        result.session_id_length = payload[offset] as usize;
+        offset += 1;
+        if offset + result.session_id_length > handshake_end {
+            result.is_valid = false;
+            return Some(result);
+        }
+        offset += result.session_id_length;
 
-        // Cipher suites length (2 bytes) + cipher suites
-        if offset + 2 <= payload.len() {
-            result.cipher_suite_count =
-                ((payload[offset] as usize) << 8) | (payload[offset + 1] as usize);
-            offset += 2;
-            let cipher_end = offset + result.cipher_suite_count;
-            if cipher_end <= payload.len() {
-                for i in (offset..cipher_end).step_by(2) {
-                    if i + 1 < cipher_end {
-                        result
-                            .cipher_suites
-                            .push(((payload[i] as u16) << 8) | payload[i + 1] as u16);
-                    }
-                }
-                offset = cipher_end;
+        // cipher_suites vector length is in bytes.
+        if offset + 2 > handshake_end {
+            return Some(result);
+        }
+        let cipher_bytes = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
+        offset += 2;
+        let cipher_end = offset + cipher_bytes;
+        if cipher_end > handshake_end || cipher_bytes % 2 != 0 {
+            result.is_valid = false;
+            return Some(result);
+        }
+        for suite in payload[offset..cipher_end].chunks_exact(2) {
+            result
+                .cipher_suites
+                .push(u16::from_be_bytes([suite[0], suite[1]]));
+        }
+        result.cipher_suite_count = result.cipher_suites.len();
+        offset = cipher_end;
+
+        // compression_methods
+        if offset + 1 > handshake_end {
+            return Some(result);
+        }
+        let compression_len = payload[offset] as usize;
+        offset += 1;
+        if offset + compression_len > handshake_end {
+            result.is_valid = false;
+            return Some(result);
+        }
+        offset += compression_len;
+
+        // extensions_length + extensions
+        if offset + 2 > handshake_end {
+            return Some(result);
+        }
+        let extensions_len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
+        offset += 2;
+        let extensions_end = (offset + extensions_len).min(handshake_end);
+
+        while offset + 4 <= extensions_end {
+            let ext_type = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
+            let ext_len = u16::from_be_bytes([payload[offset + 2], payload[offset + 3]]) as usize;
+            offset += 4;
+            let ext_end = offset + ext_len;
+            if ext_end > extensions_end {
+                result.is_valid = false;
+                return Some(result);
             }
-        }
 
-        // Compression methods (skip)
-        if offset + 1 <= payload.len() {
-            let comp_len = payload[offset] as usize;
-            offset += 1 + comp_len;
-        }
+            // server_name extension (RFC 6066), extension type 0.
+            if ext_type == 0 && ext_len >= 2 {
+                let list_len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
+                let mut name_offset = offset + 2;
+                let list_end = (name_offset + list_len).min(ext_end);
 
-        // Extensions
-        if offset + 2 <= payload.len() {
-            let extensions_length =
-                ((payload[offset] as usize) << 8) | (payload[offset + 1] as usize);
-            offset += 2;
-            let extensions_end = offset + extensions_length;
+                while name_offset + 3 <= list_end {
+                    let name_type = payload[name_offset];
+                    let name_len =
+                        u16::from_be_bytes([payload[name_offset + 1], payload[name_offset + 2]])
+                            as usize;
+                    name_offset += 3;
 
-            if extensions_end <= payload.len() {
-                let mut ext_offset = offset;
-                while ext_offset + 4 <= extensions_end {
-                    let ext_type =
-                        ((payload[ext_offset] as usize) << 8) | (payload[ext_offset + 1] as usize);
-                    let ext_length = ((payload[ext_offset + 2] as usize) << 8)
-                        | (payload[ext_offset + 3] as usize);
-                    ext_offset += 4;
-
-                    // SNI extension type = 0
-                    if ext_type == 0 && ext_length > 0 {
-                        let sni_end = ext_offset + ext_length;
-                        if sni_end <= extensions_end {
-                            // Parse SNI list
-                            if ext_offset + 2 <= sni_end {
-                                let sni_list_length = ((payload[ext_offset] as usize) << 8)
-                                    | (payload[ext_offset + 1] as usize);
-                                ext_offset += 2;
-                                let sni_list_end = ext_offset + sni_list_length;
-
-                                while ext_offset + 5 <= sni_list_end {
-                                    let sni_type = ((payload[ext_offset] as usize) << 8)
-                                        | (payload[ext_offset + 1] as usize);
-                                    let sni_name_length = ((payload[ext_offset + 3] as usize) << 8)
-                                        | (payload[ext_offset + 4] as usize);
-                                    ext_offset += 5;
-
-                                    if sni_type == 0 && ext_offset + sni_name_length <= sni_list_end
-                                    {
-                                        if let Ok(name) = std::str::from_utf8(
-                                            &payload[ext_offset..ext_offset + sni_name_length],
-                                        ) {
-                                            result.server_name = name.to_string();
-                                        }
-                                    }
-                                    ext_offset += sni_name_length;
-                                }
-                            }
+                    if name_type == 0 && name_offset + name_len <= list_end {
+                        if let Ok(name) =
+                            std::str::from_utf8(&payload[name_offset..name_offset + name_len])
+                        {
+                            result.server_name = name.to_string();
+                            return Some(result);
                         }
-                        break;
                     }
-
-                    ext_offset += ext_length;
+                    name_offset += name_len;
                 }
             }
+
+            offset = ext_end;
         }
 
         Some(result)
@@ -265,8 +277,8 @@ impl WebTrafficParser {
         &self,
         payload: &[u8],
     ) -> (WebProtocolType, Option<TLSClientHello>, Option<HTTPRequest>) {
-        // Check for TLS handshake
-        if payload.len() >= 5 && payload[0] == 0x16 && payload[3] == 1 {
+        // Check for TLS ClientHello.
+        if payload.len() >= 9 && payload[0] == 0x16 && payload[5] == 0x01 {
             if let Some(tls) = self.parse_tls_client_hello(payload) {
                 return (WebProtocolType::TlsHandshake, Some(tls), None);
             }
@@ -283,8 +295,9 @@ impl WebTrafficParser {
         ];
         if http_methods.iter().any(|m| text.starts_with(m)) {
             if let Some(http) = self.parse_http_request(payload) {
-                // Check for WebSocket upgrade
-                if text.contains("Upgrade: websocket") && text.contains("Connection: upgrade") {
+                // Check for WebSocket upgrade (headers are case-insensitive).
+                let lower = text.to_lowercase();
+                if lower.contains("upgrade: websocket") && lower.contains("connection: upgrade") {
                     return (WebProtocolType::WebSocket, None, Some(http));
                 }
                 return (WebProtocolType::Http, None, Some(http));
@@ -422,11 +435,29 @@ mod tests {
     #[test]
     fn test_tls_detection() {
         let parser = WebTrafficParser::new();
-        // TLS Client Hello (at least 10 bytes for parse_tls_client_hello)
-        let payload = &[0x16u8, 0x00, 0x00, 0x01, 0x00, 0x03, 0x03, 0x00, 0x00, 0x00];
-        let (proto, tls, http) = parser.detect_protocol(payload);
+        // Minimal valid TLS ClientHello with SNI "example.com".
+        let mut payload = vec![
+            0x16, 0x03, 0x01, 0x00, 0x43, // TLS record header
+            0x01, 0x00, 0x00, 0x3f, // Handshake header: ClientHello, len 63
+            0x03, 0x03, // ClientHello legacy_version
+        ];
+        payload.extend([0u8; 32]); // random
+        payload.extend([
+            0x00, // session id length
+            0x00, 0x02, 0x13, 0x01, // one cipher suite
+            0x01, 0x00, // one compression method: null
+            0x00, 0x14, // extensions length 20
+            0x00, 0x00, 0x00, 0x10, // SNI extension header
+            0x00, 0x0e, // server name list length
+            0x00, // host_name
+            0x00, 0x0b, // name length
+        ]);
+        payload.extend(b"example.com");
+
+        let (proto, tls, http) = parser.detect_protocol(&payload);
         assert_eq!(proto, WebProtocolType::TlsHandshake);
-        assert!(tls.is_some());
+        let tls = tls.expect("TLS ClientHello should parse");
+        assert_eq!(tls.server_name, "example.com");
         assert!(http.is_none());
     }
 }
