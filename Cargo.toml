@@ -31,6 +31,8 @@ windows = { version = "0.60", features = [
     "Win32_System_SystemInformation",
     "Win32_Security",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
     "Win32_System_SystemServices",
     "Win32_System_Diagnostics",
     "Win32_System_Diagnostics_ToolHelp",
@@ -52,6 +54,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] 
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
+regex = "1"
 
 # Crypto for entropy calculation
 data-encoding = "2"
@@ -59,6 +62,12 @@ data-encoding = "2"
 # Config
 dirs = "5"
 toml = "0.8"
+
+# Windows resource embedding (UAC manifest)
+winres = "0.1"
+
+[build-dependencies]
+winres = "0.1"
 
 [dev-dependencies]
 criterion = "0.5"

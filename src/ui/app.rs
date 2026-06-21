@@ -1,4 +1,5 @@
 use crate::core::{AccessRule, FlowProcessor, ProcessInfo, RuleEngine};
+use crate::trace_file;
 use crate::ui::flow_table::FlowTableWidget;
 use crate::ui::process_table::ProcessTableWidget;
 use crate::ui::rule_dialog::RuleDialogState;
@@ -64,6 +65,11 @@ pub struct RustyTraceApp {
     wfp_filter_manager: Option<WfpFilterManager>,
     /// Whether initialization is complete
     initialized: bool,
+
+    // Trace file mode — true when loading a saved .rtrace file
+    trace_mode: bool,
+    /// Path of the loaded trace file (if in trace mode)
+    trace_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,10 +93,20 @@ impl std::fmt::Display for WFPStatus {
 
 impl RustyTraceApp {
     /// Create a new application instance
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    ///
+    /// `trace_file` is Some when opening a saved .rtrace file,
+    /// and None for live monitoring mode.
+    pub fn new(cc: &eframe::CreationContext<'_>, trace_file: Option<trace_file::TraceFile>) -> Self {
         Self::configure_visuals(&cc.egui_ctx);
 
-        tracing::info!("RustyTraceApp created");
+        let in_trace_mode = trace_file.is_some();
+        let trace_path = trace_file.as_ref().map(|_t| {
+            // We don't have the original path stored, so we'll set it later
+            // when the file is loaded
+            std::path::PathBuf::from("trace")
+        });
+
+        tracing::info!("RustyTraceApp created (trace_mode={})", in_trace_mode);
         let config = crate::config::AppConfig::load().unwrap_or_default();
 
         let mut wfp = WFPBackend::new().unwrap_or_default();
@@ -111,12 +127,25 @@ impl RustyTraceApp {
         let mut flow_table = FlowTableWidget::new();
         flow_table.set_max_rows(max_display_flows);
 
+        // Pre-load trace flows if provided
+        let initial_flows: Vec<crate::core::NetworkFlow> = if let Some(ref tf) = trace_file {
+            tf.flows.clone()
+        } else {
+            Vec::new()
+        };
+        let flow_count = initial_flows.len();
+        let inbound = initial_flows.iter().filter(|f| f.direction.contains("INBOUND")).count();
+        let outbound = initial_flows.iter().filter(|f| f.direction.contains("OUTBOUND")).count();
+        let tcp = initial_flows.iter().filter(|f| matches!(f.protocol, crate::types::ProtocolType::Tcp)).count();
+        let udp = initial_flows.iter().filter(|f| matches!(f.protocol, crate::types::ProtocolType::Udp)).count();
+        let icmp = initial_flows.iter().filter(|f| matches!(f.protocol, crate::types::ProtocolType::Icmp | crate::types::ProtocolType::IcmpV6)).count();
+
         Self {
             show_flow_table: true,
             show_process_table: true,
             show_web_traffic: true,
             show_settings: false,
-            flows: Vec::new(),
+            flows: initial_flows,
             web_flows: Vec::new(),
             processes: Vec::new(),
             wfp_status: WFPStatus::Initializing,
@@ -131,12 +160,12 @@ impl RustyTraceApp {
             last_flow_count: 0,
             max_display_flows,
             settings_status: None,
-            total_flows_seen: 0,
-            inbound_count: 0,
-            outbound_count: 0,
-            tcp_count: 0,
-            udp_count: 0,
-            icmp_count: 0,
+            total_flows_seen: flow_count as u64,
+            inbound_count: inbound as u64,
+            outbound_count: outbound as u64,
+            tcp_count: tcp as u64,
+            udp_count: udp as u64,
+            icmp_count: icmp as u64,
 
             // Rule Engine UI
             show_rules: false,
@@ -146,6 +175,10 @@ impl RustyTraceApp {
             // Phase 6: WFP Filter Manager
             wfp_filter_manager: None,
             initialized: false,
+
+            // Trace mode
+            trace_mode: in_trace_mode,
+            trace_path,
         }
     }
 
@@ -175,6 +208,103 @@ impl RustyTraceApp {
                 ui.label(egui::RichText::new(value).strong().size(18.0).color(color));
             });
         });
+    }
+
+    // ── Trace File Operations ─────────────────────────────────────────
+
+    /// Save current flows to a .rtrace file
+    fn save_trace_dialog(&mut self, ctx: &egui::Context) {
+        let save_path = trace_file::TraceFile::default_save_path();
+
+        egui::Window::new("💾 Save Trace")
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.heading("Save Network Trace");
+                ui.label(format!("Current flows: {}", self.flows.len()));
+
+                ui.label("Description:");
+                let mut desc = String::new();
+                if let Some(status) = &self.settings_status {
+                    desc = status.clone();
+                }
+                ui.text_edit_singleline(&mut desc);
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        let mut tf = trace_file::TraceFile::new(&desc);
+                        tf.add_flows(self.flows.clone());
+
+                        match tf.save(&save_path) {
+                            Ok(_) => {
+                                self.settings_status = Some(format!("Trace saved to: {}", save_path.display()));
+                                tracing::info!("Trace saved to: {}", save_path.display());
+                            }
+                            Err(e) => {
+                                self.settings_status = Some(format!("Save failed: {}", e));
+                                tracing::error!("Failed to save trace: {}", e);
+                            }
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.settings_status = None;
+                    }
+                });
+            });
+    }
+
+    /// Open a .rtrace file via file picker
+    fn open_trace_dialog(&mut self, ctx: &egui::Context) {
+        // Use a simple dialog since egui doesn't have native file picker
+        egui::Window::new("📂 Open Trace")
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.heading("Open Network Trace");
+                ui.label("Enter the path to a .rtrace file:");
+
+                let mut path_str = String::new();
+                if let Some(default) = trace_file::TraceFile::default_open_path() {
+                    path_str = default.to_string_lossy().to_string();
+                }
+                ui.text_edit_singleline(&mut path_str);
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Open").clicked() {
+                        let path = std::path::PathBuf::from(path_str.trim());
+                        if path.exists() {
+                            match trace_file::TraceFile::load(&path) {
+                                Ok(trace) => {
+                                    // Reload app with trace data
+                                    self.flows = trace.flows.clone();
+                                    self.total_flows_seen = trace.flows.len() as u64;
+                                    self.inbound_count = trace.flows.iter().filter(|f| f.direction.contains("INBOUND")).count() as u64;
+                                    self.outbound_count = trace.flows.iter().filter(|f| f.direction.contains("OUTBOUND")).count() as u64;
+                                    self.tcp_count = trace.flows.iter().filter(|f| matches!(f.protocol, crate::types::ProtocolType::Tcp)).count() as u64;
+                                    self.udp_count = trace.flows.iter().filter(|f| matches!(f.protocol, crate::types::ProtocolType::Udp)).count() as u64;
+                                    self.icmp_count = trace.flows.iter().filter(|f| matches!(f.protocol, crate::types::ProtocolType::Icmp | crate::types::ProtocolType::IcmpV6)).count() as u64;
+                                    self.trace_mode = true;
+                                    self.trace_path = Some(path.clone());
+                                    self.settings_status = Some(format!("Loaded: {} ({} flows)", path.display(), trace.metadata.flow_count));
+                                    self.flow_table.update_flows(self.flows.clone());
+                                    tracing::info!("Loaded trace: {} ({} flows)", path.display(), trace.metadata.flow_count);
+                                }
+                                Err(e) => {
+                                    self.settings_status = Some(format!("Load failed: {}", e));
+                                    tracing::error!("Failed to load trace: {}", e);
+                                }
+                            }
+                        } else {
+                            self.settings_status = Some("File not found".to_string());
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        // nothing
+                    }
+                });
+            });
     }
 
     /// Phase 6: Initialize WFP filter manager and load rules
@@ -657,6 +787,15 @@ impl RustyTraceApp {
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.menu_button("File", |ui| {
+                    if !self.trace_mode {
+                        if ui.button("💾 Save Trace...").clicked() {
+                            self.save_trace_dialog(ctx);
+                        }
+                    }
+                    if ui.button("📂 Open Trace...").clicked() {
+                        self.open_trace_dialog(ctx);
+                    }
+                    ui.separator();
                     if ui.button("Exit").clicked() {
                         std::process::exit(0);
                     }
