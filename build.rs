@@ -4,6 +4,10 @@ use winres::WindowsResource;
 fn main() {
     // Only embed manifest on Windows targets
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
+        // Prevent rustc's linker from embedding its default manifest,
+        // since winres will embed our custom one — avoids duplicate manifest SxS error.
+        println!("cargo:rustc-link-arg=/MANIFEST:NO");
+
         let mut res = WindowsResource::new();
         res.set_manifest_file("winmanifest.app.manifest");
         // Link the manifest as a resource
