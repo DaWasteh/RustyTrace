@@ -61,6 +61,7 @@ impl TrieNode {
     }
 
     /// Check if a domain matches any entry in the trie
+    #[allow(dead_code)]
     pub fn contains(&self, domain: &str) -> bool {
         self.match_domain(domain).is_some()
     }

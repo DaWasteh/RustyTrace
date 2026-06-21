@@ -17,17 +17,17 @@ if %errorLevel% equ 0 (
 ) else (
     echo [!] Not running as Administrator — launching with UAC elevation...
     echo.
-    powershell -Command "Start-Process '%~dp0target\debug\rustytrace.exe' -Verb RunAs"
+    powershell -Command "Start-Process '%~dp0target\release\rustytrace.exe' -Verb RunAs"
     exit /b
 )
 
-REM Run the debug build (use release for production)
-if exist "target\debug\rustytrace.exe" (
-    echo [OK] Launching debug build...
-    target\debug\rustytrace.exe
-) else if exist "target\release\rustytrace.exe" (
+REM Run the release build
+if exist "target\release\rustytrace.exe" (
     echo [OK] Launching release build...
     target\release\rustytrace.exe
+) else if exist "target\debug\rustytrace.exe" (
+    echo [OK] Launching debug build...
+    target\debug\rustytrace.exe
 ) else (
     echo [ERROR] No build found. Run 'cargo build' first.
     pause

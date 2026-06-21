@@ -192,20 +192,73 @@ impl RustyTraceApp {
         ctx.set_visuals(visuals);
 
         let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
         ctx.set_style(style);
     }
 
     fn draw_metric_card(ui: &mut egui::Ui, title: &str, value: String, color: egui::Color32) {
+        // Truncate long values to prevent overflow
+        let display_value = if value.len() > 20 {
+            format!("{}..", &value[..17])
+        } else {
+            value
+        };
+
         ui.group(|ui| {
+            ui.set_max_width(150.0);
             ui.vertical_centered(|ui| {
                 ui.label(
                     egui::RichText::new(title)
                         .small()
                         .color(egui::Color32::from_rgb(165, 175, 195)),
                 );
-                ui.label(egui::RichText::new(value).strong().size(18.0).color(color));
+                ui.label(
+                    egui::RichText::new(display_value)
+                        .strong()
+                        .size(16.0)
+                        .color(color),
+                );
+            });
+        });
+    }
+
+    fn truncate_value(value: &str, max_chars: usize) -> String {
+        if value.len() > max_chars {
+            format!("{}..", &value[..max_chars - 2])
+        } else {
+            value.to_string()
+        }
+    }
+
+    fn draw_status_bar(ui: &mut egui::Ui, wfp_status: &WFPStatus) {
+        let display_text = match wfp_status {
+            WFPStatus::Initializing => "Initializing…".to_string(),
+            WFPStatus::Ready => "Monitoring Ready".to_string(),
+            WFPStatus::Error(e) => Self::truncate_value(e, 30),
+            WFPStatus::NoAdminRights => "Monitoring Ready (No Admin)".to_string(),
+        };
+
+        let status_color = match wfp_status {
+            WFPStatus::Initializing => egui::Color32::YELLOW,
+            WFPStatus::Ready => egui::Color32::from_rgb(0, 200, 80),
+            WFPStatus::Error(_) => egui::Color32::RED,
+            WFPStatus::NoAdminRights => egui::Color32::LIGHT_BLUE,
+        };
+
+        ui.group(|ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("Status")
+                        .small()
+                        .color(egui::Color32::from_rgb(140, 150, 170)),
+                );
+                ui.label(
+                    egui::RichText::new(display_text)
+                        .strong()
+                        .size(15.0)
+                        .color(status_color),
+                );
             });
         });
     }
@@ -860,20 +913,26 @@ impl RustyTraceApp {
 
         // Main content
         egui::CentralPanel::default().show(ctx, |ui| {
+            // ── Title ───────────────────────────────────────────────────────
             ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("🦀 RustyTrace").size(26.0));
-                ui.label(egui::RichText::new("Network Monitor").color(egui::Color32::from_rgb(150, 165, 190)));
+                ui.heading(egui::RichText::new("🦀 RustyTrace").size(24.0));
+                ui.label(
+                    egui::RichText::new("Network Monitor")
+                        .color(egui::Color32::from_rgb(150, 165, 190))
+                        .size(16.0),
+                );
             });
 
-            let status_color = match &self.wfp_status {
-                WFPStatus::Initializing => egui::Color32::YELLOW,
-                WFPStatus::Ready => egui::Color32::GREEN,
-                WFPStatus::Error(_) => egui::Color32::RED,
-                WFPStatus::NoAdminRights => egui::Color32::LIGHT_BLUE,
-            };
+            ui.separator();
 
+            // ── Status bar ──────────────────────────────────────────────────
+            Self::draw_status_bar(ui, &self.wfp_status);
+
+            ui.separator();
+
+            // ── Metric cards row ────────────────────────────────────────────
             ui.horizontal_wrapped(|ui| {
-                Self::draw_metric_card(ui, "Status", self.wfp_status.to_string(), status_color);
+                ui.add_space(4.0);
                 Self::draw_metric_card(ui, "Flows", self.total_flows_seen.to_string(), egui::Color32::WHITE);
                 Self::draw_metric_card(ui, "Web", self.web_traffic.web_flow_count().to_string(), egui::Color32::LIGHT_BLUE);
                 Self::draw_metric_card(ui, "Rules", self.rule_table.rule_count().to_string(), egui::Color32::from_rgb(255, 210, 120));
@@ -881,35 +940,55 @@ impl RustyTraceApp {
             });
 
             ui.separator();
+
+            // ── Flow stats bar ──────────────────────────────────────────────
             self.draw_flow_stats_bar(ui);
 
-            ui.collapsing("Diagnostics", |ui| {
-                ui.monospace(format!(
-                    "initialized={} admin={} wfp_avail={} flows_captured={} flows_processed={}",
-                    self.wfp_backend.is_initialized(),
-                    self.wfp_backend.has_admin_rights(),
-                    self.wfp_backend.is_wfp_available(),
-                    self.wfp_backend.flow_count(),
-                    self.flow_processor.flow_count(),
-                ));
-            });
             ui.separator();
 
+            // ── Diagnostics (collapsed by default) ──────────────────────────
+            ui.collapsing("🔧 Diagnostics", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace(format!(
+                        "init={} admin={} wfp={} captured={} processed={}",
+                        self.wfp_backend.is_initialized(),
+                        self.wfp_backend.has_admin_rights(),
+                        self.wfp_backend.is_wfp_available(),
+                        self.wfp_backend.flow_count(),
+                        self.flow_processor.flow_count(),
+                    ));
+                });
+            });
+
+            ui.separator();
+
+            // ── Network Flows section ───────────────────────────────────────
             if self.show_flow_table {
-                ui.heading("Network Flows");
+                ui.horizontal(|ui| {
+                    ui.heading("Network Flows");
+                });
 
                 if self.flows.is_empty() {
                     if self.total_flows_seen == 0 && self.wfp_status == WFPStatus::NoAdminRights {
-                        ui.colored_label(egui::Color32::YELLOW, "Monitoring läuft per Windows-IP-Helper. Starte als Administrator, wenn Regeln wirklich blockieren sollen.");
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Monitoring läuft per Windows-IP-Helper. Starte als Administrator, wenn Regeln wirklich blockieren sollen.",
+                        );
                     } else if self.total_flows_seen == 0 && self.wfp_status == WFPStatus::Ready {
-                        ui.colored_label(egui::Color32::GREEN, "Monitoring ist aktiv. Neue TCP-Verbindungen erscheinen hier automatisch.");
+                        ui.colored_label(
+                            egui::Color32::GREEN,
+                            "Monitoring ist aktiv. Neue TCP-Verbindungen erscheinen hier automatisch.",
+                        );
                     } else if self.total_flows_seen == 0 {
                         ui.label("Waiting for flows...");
                     } else {
-                        ui.colored_label(egui::Color32::YELLOW, "All flows filtered out (check filters).");
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "All flows filtered out (check filters).",
+                        );
                     }
                 } else {
-                    // Use the FlowTableWidget
+                    // Use the FlowTableWidget (has its own scroll area)
                     self.flow_table.draw(ui);
 
                     // Sync flow selection → process table highlight
@@ -921,16 +1000,23 @@ impl RustyTraceApp {
                         }
                     }
                 }
+
                 ui.separator();
             }
 
+            // ── Processes section ───────────────────────────────────────────
             if self.show_process_table {
-                ui.heading("Processes");
+                ui.horizontal(|ui| {
+                    ui.heading("Processes");
+                });
 
                 if self.processes.is_empty() {
-                    ui.colored_label(egui::Color32::YELLOW, "No processes found. Will appear after first refresh.");
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "No processes found. Will appear after first refresh.",
+                    );
                 } else {
-                    // Use the ProcessTableWidget
+                    // Use the ProcessTableWidget (has its own scroll area)
                     self.process_table.draw(ui);
 
                     // Sync process selection → flow table PID filter
@@ -940,23 +1026,37 @@ impl RustyTraceApp {
                         self.flow_table.set_pid_filter(None);
                     }
                 }
+
                 ui.separator();
             }
 
+            // ── Web Traffic section ─────────────────────────────────────────
             if self.show_web_traffic {
-                ui.heading("Web Traffic");
+                ui.horizontal(|ui| {
+                    ui.heading("Web Traffic");
+                });
 
                 if self.web_traffic.web_flow_count() == 0 && self.total_flows_seen == 0 {
-                    ui.colored_label(egui::Color32::YELLOW, "Noch kein Web-Traffic erkannt. Öffne eine Website; TCP-Verbindungen auf 80/443 werden auch ohne Payload angezeigt.");
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "Noch kein Web-Traffic erkannt. Öffne eine Website; TCP-Verbindungen auf 80/443 werden auch ohne Payload angezeigt.",
+                    );
                 } else if self.web_traffic.web_flow_count() == 0 {
-                    ui.colored_label(egui::Color32::GREEN, "Network flows captured but no web traffic (TLS/HTTP) detected. Web traffic appears when processes make TLS handshakes or HTTP requests.");
+                    ui.colored_label(
+                        egui::Color32::GREEN,
+                        "Network flows captured but no web traffic (TLS/HTTP) detected. Web traffic appears when processes make TLS handshakes or HTTP requests.",
+                    );
                 } else {
                     self.web_traffic.draw(ui);
                 }
             }
 
+            // ── Access Rules section ────────────────────────────────────────
             if self.show_rules {
-                ui.heading("Access Rules");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.heading("Access Rules");
+                });
 
                 if self.rule_table.rule_count() == 0 {
                     ui.vertical_centered(|ui| {

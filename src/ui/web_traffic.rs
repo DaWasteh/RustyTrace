@@ -248,8 +248,13 @@ impl WebTrafficWidget {
 
         // ── Table ───────────────────────────────────────────────────────
         let selected_flow_id = self.selected_flow_id;
-        let filtered = self.filtered_flows();
-        if filtered.is_empty() {
+        // Clone filtered flows to owned data to avoid borrow conflicts with the scroll area closure
+        let filtered_owned: Vec<WebFlow> = self
+            .filtered_flows()
+            .iter()
+            .map(|f| (*f).clone())
+            .collect();
+        if filtered_owned.is_empty() {
             let msg = if !self.domain_filter.is_empty() || !self.protocol_filter.is_empty() {
                 "No web traffic matches the current filters."
             } else {
@@ -259,38 +264,44 @@ impl WebTrafficWidget {
             return;
         }
 
-        // Header row
-        ui.horizontal(|ui| {
-            ui.label("Domain / SNI").context_menu(|ui| {
-                ui.label("Column: Domain");
-            });
-            ui.label("Proto").context_menu(|ui| {
-                ui.label("Column: Protocol");
-            });
-            ui.label("Path").context_menu(|ui| {
-                ui.label("Column: Path");
-            });
-            ui.label("PID").context_menu(|ui| {
-                ui.label("Column: Process ID");
-            });
-            ui.label("Sent").context_menu(|ui| {
-                ui.label("Column: Bytes Sent");
-            });
-            ui.label("Recv").context_menu(|ui| {
-                ui.label("Column: Bytes Received");
-            });
-            ui.label("Time").context_menu(|ui| {
-                ui.label("Column: Timestamp");
-            });
-            ui.separator();
-            ui.label(format!("({} entries)", filtered.len()));
-        });
-        ui.separator();
+        let entry_count = filtered_owned.len();
 
-        // Data rows - collect click results to avoid borrow conflicts
-        let mut click_result: Option<(u64, Option<u32>)> = None;
+        // Use scroll area for the table
+        egui::ScrollArea::vertical()
+            .max_height(ui.available_height())
+            .show(ui, |ui| {
+                // Header row
+                ui.horizontal(|ui| {
+                    ui.label("Domain / SNI").context_menu(|ui| {
+                        ui.label("Column: Domain");
+                    });
+                    ui.label("Proto").context_menu(|ui| {
+                        ui.label("Column: Protocol");
+                    });
+                    ui.label("Path").context_menu(|ui| {
+                        ui.label("Column: Path");
+                    });
+                    ui.label("PID").context_menu(|ui| {
+                        ui.label("Column: Process ID");
+                    });
+                    ui.label("Sent").context_menu(|ui| {
+                        ui.label("Column: Bytes Sent");
+                    });
+                    ui.label("Recv").context_menu(|ui| {
+                        ui.label("Column: Bytes Received");
+                    });
+                    ui.label("Time").context_menu(|ui| {
+                        ui.label("Column: Timestamp");
+                    });
+                    ui.separator();
+                    ui.label(format!("({} entries)", entry_count));
+                });
+                ui.separator();
 
-        for flow in &filtered {
+                // Data rows - collect click results to avoid borrow conflicts
+                let mut click_result: Option<(u64, Option<u32>)> = None;
+
+                for flow in &filtered_owned {
             let _is_selected = selected_flow_id == Some(flow.flow_id);
 
             // Domain / SNI
@@ -366,13 +377,14 @@ impl WebTrafficWidget {
             }
         }
 
-        // Phase 6: Apply click result after borrows are released
-        if let Some((new_selected, matching_rule_id)) = click_result {
-            self.selected_flow_id = Some(new_selected);
-            if let Some(ref mut callback) = self.on_rule_filter_changed {
-                callback(matching_rule_id);
-            }
-        }
+                // Phase 6: Apply click result after borrows are released
+                if let Some((new_selected, matching_rule_id)) = click_result {
+                    self.selected_flow_id = Some(new_selected);
+                    if let Some(ref mut callback) = self.on_rule_filter_changed {
+                        callback(matching_rule_id);
+                    }
+                }
+            });
     }
 
     /// Format bytes to human-readable string

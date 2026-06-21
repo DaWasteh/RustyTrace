@@ -6,7 +6,7 @@ REM Change to the directory where this script lives
 cd /d "%~dp0"
 
 echo ============================================
-echo   RustyTrace - Setup & Installation
+echo   RustyTrace - Setup ^& Installation
 echo ============================================
 echo.
 
@@ -61,19 +61,9 @@ echo [OK] File association registered
 REM Create Start Menu shortcut
 echo.
 echo [3/3] Creating Start Menu shortcut...
-set STARTMENU=%APPDATA%\Microsoft\Windows\Start Menu\Programs\RustyTrace.lnk
 set SHORTCUT_DIR=%APPDATA%\Microsoft\Windows\Start Menu\Programs\
 
-powershell -Command "^
-    $shell = New-Object -ComObject WScript.Shell;^
-    $shortcut = $shell.CreateShortcut('%SHORTCUT_DIR%RustyTrace.lnk');^
-    $shortcut.TargetPath = '!EXE!';^
-    $shortcut.WorkingDirectory = '%~dp0';^
-    $shortcut.Description = 'RustyTrace Network Monitor';^
-    $shortcut.IconLocation = '!EXE!, 0';^
-    $shortcut.Save();^
-    Write-Host '[OK] Start Menu shortcut created'
-"
+powershell -Command "$shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut('%SHORTCUT_DIR%RustyTrace.lnk'); $shortcut.TargetPath = '!EXE!'; $shortcut.WorkingDirectory = '%~dp0'; $shortcut.Description = 'RustyTrace Network Monitor'; $shortcut.IconLocation = '!EXE!, 0'; $shortcut.Save(); Write-Host '[OK] Start Menu shortcut created'"
 
 echo.
 echo ============================================
@@ -85,7 +75,7 @@ echo   - Double-click any .rtrace file to open it
 echo   - Admin rights will be requested via UAC
 echo   - A Start Menu shortcut has been created
 echo.
-echo To start monitoring, run rustytrace.exe
+echo To start monitoring, run start.bat or rustytrace.exe
 echo To uninstall, run: rustytrace --uninstall-assoc
 echo.
 pause
