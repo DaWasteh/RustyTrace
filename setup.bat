@@ -2,6 +2,9 @@
 chcp 65001 >nul 2>&1
 setlocal enabledelayedexpansion
 
+REM Change to the directory where this script lives
+cd /d "%~dp0"
+
 echo ============================================
 echo   RustyTrace - Setup & Installation
 echo ============================================
