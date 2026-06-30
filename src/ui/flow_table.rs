@@ -9,6 +9,7 @@
 use eframe::egui;
 
 use crate::core::NetworkFlow;
+use crate::ui::theme;
 
 // ── Column definitions ──────────────────────────────────────────────────────
 
@@ -204,26 +205,10 @@ impl FlowTableWidget {
 
     fn protocol_color(protocol: &str) -> egui::Color32 {
         match protocol {
-            "TCP" => egui::Color32::from_rgb(100, 255, 100), // 🟢 green
-            "UDP" => egui::Color32::from_rgb(100, 180, 255), // 🔵 blue
-            "ICMP" => egui::Color32::from_rgb(255, 230, 100), // 🟡 yellow
-            _ => egui::Color32::from_rgb(200, 200, 200),     // neutral
-        }
-    }
-
-    fn row_background_color(is_selected: bool) -> egui::Color32 {
-        if is_selected {
-            egui::Color32::from_rgb(60, 90, 140)
-        } else {
-            egui::Color32::from_rgb(30, 30, 35)
-        }
-    }
-
-    fn row_text_color(is_selected: bool) -> egui::Color32 {
-        if is_selected {
-            egui::Color32::WHITE
-        } else {
-            egui::Color32::from_rgb(220, 220, 220)
+            "TCP" => theme::GREEN,
+            "UDP" => theme::ACCENT,
+            "ICMP" => theme::YELLOW,
+            _ => theme::TEXT_MUTED,
         }
     }
 
@@ -305,8 +290,8 @@ impl FlowTableWidget {
         let available_width = ui.available_width();
         let col_widths: [f32; 9] = ratios.map(|r| (r / total_ratio) * available_width);
 
-        let header_height = 22.0;
-        let row_height = 20.0;
+        let header_height = 28.0;
+        let row_height = 24.0;
 
         // ── Draw header ──────────────────────────────────────────────────
         let (header_rect, _header_response) = ui.allocate_exact_size(
@@ -314,7 +299,8 @@ impl FlowTableWidget {
             egui::Sense::hover(),
         );
 
-        let mut cursor_x = header_rect.min.x;
+        let x_origin = header_rect.min.x;
+        let mut cursor_x = x_origin;
         for (idx, &col) in all_columns.iter().enumerate() {
             let col_rect = egui::Rect::from_min_size(
                 egui::pos2(cursor_x, header_rect.min.y),
@@ -327,28 +313,24 @@ impl FlowTableWidget {
                 .map(|(s, _)| *s == col)
                 .unwrap_or(false);
             let bg = if is_sorted {
-                egui::Color32::from_rgb(50, 70, 110)
+                theme::HEADER_BG_SORTED
             } else {
-                egui::Color32::from_rgb(40, 42, 50)
+                theme::HEADER_BG
             };
-            ui.painter().rect_filled(col_rect, 2.0, bg);
+            ui.painter().rect_filled(col_rect, egui::Rounding::same(3.0), bg);
 
             let mut label = col.label().to_string();
             if is_sorted {
                 let (_, asc) = self.sort_state.unwrap();
-                if asc {
-                    label.push_str(" ▲");
-                } else {
-                    label.push_str(" ▼");
-                }
+                label.push_str(if asc { " ▲" } else { " ▼" });
             }
 
             ui.painter().text(
                 col_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 label,
-                egui::FontId::new(11.0, egui::FontFamily::Monospace),
-                egui::Color32::from_rgb(180, 190, 210),
+                theme::mono(12.5),
+                theme::TEXT,
             );
 
             // Click to sort
@@ -369,38 +351,37 @@ impl FlowTableWidget {
                 ui.ctx().request_repaint();
             }
 
-            // Column separator
-            ui.painter().line_segment(
-                [
-                    egui::pos2(cursor_x + col_widths[idx], header_rect.min.y),
-                    egui::pos2(cursor_x + col_widths[idx], header_rect.max.y),
-                ],
-                (1.0, egui::Color32::from_rgb(60, 65, 80)),
-            );
-
             cursor_x += col_widths[idx];
         }
 
+        // Header bottom rule
+        ui.painter().line_segment(
+            [
+                egui::pos2(x_origin, header_rect.max.y),
+                egui::pos2(x_origin + available_width, header_rect.max.y),
+            ],
+            (1.0, theme::GRID_LINE),
+        );
+
         // ── Draw data rows ───────────────────────────────────────────────
         let scroll_area = egui::ScrollArea::vertical()
-            .max_height(ui.available_height() - header_height - 10.0)
+            .max_height(ui.available_height().max(row_height * 6.0))
             .auto_shrink([false, false]);
 
         scroll_area.show(ui, |ui| {
-            let cursor_x = header_rect.min.x;
-            let mut row_y = header_rect.max.y;
-
-            for flow in display_flows.iter().take(self.max_rows) {
+            for (row_idx, flow) in display_flows.iter().take(self.max_rows).enumerate() {
                 let is_selected = self.selected_flow_id == Some(flow.flow_id);
-                let row_y_start = row_y;
-                let row_rect = egui::Rect::from_min_size(
-                    egui::pos2(cursor_x, row_y),
-                    egui::vec2(available_width, row_height),
-                );
+                let zebra = row_idx % 2 == 1;
 
-                // Row background
-                ui.painter()
-                    .rect_filled(row_rect, 1.0, Self::row_background_color(is_selected));
+                let response = ui.allocate_response(
+                    egui::vec2(available_width, row_height),
+                    egui::Sense::click(),
+                );
+                let row_rect = response.rect;
+                let hovered = response.hovered();
+
+                let bg = theme::row_bg(is_selected, hovered, zebra);
+                ui.painter().rect_filled(row_rect, 1.0, bg);
 
                 // Left edge highlight for selected
                 if is_selected {
@@ -409,11 +390,15 @@ impl FlowTableWidget {
                             egui::pos2(row_rect.min.x, row_rect.min.y),
                             egui::pos2(row_rect.min.x, row_rect.max.y),
                         ],
-                        (2.0, egui::Color32::from_rgb(100, 160, 255)),
+                        (3.0, theme::ACCENT),
                     );
                 }
 
-                let text_col = Self::row_text_color(is_selected);
+                let text_col = if is_selected {
+                    egui::Color32::WHITE
+                } else {
+                    theme::TEXT
+                };
                 let proto_color = Self::protocol_color(&flow.protocol.to_string());
 
                 // Column values
@@ -421,7 +406,7 @@ impl FlowTableWidget {
                     format!("{}", flow.flow_id),
                     format!("{}", flow.process_pid),
                     if flow.process_name.len() > 16 {
-                        format!("{}..", &flow.process_name[..13])
+                        format!("{}…", &flow.process_name[..14])
                     } else {
                         flow.process_name.clone()
                     },
@@ -434,13 +419,13 @@ impl FlowTableWidget {
                 ];
 
                 let dir_color = if flow.direction.to_uppercase().contains("OUTBOUND") {
-                    egui::Color32::from_rgb(130, 220, 130)
+                    theme::GREEN
                 } else {
-                    egui::Color32::from_rgb(130, 180, 255)
+                    theme::CYAN
                 };
 
                 let colors: [egui::Color32; 9] = [
-                    text_col,
+                    theme::TEXT_DIM,
                     text_col,
                     text_col,
                     dir_color,
@@ -451,40 +436,23 @@ impl FlowTableWidget {
                     text_col,
                 ];
 
+                let mut cx = row_rect.min.x;
                 for (idx, (text, color)) in values.iter().zip(colors.iter()).enumerate() {
-                    let x = cursor_x + col_widths[idx] + 6.0;
-                    let y = row_y + row_height / 2.0;
                     ui.painter().text(
-                        egui::pos2(x, y),
+                        egui::pos2(cx + 8.0, row_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         text.clone(),
-                        egui::FontId::new(10.0, egui::FontFamily::Monospace),
+                        theme::mono(12.0),
                         *color,
                     );
+                    cx += col_widths[idx];
                 }
 
-                // Column separators
-                let mut sep_x = cursor_x;
-                for &w in &col_widths {
-                    sep_x += w;
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(sep_x, row_y_start),
-                            egui::pos2(sep_x, row_y_start + row_height),
-                        ],
-                        (0.5, egui::Color32::from_rgb(55, 58, 70)),
-                    );
-                }
-
-                // Row click detection
-                let response =
-                    ui.interact(row_rect, egui::Id::new(flow.flow_id), egui::Sense::click());
+                // Row click → select + filter by PID and matching rule
                 if response.clicked() {
-                    // Clicking a flow selects it AND filters by PID and matching rule
                     self.selected_flow_id = Some(flow.flow_id);
                     self.pid_filter = Some(flow.process_pid);
 
-                    // Find matching rule for this flow's process
                     let matching_rules: Vec<u32> = crate::core::get_rule_set()
                         .get_rules()
                         .into_iter()
@@ -502,7 +470,6 @@ impl FlowTableWidget {
                         .map(|r| r.rule_id)
                         .collect();
 
-                    // Set rule filter to the first matching rule (or clear if none)
                     if let Some(rule_id) = matching_rules.first() {
                         self.rule_filter = Some(*rule_id);
                     } else {
@@ -511,18 +478,7 @@ impl FlowTableWidget {
 
                     ui.ctx().request_repaint();
                 }
-
-                row_y += row_height;
             }
-
-            // Bottom border
-            ui.painter().line_segment(
-                [
-                    egui::pos2(cursor_x, row_y),
-                    egui::pos2(cursor_x + available_width, row_y),
-                ],
-                (1.0, egui::Color32::from_rgb(60, 65, 80)),
-            );
         });
     }
 }

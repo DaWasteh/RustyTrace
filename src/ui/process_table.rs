@@ -10,6 +10,7 @@
 use eframe::egui;
 
 use crate::core::{NetworkFlow, ProcessInfo};
+use crate::ui::theme;
 
 // ── Column definitions ──────────────────────────────────────────────────────
 
@@ -208,23 +209,7 @@ impl ProcessTableWidget {
         }
     }
 
-    fn row_bg(is_selected: bool) -> egui::Color32 {
-        if is_selected {
-            egui::Color32::from_rgb(50, 75, 130)
-        } else {
-            egui::Color32::from_rgb(30, 32, 38)
-        }
-    }
-
-    fn row_text(is_selected: bool) -> egui::Color32 {
-        if is_selected {
-            egui::Color32::WHITE
-        } else {
-            egui::Color32::from_rgb(210, 215, 225)
-        }
-    }
-
-    // ── Draw ──────────────────────────────────────────────────────────────
+    // ── Draw ─────────────────────────────────────────────────────────────────────
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         let all_columns = [
@@ -236,45 +221,44 @@ impl ProcessTableWidget {
         ];
 
         // Column width ratios
-        let ratios: [f32; 5] = [55.0, 180.0, 280.0, 160.0, 50.0];
+        let ratios: [f32; 5] = [60.0, 190.0, 300.0, 170.0, 60.0];
         let total_ratio: f32 = ratios.iter().sum();
         let available = ui.available_width();
         let col_w: [f32; 5] = ratios.map(|r| (r / total_ratio) * available);
-        let header_h: f32 = 24.0;
-        let row_h: f32 = 22.0;
+        let header_h: f32 = 28.0;
+        let row_h: f32 = 24.0;
 
-        // ── Search bar + header row ───────────────────────────────────────
+        // ── Search bar + count ──────────────────────────────────────────
         ui.horizontal(|ui| {
-            // Search field using TextEdit::singleline
             ui.add_sized(
-                [260.0, ui.spacing().interact_size.y],
+                [280.0, ui.spacing().interact_size.y],
                 egui::TextEdit::singleline(&mut self.search_text)
-                    .hint_text("🔍 Filter by PID or name…"),
+                    .hint_text("🔍  Filter by PID or name…"),
             );
 
-            if !self.search_text.is_empty() {
-                if ui.small("✕").clicked() {
-                    self.search_text.clear();
-                }
+            if !self.search_text.is_empty() && ui.small("✕").clicked() {
+                self.search_text.clear();
             }
 
             let visible = self.visible_processes().len();
-            ui.label(format!("{} / {} processes", visible, self.processes.len()));
+            ui.label(
+                egui::RichText::new(format!("{} / {} processes", visible, self.processes.len()))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
 
-            // "View all flows" button when a process is selected
-            if self.selected_pid.is_some() {
-                if ui.small("📡 Show flows").clicked() {
-                    ui.ctx().request_repaint();
-                }
+            if self.selected_pid.is_some() && ui.small("📡 Show flows").clicked() {
+                ui.ctx().request_repaint();
             }
         });
-        ui.separator();
+        ui.add_space(4.0);
 
         // ── Header ────────────────────────────────────────────────────────
         let (header_rect, _header_resp) =
             ui.allocate_exact_size(egui::vec2(available, header_h), egui::Sense::hover());
 
-        let mut cx = header_rect.min.x;
+        let x_origin = header_rect.min.x;
+        let mut cx = x_origin;
         for (idx, &col) in all_columns.iter().enumerate() {
             let rect = egui::Rect::from_min_size(
                 egui::pos2(cx, header_rect.min.y),
@@ -286,11 +270,11 @@ impl ProcessTableWidget {
                 .map(|(s, _)| *s == col)
                 .unwrap_or(false);
             let bg = if is_sorted {
-                egui::Color32::from_rgb(50, 70, 110)
+                theme::HEADER_BG_SORTED
             } else {
-                egui::Color32::from_rgb(40, 42, 50)
+                theme::HEADER_BG
             };
-            ui.painter().rect_filled(rect, 2.0, bg);
+            ui.painter().rect_filled(rect, egui::Rounding::same(3.0), bg);
 
             let mut lbl = col.label().to_string();
             if is_sorted {
@@ -301,14 +285,13 @@ impl ProcessTableWidget {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 lbl,
-                egui::FontId::new(10.0, egui::FontFamily::Monospace),
-                egui::Color32::from_rgb(180, 190, 210),
+                theme::mono(12.5),
+                theme::TEXT,
             );
 
-            // Click to sort
             let resp = ui.interact(
                 rect,
-                egui::Id::new(format!("sort_{}", idx as u32)),
+                egui::Id::new(("proc_header", idx)),
                 egui::Sense::click(),
             );
             if resp.clicked() {
@@ -322,200 +305,164 @@ impl ProcessTableWidget {
                 self.sort_by_column(col, new_asc);
                 ui.ctx().request_repaint();
             }
-
-            ui.painter().line_segment(
-                [
-                    egui::pos2(cx + col_w[idx], header_rect.min.y),
-                    egui::pos2(cx + col_w[idx], header_rect.max.y),
-                ],
-                (1.0, egui::Color32::from_rgb(60, 65, 80)),
-            );
             cx += col_w[idx];
         }
 
-        // ── Data rows ─────────────────────────────────────────────────────
+        // Header bottom rule
+        ui.painter().line_segment(
+            [
+                egui::pos2(x_origin, header_rect.max.y),
+                egui::pos2(x_origin + available, header_rect.max.y),
+            ],
+            (1.0, theme::GRID_LINE),
+        );
+
+        // ── Data rows (scrollable) ───────────────────────────────────────
         let visible = self.visible_processes();
-        let mut ry = header_rect.max.y;
-        let x_origin = header_rect.min.x;
+        let scroll_area = egui::ScrollArea::vertical()
+            .max_height(ui.available_height().max(row_h * 6.0))
+            .auto_shrink([false, false]);
 
-        for proc_ref in &visible {
-            let pid = proc_ref.pid;
-            let is_selected = self.selected_pid == Some(pid);
-            let y0 = ry;
+        scroll_area.show(ui, |ui| {
+            for (row_idx, proc_ref) in visible.iter().enumerate() {
+                let pid = proc_ref.pid;
+                let is_selected = self.selected_pid == Some(pid);
+                let zebra = row_idx % 2 == 1;
 
-            let row_rect =
-                egui::Rect::from_min_size(egui::pos2(x_origin, ry), egui::vec2(available, row_h));
-
-            ui.painter()
-                .rect_filled(row_rect, 1.0, Self::row_bg(is_selected));
-
-            if is_selected {
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(row_rect.min.x, row_rect.min.y),
-                        egui::pos2(row_rect.min.x, row_rect.max.y),
-                    ],
-                    (2.0, egui::Color32::from_rgb(100, 160, 255)),
+                let resp = ui.allocate_response(
+                    egui::vec2(available, row_h),
+                    egui::Sense::click(),
                 );
-            }
+                let row_rect = resp.rect;
+                let hovered = resp.hovered();
 
-            let txt = Self::row_text(is_selected);
-            let stats = self.net_stats.get(&pid).cloned().unwrap_or_default();
+                let bg = theme::row_bg(is_selected, hovered, zebra);
+                ui.painter().rect_filled(row_rect, 1.0, bg);
 
-            // Col 0: PID
-            let x0 = x_origin;
-            ui.painter().text(
-                egui::pos2(x0 + 6.0, ry + row_h / 2.0),
-                egui::Align2::LEFT_CENTER,
-                format!("{}", pid),
-                egui::FontId::new(10.0, egui::FontFamily::Monospace),
-                txt,
-            );
+                if is_selected {
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(row_rect.min.x, row_rect.min.y),
+                            egui::pos2(row_rect.min.x, row_rect.max.y),
+                        ],
+                        (3.0, theme::ACCENT),
+                    );
+                }
 
-            // Col 1: Name
-            let x1 = x0 + col_w[0];
-            let name = if proc_ref.name.len() > 22 {
-                format!("{}..", &proc_ref.name[..19])
-            } else {
-                proc_ref.name.clone()
-            };
-            ui.painter().text(
-                egui::pos2(x1 + 6.0, ry + row_h / 2.0),
-                egui::Align2::LEFT_CENTER,
-                name,
-                egui::FontId::new(10.0, egui::FontFamily::Monospace),
-                txt,
-            );
+                let txt = if is_selected {
+                    egui::Color32::WHITE
+                } else {
+                    theme::TEXT
+                };
+                let stats = self.net_stats.get(&pid).cloned().unwrap_or_default();
+                let active = stats.has_activity();
+                let mid_y = row_rect.center().y;
 
-            // Col 2: Path
-            let x2 = x1 + col_w[1];
-            let path = if proc_ref.path.len() > 42 {
-                format!("{}..", &proc_ref.path[..39])
-            } else {
-                proc_ref.path.clone()
-            };
-            let path_color = if proc_ref.path.is_empty() {
-                egui::Color32::from_rgb(100, 100, 120)
-            } else {
-                txt
-            };
-            ui.painter().text(
-                egui::pos2(x2 + 6.0, ry + row_h / 2.0),
-                egui::Align2::LEFT_CENTER,
-                path,
-                egui::FontId::new(10.0, egui::FontFamily::Monospace),
-                path_color,
-            );
+                // Build cell texts + colors
+                let name = if proc_ref.name.len() > 24 {
+                    format!("{}…", &proc_ref.name[..22])
+                } else {
+                    proc_ref.name.clone()
+                };
+                let path = if proc_ref.path.len() > 46 {
+                    format!("{}…", &proc_ref.path[..44])
+                } else {
+                    proc_ref.path.clone()
+                };
+                let path_color = if proc_ref.path.is_empty() {
+                    theme::TEXT_DIM
+                } else {
+                    theme::TEXT_MUTED
+                };
+                let net_text = if active {
+                    format!(
+                        "↑ {}  ↓ {}",
+                        Self::format_bytes(stats.bytes_sent),
+                        Self::format_bytes(stats.bytes_received),
+                    )
+                } else {
+                    "—".to_string()
+                };
+                let net_color = if active { theme::GREEN } else { theme::TEXT_DIM };
+                let (status, status_color) = if active {
+                    ("●", theme::GREEN)
+                } else {
+                    ("○", theme::TEXT_DIM)
+                };
 
-            // Col 3: Network Activity
-            let x3 = x2 + col_w[2];
-            let net_text = if stats.has_activity() {
-                format!(
-                    "↑ {}  ↓ {}",
-                    Self::format_bytes(stats.bytes_sent),
-                    Self::format_bytes(stats.bytes_received),
-                )
-            } else {
-                "—".to_string()
-            };
-            let net_color = if stats.has_activity() {
-                egui::Color32::from_rgb(130, 220, 130)
-            } else {
-                egui::Color32::from_rgb(80, 80, 100)
-            };
-            ui.painter().text(
-                egui::pos2(x3 + 6.0, ry + row_h / 2.0),
-                egui::Align2::LEFT_CENTER,
-                net_text,
-                egui::FontId::new(10.0, egui::FontFamily::Monospace),
-                net_color,
-            );
-
-            // Col 4: Status indicator
-            let x4 = x3 + col_w[3];
-            let status = if stats.has_activity() { "●" } else { "○" };
-            let status_color = if stats.has_activity() {
-                egui::Color32::from_rgb(100, 255, 100)
-            } else {
-                egui::Color32::from_rgb(80, 80, 100)
-            };
-            ui.painter().text(
-                egui::pos2(x4 + col_w[4] / 2.0, ry + row_h / 2.0),
-                egui::Align2::CENTER_CENTER,
-                status,
-                egui::FontId::new(12.0, egui::FontFamily::Monospace),
-                status_color,
-            );
-
-            // Column separators
-            let mut sx = x_origin;
-            for &w in &col_w {
-                sx += w;
-                ui.painter().line_segment(
-                    [egui::pos2(sx, y0), egui::pos2(sx, y0 + row_h)],
-                    (0.5, egui::Color32::from_rgb(55, 58, 70)),
+                // Col 0: PID
+                ui.painter().text(
+                    egui::pos2(row_rect.min.x + 8.0, mid_y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{}", pid),
+                    theme::mono(12.0),
+                    theme::TEXT_DIM,
                 );
-            }
+                // Col 1: Name
+                ui.painter().text(
+                    egui::pos2(row_rect.min.x + col_w[0] + 8.0, mid_y),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    theme::mono(12.0),
+                    txt,
+                );
+                // Col 2: Path
+                ui.painter().text(
+                    egui::pos2(row_rect.min.x + col_w[0] + col_w[1] + 8.0, mid_y),
+                    egui::Align2::LEFT_CENTER,
+                    path,
+                    theme::mono(11.5),
+                    path_color,
+                );
+                // Col 3: Network Activity
+                ui.painter().text(
+                    egui::pos2(row_rect.min.x + col_w[0] + col_w[1] + col_w[2] + 8.0, mid_y),
+                    egui::Align2::LEFT_CENTER,
+                    net_text,
+                    theme::mono(12.0),
+                    net_color,
+                );
+                // Col 4: Status indicator (centered)
+                ui.painter().text(
+                    egui::pos2(
+                        row_rect.min.x + col_w[0] + col_w[1] + col_w[2] + col_w[3] + col_w[4] / 2.0,
+                        mid_y,
+                    ),
+                    egui::Align2::CENTER_CENTER,
+                    status,
+                    theme::mono(13.0),
+                    status_color,
+                );
 
-            // Row click → select process AND set rule filter (Phase 6)
-            let resp = ui.interact(row_rect, egui::Id::new(pid), egui::Sense::click());
-            if resp.clicked() {
-                self.selected_pid = Some(pid);
+                // Row click → select process + matching rule filter
+                if resp.clicked() {
+                    self.selected_pid = Some(pid);
 
-                // Find matching rule for this process
-                let proc_name = &self
-                    .processes
-                    .iter()
-                    .find(|p| p.pid == pid)
-                    .map(|p| p.name.to_lowercase());
-                let proc_path = &self
-                    .processes
-                    .iter()
-                    .find(|p| p.pid == pid)
-                    .map(|p| p.path.to_lowercase());
+                    let proc_name_lc = proc_ref.name.to_lowercase();
+                    let proc_path_lc = proc_ref.path.to_lowercase();
 
-                let matching_rule_id: Option<u32> = crate::core::get_rule_set()
-                    .get_rules()
-                    .into_iter()
-                    .filter(|r| r.enabled)
-                    .find(|r| {
-                        if let Some(ref name) = proc_name {
-                            name.contains(&r.process_path.to_lowercase())
-                        } else {
-                            false
-                        }
-                    })
-                    .or_else(|| {
-                        if let Some(ref path) = proc_path {
+                    let matching_rule_id: Option<u32> = crate::core::get_rule_set()
+                        .get_rules()
+                        .into_iter()
+                        .filter(|r| r.enabled)
+                        .find(|r| proc_name_lc.contains(&r.process_path.to_lowercase()))
+                        .or_else(|| {
                             crate::core::get_rule_set()
                                 .get_rules()
                                 .into_iter()
                                 .filter(|r| r.enabled)
-                                .find(|r| path.contains(&r.process_path.to_lowercase()))
-                        } else {
-                            None
-                        }
-                    })
-                    .map(|r| r.rule_id);
+                                .find(|r| proc_path_lc.contains(&r.process_path.to_lowercase()))
+                        })
+                        .map(|r| r.rule_id);
 
-                if let Some(ref mut callback) = self.on_rule_filter_changed {
-                    callback(matching_rule_id);
+                    if let Some(ref mut callback) = self.on_rule_filter_changed {
+                        callback(matching_rule_id);
+                    }
+
+                    ui.ctx().request_repaint();
                 }
-
-                ui.ctx().request_repaint();
             }
-
-            ry += row_h;
-        }
-
-        // Bottom border
-        ui.painter().line_segment(
-            [
-                egui::pos2(x_origin, ry),
-                egui::pos2(x_origin + available, ry),
-            ],
-            (1.0, egui::Color32::from_rgb(60, 65, 80)),
-        );
+        });
     }
 }
 

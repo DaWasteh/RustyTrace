@@ -23,6 +23,13 @@ pub struct AppConfig {
     pub wfp_enabled: bool,
     /// Auto-start Windows service
     pub auto_start_service: bool,
+    /// UI zoom factor (1.0 = native). Applied via egui zoom_factor.
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
 }
 
 impl Default for AppConfig {
@@ -35,6 +42,7 @@ impl Default for AppConfig {
             default_rule_action: "allow".to_string(),
             wfp_enabled: true,
             auto_start_service: false,
+            ui_scale: default_ui_scale(),
         }
     }
 }

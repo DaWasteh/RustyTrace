@@ -4,6 +4,7 @@ use crate::ui::flow_table::FlowTableWidget;
 use crate::ui::process_table::ProcessTableWidget;
 use crate::ui::rule_dialog::RuleDialogState;
 use crate::ui::rule_table::RuleTableWidget;
+use crate::ui::theme;
 use crate::ui::web_traffic::WebTrafficWidget;
 use crate::wfp::WFPBackend;
 
@@ -16,12 +17,29 @@ struct WfpFilterManager {
 /// Main Application State for egui
 use eframe::egui;
 
+/// Which view is currently shown in the central panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Flows,
+    Processes,
+    Web,
+    Rules,
+}
+
+impl ActiveTab {
+    fn title(self) -> &'static str {
+        match self {
+            ActiveTab::Flows => "Network Flows",
+            ActiveTab::Processes => "Processes",
+            ActiveTab::Web => "Web Traffic",
+            ActiveTab::Rules => "Access Rules",
+        }
+    }
+}
+
 /// Main application state
 pub struct RustyTraceApp {
     // UI state
-    show_flow_table: bool,
-    show_process_table: bool,
-    show_web_traffic: bool,
     show_settings: bool,
 
     // Data
@@ -57,7 +75,6 @@ pub struct RustyTraceApp {
     icmp_count: u64,
 
     // Rule Engine UI
-    show_rules: bool,
     rule_dialog: RuleDialogState,
     rule_table: RuleTableWidget,
 
@@ -70,6 +87,14 @@ pub struct RustyTraceApp {
     trace_mode: bool,
     /// Path of the loaded trace file (if in trace mode)
     trace_path: Option<std::path::PathBuf>,
+
+    // ── Redesigned UI state ───────────────────────────────────────────
+    /// Currently active view in the central panel.
+    active_tab: ActiveTab,
+    /// User-controlled UI zoom factor (1.0 = native). Persisted in config.
+    ui_scale: f32,
+    /// Show the Diagnostics collapsible.
+    show_diagnostics: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +149,9 @@ impl RustyTraceApp {
 
         let refresh_interval = (config.refresh_interval_ms as f32 / 1000.0).clamp(0.1, 5.0);
         let max_display_flows = config.max_flows_displayed.clamp(50, 1000);
+        let ui_scale = config.ui_scale.clamp(0.6, 3.0);
+        // Apply startup zoom so the very first frame already respects it.
+        cc.egui_ctx.set_zoom_factor(ui_scale);
         let mut flow_table = FlowTableWidget::new();
         flow_table.set_max_rows(max_display_flows);
 
@@ -141,9 +169,6 @@ impl RustyTraceApp {
         let icmp = initial_flows.iter().filter(|f| matches!(f.protocol, crate::types::ProtocolType::Icmp | crate::types::ProtocolType::IcmpV6)).count();
 
         Self {
-            show_flow_table: true,
-            show_process_table: true,
-            show_web_traffic: true,
             show_settings: false,
             flows: initial_flows,
             web_flows: Vec::new(),
@@ -168,7 +193,6 @@ impl RustyTraceApp {
             icmp_count: icmp as u64,
 
             // Rule Engine UI
-            show_rules: false,
             rule_dialog: RuleDialogState::new(),
             rule_table: RuleTableWidget::new(),
 
@@ -179,88 +203,25 @@ impl RustyTraceApp {
             // Trace mode
             trace_mode: in_trace_mode,
             trace_path,
+
+            // Redesigned UI
+            active_tab: ActiveTab::Flows,
+            ui_scale,
+            show_diagnostics: false,
         }
     }
 
     fn configure_visuals(ctx: &egui::Context) {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(14, 17, 24);
-        visuals.window_fill = egui::Color32::from_rgb(20, 24, 33);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(8, 10, 15);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(56, 114, 220);
-        visuals.hyperlink_color = egui::Color32::from_rgb(120, 180, 255);
-        ctx.set_visuals(visuals);
-
-        let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-        style.spacing.button_padding = egui::vec2(10.0, 6.0);
-        ctx.set_style(style);
+        theme::apply(ctx);
     }
 
-    fn draw_metric_card(ui: &mut egui::Ui, title: &str, value: String, color: egui::Color32) {
-        // Truncate long values to prevent overflow
-        let display_value = if value.len() > 20 {
-            format!("{}..", &value[..17])
-        } else {
-            value
-        };
-
-        ui.group(|ui| {
-            ui.set_max_width(150.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new(title)
-                        .small()
-                        .color(egui::Color32::from_rgb(165, 175, 195)),
-                );
-                ui.label(
-                    egui::RichText::new(display_value)
-                        .strong()
-                        .size(16.0)
-                        .color(color),
-                );
-            });
-        });
-    }
-
-    fn truncate_value(value: &str, max_chars: usize) -> String {
-        if value.len() > max_chars {
-            format!("{}..", &value[..max_chars - 2])
-        } else {
-            value.to_string()
+    fn status_colors(wfp_status: &WFPStatus) -> (egui::Color32, &'static str) {
+        match wfp_status {
+            WFPStatus::Initializing => (theme::YELLOW, "Initializing…"),
+            WFPStatus::Ready => (theme::GREEN, "Monitoring ready"),
+            WFPStatus::Error(_) => (theme::RED, "Error"),
+            WFPStatus::NoAdminRights => (theme::CYAN, "Ready (no admin)"),
         }
-    }
-
-    fn draw_status_bar(ui: &mut egui::Ui, wfp_status: &WFPStatus) {
-        let display_text = match wfp_status {
-            WFPStatus::Initializing => "Initializing…".to_string(),
-            WFPStatus::Ready => "Monitoring Ready".to_string(),
-            WFPStatus::Error(e) => Self::truncate_value(e, 30),
-            WFPStatus::NoAdminRights => "Monitoring Ready (No Admin)".to_string(),
-        };
-
-        let status_color = match wfp_status {
-            WFPStatus::Initializing => egui::Color32::YELLOW,
-            WFPStatus::Ready => egui::Color32::from_rgb(0, 200, 80),
-            WFPStatus::Error(_) => egui::Color32::RED,
-            WFPStatus::NoAdminRights => egui::Color32::LIGHT_BLUE,
-        };
-
-        ui.group(|ui| {
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new("Status")
-                        .small()
-                        .color(egui::Color32::from_rgb(140, 150, 170)),
-                );
-                ui.label(
-                    egui::RichText::new(display_text)
-                        .strong()
-                        .size(15.0)
-                        .color(status_color),
-                );
-            });
-        });
     }
 
     // ── Trace File Operations ─────────────────────────────────────────
@@ -774,43 +735,15 @@ impl RustyTraceApp {
         self.sync_rules_to_wfp();
     }
 
-    /// Draw the live flow statistics bar
+    /// Draw the live flow statistics bar (compact chips).
     fn draw_flow_stats_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            // Total flows
-            ui.label("📊 Total: ");
-            ui.colored_label(egui::Color32::WHITE, format!("{}", self.total_flows_seen));
-
-            // Inbound / Outbound
+            theme::chip(ui, "IN", &self.inbound_count.to_string(), theme::CYAN);
+            theme::chip(ui, "OUT", &self.outbound_count.to_string(), theme::GREEN);
             ui.separator();
-            ui.label("⬇️ IN: ");
-            ui.colored_label(
-                egui::Color32::from_rgb(130, 180, 255),
-                format!("{}", self.inbound_count),
-            );
-            ui.label(" ⬆️ OUT: ");
-            ui.colored_label(
-                egui::Color32::LIGHT_GREEN,
-                format!("{}", self.outbound_count),
-            );
-
-            // Protocol breakdown
-            ui.separator();
-            ui.label("🔴 TCP: ");
-            ui.colored_label(
-                egui::Color32::from_rgb(100, 255, 100),
-                format!("{}", self.tcp_count),
-            );
-            ui.label(" 🔵 UDP: ");
-            ui.colored_label(
-                egui::Color32::from_rgb(100, 180, 255),
-                format!("{}", self.udp_count),
-            );
-            ui.label(" 🟡 ICMP: ");
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 230, 100),
-                format!("{}", self.icmp_count),
-            );
+            theme::chip(ui, "TCP", &self.tcp_count.to_string(), theme::GREEN);
+            theme::chip(ui, "UDP", &self.udp_count.to_string(), theme::ACCENT);
+            theme::chip(ui, "ICMP", &self.icmp_count.to_string(), theme::YELLOW);
         });
     }
 
@@ -829,304 +762,338 @@ impl RustyTraceApp {
             self.refresh_processes();
             self.refresh_flows();
             self.last_refresh_time = now;
-            // Request repaint so the UI updates after data refresh
             ctx.request_repaint();
         }
 
         // Phase 6: Bidirectional sync between all widgets
         self.sync_widget_states();
 
-        // Menu bar
-        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.menu_button("File", |ui| {
-                    if !self.trace_mode {
-                        if ui.button("💾 Save Trace...").clicked() {
+        // ── Zoom / scaling (Ctrl + = / − / 0, Ctrl+Scroll) ──────────────
+        self.handle_zoom_input(ctx);
+        // Apply current scale every frame (no-op when unchanged).
+        ctx.set_zoom_factor(self.ui_scale);
+
+        // ── Top bar: menus (left) + status & zoom (right) ───────────────
+        egui::TopBottomPanel::top("top_bar")
+            .exact_height(34.0)
+            .show(ctx, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.menu_button("File", |ui| {
+                        if !self.trace_mode
+                            && ui.button("💾  Save Trace…").clicked()
+                        {
                             self.save_trace_dialog(ctx);
+                            ui.close_menu();
                         }
-                    }
-                    if ui.button("📂 Open Trace...").clicked() {
-                        self.open_trace_dialog(ctx);
-                    }
-                    ui.separator();
-                    if ui.button("Exit").clicked() {
-                        std::process::exit(0);
-                    }
-                });
-                ui.menu_button("View", |ui| {
-                    ui.checkbox(&mut self.show_flow_table, "Flows");
-                    ui.checkbox(&mut self.show_process_table, "Processes");
-                    ui.checkbox(&mut self.show_web_traffic, "Web Traffic");
-                    ui.checkbox(&mut self.show_rules, "Rules");
-                    ui.separator();
-                    if ui.button("Settings").clicked() {
-                        self.show_settings = !self.show_settings;
-                    }
-                });
-                ui.menu_button("Rules", |ui| {
-                    if ui.button("➕ Add Rule").clicked() {
-                        self.rule_dialog.open_dialog();
-                    }
-                    if ui.button("Clear All Rules").clicked() {
-                        // Phase 6: Remove all WFP filters first
-                        let rules = self.rule_engine.get_rules();
-                        for rule in &rules {
-                            self.remove_wfp_filter(rule);
+                        if ui.button("📂  Open Trace…").clicked() {
+                            self.open_trace_dialog(ctx);
+                            ui.close_menu();
                         }
-                        self.rule_engine.clear_rules();
-                        // Phase 6: Clear rule filters in other widgets
-                        self.flow_table.clear_rule_filter();
-                        self.rule_table.set_selected_rule_id(None);
-                        // Save empty rules
-                        self.save_rules_to_disk();
-                        // Sync empty rules to WFP backend
-                        self.sync_rules_to_wfp();
-                    }
-                    ui.separator();
-                    if ui.button("Clear All Data").clicked() {
-                        // Phase 6: Remove all WFP filters first
-                        let rules = self.rule_engine.get_rules();
-                        for rule in &rules {
-                            self.remove_wfp_filter(rule);
-                        }
-                        self.rule_engine.clear_rules();
-                        self.flow_processor.clear();
-                        self.wfp_backend.clear_flows();
-                        self.last_flow_count = 0;
-                        self.flows.clear();
-                        self.web_flows.clear();
-                        self.web_traffic.update_flows(Vec::new());
-                        // Phase 6: Clear all filters
-                        self.flow_table.clear_pid_filter();
-                        self.flow_table.clear_rule_filter();
-                        self.process_table.set_selected_pid(None);
-                        self.rule_table.set_selected_rule_id(None);
-                        // Save empty rules
-                        self.save_rules_to_disk();
-                        // Sync empty rules to WFP backend
-                        self.sync_rules_to_wfp();
-                    }
-                });
-                ui.label(format!("WFP: {}", self.wfp_status));
-            });
-        });
-
-        // Main content
-        egui::CentralPanel::default().show(ctx, |ui| {
-            // ── Title ───────────────────────────────────────────────────────
-            ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("🦀 RustyTrace").size(24.0));
-                ui.label(
-                    egui::RichText::new("Network Monitor")
-                        .color(egui::Color32::from_rgb(150, 165, 190))
-                        .size(16.0),
-                );
-            });
-
-            ui.separator();
-
-            // ── Status bar ──────────────────────────────────────────────────
-            Self::draw_status_bar(ui, &self.wfp_status);
-
-            ui.separator();
-
-            // ── Metric cards row ────────────────────────────────────────────
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(4.0);
-                Self::draw_metric_card(ui, "Flows", self.total_flows_seen.to_string(), egui::Color32::WHITE);
-                Self::draw_metric_card(ui, "Web", self.web_traffic.web_flow_count().to_string(), egui::Color32::LIGHT_BLUE);
-                Self::draw_metric_card(ui, "Rules", self.rule_table.rule_count().to_string(), egui::Color32::from_rgb(255, 210, 120));
-                Self::draw_metric_card(ui, "Processes", self.processes.len().to_string(), egui::Color32::from_rgb(160, 220, 160));
-            });
-
-            ui.separator();
-
-            // ── Flow stats bar ──────────────────────────────────────────────
-            self.draw_flow_stats_bar(ui);
-
-            ui.separator();
-
-            // ── Diagnostics (collapsed by default) ──────────────────────────
-            ui.collapsing("🔧 Diagnostics", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.monospace(format!(
-                        "init={} admin={} wfp={} captured={} processed={}",
-                        self.wfp_backend.is_initialized(),
-                        self.wfp_backend.has_admin_rights(),
-                        self.wfp_backend.is_wfp_available(),
-                        self.wfp_backend.flow_count(),
-                        self.flow_processor.flow_count(),
-                    ));
-                });
-            });
-
-            ui.separator();
-
-            // ── Network Flows section ───────────────────────────────────────
-            if self.show_flow_table {
-                ui.horizontal(|ui| {
-                    ui.heading("Network Flows");
-                });
-
-                if self.flows.is_empty() {
-                    if self.total_flows_seen == 0 && self.wfp_status == WFPStatus::NoAdminRights {
-                        ui.colored_label(
-                            egui::Color32::YELLOW,
-                            "Monitoring läuft per Windows-IP-Helper. Starte als Administrator, wenn Regeln wirklich blockieren sollen.",
-                        );
-                    } else if self.total_flows_seen == 0 && self.wfp_status == WFPStatus::Ready {
-                        ui.colored_label(
-                            egui::Color32::GREEN,
-                            "Monitoring ist aktiv. Neue TCP-Verbindungen erscheinen hier automatisch.",
-                        );
-                    } else if self.total_flows_seen == 0 {
-                        ui.label("Waiting for flows...");
-                    } else {
-                        ui.colored_label(
-                            egui::Color32::YELLOW,
-                            "All flows filtered out (check filters).",
-                        );
-                    }
-                } else {
-                    // Use the FlowTableWidget (has its own scroll area)
-                    self.flow_table.draw(ui);
-
-                    // Sync flow selection → process table highlight
-                    if let Some(flow_id) = self.flow_table.selected_flow_id() {
-                        if let Some(flow) = self.flows.iter().find(|f| f.flow_id == flow_id) {
-                            self.process_table.set_selected_pid(Some(flow.process_pid));
-                        } else {
-                            self.process_table.set_selected_pid(None);
-                        }
-                    }
-                }
-
-                ui.separator();
-            }
-
-            // ── Processes section ───────────────────────────────────────────
-            if self.show_process_table {
-                ui.horizontal(|ui| {
-                    ui.heading("Processes");
-                });
-
-                if self.processes.is_empty() {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "No processes found. Will appear after first refresh.",
-                    );
-                } else {
-                    // Use the ProcessTableWidget (has its own scroll area)
-                    self.process_table.draw(ui);
-
-                    // Sync process selection → flow table PID filter
-                    if let Some(pid) = self.process_table.selected_pid() {
-                        self.flow_table.set_pid_filter(Some(pid));
-                    } else {
-                        self.flow_table.set_pid_filter(None);
-                    }
-                }
-
-                ui.separator();
-            }
-
-            // ── Web Traffic section ─────────────────────────────────────────
-            if self.show_web_traffic {
-                ui.horizontal(|ui| {
-                    ui.heading("Web Traffic");
-                });
-
-                if self.web_traffic.web_flow_count() == 0 && self.total_flows_seen == 0 {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "Noch kein Web-Traffic erkannt. Öffne eine Website; TCP-Verbindungen auf 80/443 werden auch ohne Payload angezeigt.",
-                    );
-                } else if self.web_traffic.web_flow_count() == 0 {
-                    ui.colored_label(
-                        egui::Color32::GREEN,
-                        "Network flows captured but no web traffic (TLS/HTTP) detected. Web traffic appears when processes make TLS handshakes or HTTP requests.",
-                    );
-                } else {
-                    self.web_traffic.draw(ui);
-                }
-            }
-
-            // ── Access Rules section ────────────────────────────────────────
-            if self.show_rules {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.heading("Access Rules");
-                });
-
-                if self.rule_table.rule_count() == 0 {
-                    ui.vertical_centered(|ui| {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(150, 150, 150),
-                            "No access rules defined.",
-                        );
-                        ui.label("Rules allow you to block or allow network traffic for specific processes.");
-                        if ui.button("➕ Add First Rule").clicked() {
-                            self.rule_dialog.open_dialog();
+                        ui.separator();
+                        if ui.button("⎋  Exit").clicked() {
+                            std::process::exit(0);
                         }
                     });
-                } else {
-                    self.rule_table.draw(ui);
-                    // Phase 6: Sync rule table changes back to engine
-                    self.sync_rule_table_to_engine();
-                }
+                    ui.menu_button("Rules", |ui| {
+                        if ui.button("➕  Add Rule").clicked() {
+                            self.rule_dialog.open_dialog();
+                            ui.close_menu();
+                        }
+                        if ui.button("🗑  Clear All Rules").clicked() {
+                            let rules = self.rule_engine.get_rules();
+                            for rule in &rules {
+                                self.remove_wfp_filter(rule);
+                            }
+                            self.rule_engine.clear_rules();
+                            self.flow_table.clear_rule_filter();
+                            self.rule_table.set_selected_rule_id(None);
+                            self.save_rules_to_disk();
+                            self.sync_rules_to_wfp();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("🧹  Clear All Data").clicked() {
+                            let rules = self.rule_engine.get_rules();
+                            for rule in &rules {
+                                self.remove_wfp_filter(rule);
+                            }
+                            self.rule_engine.clear_rules();
+                            self.flow_processor.clear();
+                            self.wfp_backend.clear_flows();
+                            self.last_flow_count = 0;
+                            self.flows.clear();
+                            self.web_flows.clear();
+                            self.web_traffic.update_flows(Vec::new());
+                            self.flow_table.clear_pid_filter();
+                            self.flow_table.clear_rule_filter();
+                            self.process_table.set_selected_pid(None);
+                            self.rule_table.set_selected_rule_id(None);
+                            self.save_rules_to_disk();
+                            self.sync_rules_to_wfp();
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("View", |ui| {
+                        ui.checkbox(&mut self.show_diagnostics, "Show Diagnostics");
+                        if ui.button("Reset Zoom  (Ctrl+0)").clicked() {
+                            self.ui_scale = 1.0;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("⚙  Settings…").clicked() {
+                            self.show_settings = !self.show_settings;
+                            ui.close_menu();
+                        }
+                    });
+
+                    // Right-aligned status + zoom controls
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (dot_color, status_text) = Self::status_colors(&self.wfp_status);
+                        let full = format!("{}", self.wfp_status);
+                        draw_status_pill(ui, dot_color, status_text, &full);
+
+                        ui.separator();
+
+                        if ui
+                            .add(egui::Button::new("＋").frame(false))
+                            .on_hover_text("Zoom in  (Ctrl +)")
+                            .clicked()
+                        {
+                            self.ui_scale = (self.ui_scale + 0.1).min(3.0);
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{:.0}%", self.ui_scale * 100.0))
+                                .color(theme::TEXT_MUTED)
+                                .monospace(),
+                        );
+                        if ui
+                            .add(egui::Button::new("－").frame(false))
+                            .on_hover_text("Zoom out  (Ctrl −)")
+                            .clicked()
+                        {
+                            self.ui_scale = (self.ui_scale - 0.1).max(0.6);
+                        }
+                    });
+                });
+            });
+
+        // ── Metrics bar: live chips ─────────────────────────────────────
+        egui::TopBottomPanel::top("metrics_bar")
+            .exact_height(60.0)
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    theme::chip(
+                        ui,
+                        "Flows",
+                        &self.total_flows_seen.to_string(),
+                        theme::ACCENT,
+                    );
+                    theme::chip(
+                        ui,
+                        "Processes",
+                        &self.processes.len().to_string(),
+                        theme::GREEN,
+                    );
+                    theme::chip(
+                        ui,
+                        "Web",
+                        &self.web_traffic.web_flow_count().to_string(),
+                        theme::CYAN,
+                    );
+                    theme::chip(
+                        ui,
+                        "Rules",
+                        &self.rule_table.rule_count().to_string(),
+                        theme::ORANGE,
+                    );
+                    ui.separator();
+                    self.draw_flow_stats_bar(ui);
+                });
+            });
+
+        // ── Left navigation sidebar ─────────────────────────────────────
+        egui::SidePanel::left("nav")
+            .resizable(false)
+            .exact_width(170.0)
+            .show(ctx, |ui| {
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("🦀  RustyTrace")
+                                .strong()
+                                .color(theme::TEXT)
+                                .size(16.0),
+                        ),
+                    );
+                    ui.label(
+                        egui::RichText::new("Network Monitor")
+                            .color(theme::TEXT_MUTED)
+                            .size(11.0),
+                    );
+                });
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.vertical(|ui| {
+                    let active_flows = self.active_tab == ActiveTab::Flows;
+                    let active_procs = self.active_tab == ActiveTab::Processes;
+                    let active_web = self.active_tab == ActiveTab::Web;
+                    let active_rules = self.active_tab == ActiveTab::Rules;
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        ActiveTab::Flows,
+                        nav_label("📊", "Flows", active_flows),
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        ActiveTab::Processes,
+                        nav_label("⚙", "Processes", active_procs),
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        ActiveTab::Web,
+                        nav_label("🌐", "Web Traffic", active_web),
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        ActiveTab::Rules,
+                        nav_label("🛡", "Access Rules", active_rules),
+                    );
+                });
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("⚙  Settings").color(theme::TEXT_MUTED),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.show_settings = !self.show_settings;
+                    }
+                    ui.checkbox(&mut self.show_diagnostics, "Diagnostics");
+                    ui.label(
+                        egui::RichText::new(format!("Zoom  {:.0}%", self.ui_scale * 100.0))
+                            .small()
+                            .color(theme::TEXT_DIM),
+                    );
+                    ui.add_space(4.0);
+                });
+            });
+
+        // ── Central panel: active view ──────────────────────────────────
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.show_diagnostics {
+                ui.collapsing("🔧 Diagnostics", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(format!(
+                            "init={} admin={} wfp={} captured={} processed={}",
+                            self.wfp_backend.is_initialized(),
+                            self.wfp_backend.has_admin_rights(),
+                            self.wfp_backend.is_wfp_available(),
+                            self.wfp_backend.flow_count(),
+                            self.flow_processor.flow_count(),
+                        ));
+                    });
+                });
+                ui.separator();
+            }
+
+            ui.add_space(2.0);
+            ui.heading(
+                egui::RichText::new(self.active_tab.title())
+                    .color(theme::TEXT)
+                    .size(18.0),
+            );
+            ui.add_space(4.0);
+
+            match self.active_tab {
+                ActiveTab::Flows => self.render_flows_tab(ui),
+                ActiveTab::Processes => self.render_processes_tab(ui),
+                ActiveTab::Web => self.render_web_tab(ui),
+                ActiveTab::Rules => self.render_rules_tab(ui),
             }
         });
 
-        // Settings panel
+        // Settings window
         if self.show_settings {
-            egui::Window::new("Settings")
+            egui::Window::new("⚙  Settings")
+                .open(&mut self.show_settings)
+                .resizable(false)
                 .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.heading("Settings");
+                    ui.add_space(4.0);
                     ui.add(
                         egui::Slider::new(&mut self.refresh_interval, 0.1..=5.0)
                             .text("Refresh (s)"),
                     );
                     ui.add(
                         egui::Slider::new(&mut self.max_display_flows, 50..=1000)
-                            .text("Max displayed flows"),
+                            .text("Max flows"),
                     );
                     self.flow_table.set_max_rows(self.max_display_flows);
-                    if ui.button("Save").clicked() {
-                        let mut config = crate::config::AppConfig::load().unwrap_or_default();
-                        config.refresh_interval_ms =
-                            (self.refresh_interval * 1000.0).round() as u64;
-                        config.max_flows_displayed = self.max_display_flows;
-                        match config.save() {
-                            Ok(_) => self.settings_status = Some("Settings saved.".to_string()),
-                            Err(e) => self.settings_status = Some(format!("Save failed: {}", e)),
+
+                    ui.separator();
+                    ui.add(
+                        egui::Slider::new(&mut self.ui_scale, 0.6..=3.0)
+                            .text("UI zoom")
+                            .suffix("×"),
+                    );
+                    ui.label(
+                        egui::RichText::new("Tipp: Ctrl + / − / 0 oder Ctrl+Mausrad")
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            let mut config = crate::config::AppConfig::load().unwrap_or_default();
+                            config.refresh_interval_ms =
+                                (self.refresh_interval * 1000.0).round() as u64;
+                            config.max_flows_displayed = self.max_display_flows;
+                            config.ui_scale = self.ui_scale;
+                            match config.save() {
+                                Ok(_) => {
+                                    self.settings_status = Some("Settings saved.".to_string())
+                                }
+                                Err(e) => {
+                                    self.settings_status = Some(format!("Save failed: {}", e))
+                                }
+                            }
                         }
-                    }
+                        if ui.button("Reset Zoom").clicked() {
+                            self.ui_scale = 1.0;
+                        }
+                    });
                     if let Some(status) = &self.settings_status {
-                        ui.label(status);
+                        ui.colored_label(theme::GREEN, status);
                     }
                 });
         }
 
-        // Rule Dialog — shown every frame if open
-        // Phase 6: Use pending_save field to avoid borrow conflicts
+        // Rule Dialog
         let dialog_open = self.rule_dialog.open;
-
         if dialog_open {
             crate::ui::rule_dialog::draw_rule_dialog(
                 ctx,
                 &mut self.rule_dialog,
-                |_, _, _, _, _| {
-                    // No-op callback - we use pending_save instead
-                },
+                |_, _, _, _, _| {},
             );
         }
 
-        // Phase 6: Process pending save after dialog is drawn
+        // Process pending rule save
         if let Some((process_path, action, direction, temporary, ttl)) =
             self.rule_dialog.take_pending_save()
         {
-            // Generate next rule ID
             let next_id = if self.rule_engine.get_rules().is_empty() {
                 0
             } else {
@@ -1150,9 +1117,7 @@ impl RustyTraceApp {
                 rule.ttl_seconds = ttl;
             }
 
-            // Phase 6: Create WFP filter for this rule
             let filter_id = self.create_wfp_filter(&rule);
-
             self.rule_engine.add_rule(rule.clone(), filter_id);
             tracing::info!(
                 "[Rules] Added rule #{}: {} {} for '{}' (WFP filter: {:?})",
@@ -1162,17 +1127,212 @@ impl RustyTraceApp {
                 process_path,
                 filter_id
             );
-
-            // Phase 6: Save rules to disk
             self.save_rules_to_disk();
-
-            // Phase 6: Sync rules to WFP backend
             self.sync_rules_to_wfp();
-
-            // Update rule table
             self.rule_table.update_rules(self.rule_engine.get_rules());
         }
     }
+
+    /// Handle Ctrl + = / − / 0 and Ctrl+scroll wheel for zoom.
+    fn handle_zoom_input(&mut self, ctx: &egui::Context) {
+        let (zin, zout, zreset, ctrl_scroll) = ctx.input(|i| {
+            let mods = i.modifiers;
+            let zin = mods.ctrl
+                && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals));
+            let zout = mods.ctrl && i.key_pressed(egui::Key::Minus);
+            let zreset = mods.ctrl && i.key_pressed(egui::Key::Num0);
+            let scroll = if mods.ctrl { i.smooth_scroll_delta.y } else { 0.0 };
+            (zin, zout, zreset, scroll)
+        });
+
+        let mut changed = false;
+        if zin {
+            self.ui_scale = (self.ui_scale + 0.1).min(3.0);
+            changed = true;
+        }
+        if zout {
+            self.ui_scale = (self.ui_scale - 0.1).max(0.6);
+            changed = true;
+        }
+        if zreset {
+            self.ui_scale = 1.0;
+            changed = true;
+        }
+        if ctrl_scroll.abs() > 0.0 {
+            self.ui_scale = (self.ui_scale + ctrl_scroll * 0.01).clamp(0.6, 3.0);
+            changed = true;
+        }
+        if changed {
+            ctx.set_zoom_factor(self.ui_scale);
+        }
+    }
+
+    fn render_flows_tab(&mut self, ui: &mut egui::Ui) {
+        if self.flows.is_empty() {
+            if self.total_flows_seen == 0 && self.wfp_status == WFPStatus::NoAdminRights {
+                empty_hint(
+                    ui,
+                    theme::YELLOW,
+                    "Monitoring läuft per Windows-IP-Helper",
+                    "Starte als Administrator, damit Regeln auch wirklich blockieren.",
+                );
+            } else if self.total_flows_seen == 0 && self.wfp_status == WFPStatus::Ready {
+                empty_hint(
+                    ui,
+                    theme::GREEN,
+                    "Monitoring ist aktiv",
+                    "Neue TCP-Verbindungen erscheinen hier automatisch.",
+                );
+            } else if self.total_flows_seen == 0 {
+                empty_hint(ui, theme::TEXT_MUTED, "Waiting for flows…", "");
+            } else {
+                empty_hint(
+                    ui,
+                    theme::YELLOW,
+                    "All flows filtered out",
+                    "Prüfe die aktiven Filter (PID / Regel).",
+                );
+            }
+            return;
+        }
+
+        self.flow_table.draw(ui);
+
+        if let Some(flow_id) = self.flow_table.selected_flow_id() {
+            if let Some(flow) = self.flows.iter().find(|f| f.flow_id == flow_id) {
+                self.process_table.set_selected_pid(Some(flow.process_pid));
+            } else {
+                self.process_table.set_selected_pid(None);
+            }
+        }
+    }
+
+    fn render_processes_tab(&mut self, ui: &mut egui::Ui) {
+        if self.processes.is_empty() {
+            empty_hint(
+                ui,
+                theme::YELLOW,
+                "No processes found",
+                "Prozesse erscheinen nach dem ersten Refresh.",
+            );
+            return;
+        }
+
+        self.process_table.draw(ui);
+
+        if let Some(pid) = self.process_table.selected_pid() {
+            self.flow_table.set_pid_filter(Some(pid));
+        } else {
+            self.flow_table.set_pid_filter(None);
+        }
+    }
+
+    fn render_web_tab(&mut self, ui: &mut egui::Ui) {
+        if self.web_traffic.web_flow_count() == 0 {
+            if self.total_flows_seen == 0 {
+                empty_hint(
+                    ui,
+                    theme::YELLOW,
+                    "Noch kein Web-Traffic erkannt",
+                    "Öffne eine Website; TCP-Verbindungen auf 80/443 erscheinen auch ohne Payload.",
+                );
+            } else {
+                empty_hint(
+                    ui,
+                    theme::GREEN,
+                    "Flows erfasst, aber kein Web-Traffic",
+                    "Web-Traffic erscheint, sobald Prozesse TLS-Handshakes oder HTTP-Requests machen.",
+                );
+            }
+            return;
+        }
+        self.web_traffic.draw(ui);
+    }
+
+    fn render_rules_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("➕  Add Rule").clicked() {
+                self.rule_dialog.open_dialog();
+            }
+        });
+        ui.add_space(4.0);
+
+        if self.rule_table.rule_count() == 0 {
+            empty_hint(
+                ui,
+                theme::TEXT_MUTED,
+                "No access rules defined",
+                "Regeln erlauben es, Netzwerk-Traffic für bestimmte Prozesse zu blocken oder zu erlauben.",
+            );
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                if ui.button("➕  Add First Rule").clicked() {
+                    self.rule_dialog.open_dialog();
+                }
+            });
+            return;
+        }
+
+        self.rule_table.draw(ui);
+        self.sync_rule_table_to_engine();
+    }
+}
+
+/// Sidebar nav label with icon + title.
+fn nav_label(icon: &str, label: &str, active: bool) -> egui::RichText {
+    let txt = format!("{icon}  {label}");
+    if active {
+        egui::RichText::new(txt).strong().color(theme::ACCENT).size(14.0)
+    } else {
+        egui::RichText::new(txt).color(theme::TEXT_MUTED).size(14.0)
+    }
+}
+
+/// Small rounded status pill with a colored dot + short text + tooltip.
+fn draw_status_pill(ui: &mut egui::Ui, color: egui::Color32, short: &str, full: &str) {
+    let galley = egui::WidgetText::from(short)
+        .color(theme::TEXT)
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontId::proportional(12.0));
+    let pad_x = 9.0;
+    let pad_y = 4.0;
+    let dot = 7.0;
+    let desired = egui::vec2(
+        galley.size().x + dot + 8.0 + pad_x * 2.0,
+        galley.size().y + pad_y * 2.0,
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let rounding = egui::Rounding::same(10.0);
+    ui.painter()
+        .rect_filled(rect, rounding, theme::CARD);
+    ui.painter()
+        .rect_stroke(rect.shrink(0.5), rounding, egui::Stroke::new(1.0, theme::BORDER));
+    let cy = rect.center().y;
+    ui.painter()
+        .circle_filled(egui::pos2(rect.min.x + pad_x + dot / 2.0, cy), dot / 2.0, color);
+    let text_pos = egui::pos2(rect.min.x + pad_x + dot + 8.0, rect.min.y + pad_y);
+    ui.painter().galley(text_pos, galley, theme::TEXT);
+    resp.on_hover_text(full);
+}
+
+/// Centered empty-state hint with an accent line and optional subtitle.
+fn empty_hint(
+    ui: &mut egui::Ui,
+    accent: egui::Color32,
+    title: &str,
+    subtitle: &str,
+) {
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.label(egui::RichText::new(title).strong().size(16.0).color(accent));
+        if !subtitle.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(subtitle)
+                    .color(theme::TEXT_MUTED)
+                    .size(12.5),
+            );
+        }
+    });
 }
 
 impl eframe::App for RustyTraceApp {
