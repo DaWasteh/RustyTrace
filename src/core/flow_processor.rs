@@ -498,9 +498,19 @@ impl FlowProcessor {
     ) -> bool {
         let port = flow.remote_port;
         let protocol = match (flow.protocol, port) {
-            (ProtocolType::Tcp, 80 | 8080 | 8000 | 8888) => WebProtocolType::Http,
-            (ProtocolType::Tcp, 443 | 8443) => WebProtocolType::Https,
+            // HTTP ports
+            (ProtocolType::Tcp, 80 | 8080 | 8000 | 8888 | 3000 | 5000 | 9090 | 8008 | 8880) => {
+                WebProtocolType::Http
+            }
+            // HTTPS ports — comprehensive coverage for browsers, CDNs, APIs
+            (ProtocolType::Tcp, 443 | 8443 | 4443 | 5443 | 9443) => WebProtocolType::Https,
+            // HTTP/3 (QUIC over UDP)
             (ProtocolType::Udp, 443 | 8443) => WebProtocolType::Http3,
+            // Browser processes on any high port → treat as web traffic
+            // (CDNs, analytics, APIs, WebSocket upgrades, etc.)
+            (ProtocolType::Tcp, 1024..) if Self::is_browser_process(process_name) => {
+                WebProtocolType::Https
+            }
             _ => return false,
         };
 
@@ -538,6 +548,23 @@ impl FlowProcessor {
             encryption_type,
         });
         true
+    }
+
+    /// Check if a process name looks like a web browser.
+    fn is_browser_process(name: &str) -> bool {
+        let n = name.to_lowercase();
+        n.contains("chrome")
+            || n.contains("chromium")
+            || n.contains("firefox")
+            || n.contains("edge")
+            || n.contains("brave")
+            || n.contains("opera")
+            || n.contains("vivaldi")
+            || n.contains("safari")
+            || n.contains("waterfox")
+            || n.contains("librewolf")
+            || n.contains("thunderbird")
+            || n.contains("electron")
     }
 
     fn push_web_flow(&mut self, web_flow: WebFlow) {

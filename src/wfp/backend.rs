@@ -467,7 +467,7 @@ impl WFPBackend {
             )
         };
         if status != 0 {
-            tracing::warn!("[WFP] GetExtendedTcpTable failed with status {}", status);
+            tracing::error!("[WFP] GetExtendedTcpTable failed with status {}. This may be due to insufficient permissions or a system error.", status);
             return Vec::new();
         }
 

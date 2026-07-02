@@ -290,8 +290,8 @@ impl FlowTableWidget {
         let available_width = ui.available_width();
         let col_widths: [f32; 9] = ratios.map(|r| (r / total_ratio) * available_width);
 
-        let header_height = 28.0;
-        let row_height = 24.0;
+        let header_height = 34.0;
+        let row_height = 30.0;
 
         // ── Draw header ──────────────────────────────────────────────────
         let (header_rect, _header_response) = ui.allocate_exact_size(

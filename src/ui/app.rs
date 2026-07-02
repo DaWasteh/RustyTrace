@@ -689,13 +689,19 @@ impl RustyTraceApp {
         // Update the flow table widget
         self.flow_table.update_flows(self.flows.clone());
 
-        // Update web traffic widget
+        // Update web traffic widget.
+        // Prefer payload/parser-derived WebFlow entries. If none are available
+        // (common with the IP Helper polling fallback), synthesize web rows
+        // directly from normal NetworkFlow metadata so the Web tab still works.
         self.web_flows = self
             .flow_processor
             .get_web_flows()
             .iter()
             .map(|f| (*f).clone())
             .collect();
+        if self.web_flows.is_empty() {
+            self.web_flows = Self::synthesize_web_flows_from_network(&self.flows);
+        }
         self.web_traffic.update_flows(self.web_flows.clone());
 
         // Update process table with current processes + flow aggregation
@@ -774,8 +780,10 @@ impl RustyTraceApp {
         ctx.set_zoom_factor(self.ui_scale);
 
         // ── Top bar: menus (left) + status & zoom (right) ───────────────
+        // Scale height with zoom to prevent text overlap
+        let top_bar_h = (34.0 * self.ui_scale).max(34.0).min(56.0);
         egui::TopBottomPanel::top("top_bar")
-            .exact_height(34.0)
+            .exact_height(top_bar_h)
             .show(ctx, |ui| {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
@@ -879,8 +887,10 @@ impl RustyTraceApp {
             });
 
         // ── Metrics bar: live chips ─────────────────────────────────────
+        // Scale height with zoom to prevent chip overlap
+        let metrics_h = (60.0 * self.ui_scale).max(60.0).min(90.0);
         egui::TopBottomPanel::top("metrics_bar")
-            .exact_height(60.0)
+            .exact_height(metrics_h)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -928,6 +938,7 @@ impl RustyTraceApp {
                                 .size(16.0),
                         ),
                     );
+                    ui.add_space(2.0 * self.ui_scale);
                     ui.label(
                         egui::RichText::new("Network Monitor")
                             .color(theme::TEXT_MUTED)
@@ -1228,24 +1239,19 @@ impl RustyTraceApp {
     }
 
     fn render_web_tab(&mut self, ui: &mut egui::Ui) {
-        if self.web_traffic.web_flow_count() == 0 {
-            if self.total_flows_seen == 0 {
-                empty_hint(
-                    ui,
-                    theme::YELLOW,
-                    "Noch kein Web-Traffic erkannt",
-                    "Öffne eine Website; TCP-Verbindungen auf 80/443 erscheinen auch ohne Payload.",
-                );
-            } else {
-                empty_hint(
-                    ui,
-                    theme::GREEN,
-                    "Flows erfasst, aber kein Web-Traffic",
-                    "Web-Traffic erscheint, sobald Prozesse TLS-Handshakes oder HTTP-Requests machen.",
-                );
-            }
-            return;
-        }
+        // ── Diagnostics Bar ───────────────────────────────────────────────
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("📡 Diagnostics:").strong().small());
+            ui.separator();
+            ui.label(format!("Backend: {}", self.wfp_backend.flow_count()));
+            ui.separator();
+            ui.label(format!("Processed: {}", self.flow_processor.flow_count()));
+            ui.separator();
+            ui.label(format!("Web Flows: {}", self.web_traffic.web_flow_count()));
+        });
+        ui.add_space(8.0);
+
+        // Always call draw() to let the widget handle empty states and scrolling
         self.web_traffic.draw(ui);
     }
 
@@ -1333,6 +1339,67 @@ fn empty_hint(
             );
         }
     });
+}
+
+impl RustyTraceApp {
+    /// Fallback: synthesize WebFlows from raw NetworkFlows when payload parsing found nothing.
+    /// Matches TCP flows on common web ports (80, 443, 8080, 8443, etc.) and classifies
+    /// them as HTTP or HTTPS based on the remote port.
+    fn synthesize_web_flows_from_network(flows: &[crate::core::NetworkFlow]) -> Vec<crate::core::WebFlow> {
+        use crate::core::WebFlow;
+        use crate::types::WebProtocolType;
+        use chrono::Utc;
+
+        let mut web_flows: Vec<WebFlow> = Vec::new();
+        let mut id_counter: u64 = 0;
+
+        for flow in flows {
+            if flow.protocol != crate::types::ProtocolType::Tcp {
+                continue;
+            }
+
+            let web_proto = match flow.remote_port {
+                80 | 8080 | 8000 | 8888 | 3000 | 5000 | 9090 | 8008 | 8880 => WebProtocolType::Http,
+                443 | 8443 | 4443 | 5443 | 9443 => WebProtocolType::Https,
+                _ => continue,
+            };
+
+            let is_encrypted = web_proto != WebProtocolType::Http;
+            let tls_version = if is_encrypted { "TLS/QUIC".to_string() } else { String::new() };
+            let encryption_type = if is_encrypted { "TLS".to_string() } else { "NONE".to_string() };
+            let entropy = flow.entropy;
+
+            web_flows.push(WebFlow {
+                flow_id: id_counter,
+                process_pid: flow.process_pid,
+                process_name: flow.process_name.clone(),
+                process_path: flow.process_path.clone(),
+                local_ip: flow.local_ip.clone(),
+                local_port: flow.local_port,
+                remote_ip: flow.remote_ip.clone(),
+                remote_port: flow.remote_port,
+                direction: flow.direction.clone(),
+                protocol: web_proto,
+                tls_version,
+                is_encrypted,
+                http_method: String::new(),
+                url: String::new(),
+                host: flow.remote_ip.clone(),
+                bytes_sent: flow.metrics.bytes_sent,
+                bytes_received: flow.metrics.bytes_received,
+                packet_count: flow.metrics.packet_count,
+                start_time: flow.metrics.start_time,
+                end_time: flow.metrics.end_time,
+                tls_handshake: None,
+                http_request: None,
+                entropy,
+                encryption_type,
+            });
+            id_counter += 1;
+        }
+
+        web_flows
+    }
 }
 
 impl eframe::App for RustyTraceApp {

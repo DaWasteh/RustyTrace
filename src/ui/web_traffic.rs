@@ -1,6 +1,7 @@
 /// Web Traffic Widget — table display with domain/protocol filtering
 /// Phase 6: Bidirectional sync with FlowTable and RuleTable
 use crate::core::WebFlow;
+use crate::ui::theme;
 use eframe::egui;
 
 /// Web traffic widget state
@@ -260,7 +261,18 @@ impl WebTrafficWidget {
             } else {
                 "No web traffic captured yet. TLS handshakes and HTTP requests will appear here."
             };
-            ui.colored_label(egui::Color32::YELLOW, msg);
+            // Wrap in scroll area with massive space to ensure it feels scrollable
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(200.0);
+                    ui.vertical_centered(|ui| {
+                        ui.colored_label(egui::Color32::YELLOW, msg);
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("Open a browser or app to see network flows.").small().color(theme::TEXT_MUTED));
+                    });
+                    ui.add_space(400.0);
+                });
             return;
         }
 
@@ -269,10 +281,11 @@ impl WebTrafficWidget {
         // Use scroll area for the table
         egui::ScrollArea::vertical()
             .max_height(ui.available_height())
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Header row
                 ui.horizontal(|ui| {
-                    ui.label("Domain / SNI").context_menu(|ui| {
+                    ui.strong("Domain / SNI").context_menu(|ui| {
                         ui.label("Column: Domain");
                     });
                     ui.label("Proto").context_menu(|ui| {
@@ -302,6 +315,7 @@ impl WebTrafficWidget {
                 let mut click_result: Option<(u64, Option<u32>)> = None;
 
                 for flow in &filtered_owned {
+            ui.add_space(2.0);
             let _is_selected = selected_flow_id == Some(flow.flow_id);
 
             // Domain / SNI

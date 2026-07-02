@@ -108,8 +108,10 @@ pub fn chip(
         .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, value_font);
 
     let dot = 6.0;
+    // Safe vertical gap: at least 4px between value baseline and label top
+    let gap = 4.0;
     let inner_w = dot + 8.0 + galley_value.size().x.max(galley_label.size().x);
-    let inner_h = galley_value.size().y + 3.0 + galley_label.size().y;
+    let inner_h = galley_value.size().y + gap + galley_label.size().y;
     let desired = egui::vec2(inner_w + pad * 2.0, inner_h + pad);
 
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::hover());
@@ -123,10 +125,11 @@ pub fn chip(
         .circle_filled(egui::pos2(x + dot / 2.0, cy), dot / 2.0, accent);
     x += dot + 8.0;
 
+    // Draw value first (top), then label below with safe gap
     let value_pos = egui::pos2(x, rect.min.y + pad * 0.5);
     let gv = galley_value.clone();
     ui.painter().galley(value_pos, gv, TEXT);
-    let label_pos = egui::pos2(x, value_pos.y + galley_value.size().y + 1.0);
+    let label_pos = egui::pos2(x, value_pos.y + galley_value.size().y + gap);
     ui.painter().galley(label_pos, galley_label, TEXT_MUTED);
 
     response

@@ -301,7 +301,7 @@ impl RuleTableWidget {
 
         // Use a scroll area for the table
         egui::ScrollArea::vertical()
-            .max_height(400.0)
+            .max_height(450.0)
             .show(ui, |ui| {
                 // Header row
                 ui.horizontal(|ui| {
@@ -405,7 +405,7 @@ impl RuleTableWidget {
                             .rect_filled(rect, 2.0, egui::Color32::from_rgb(80, 120, 180));
                     }
 
-                    ui.separator();
+                    ui.add_space(2.0);
                 }
 
                 // Apply collected results inside the scroll area closure

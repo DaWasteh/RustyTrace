@@ -225,8 +225,8 @@ impl ProcessTableWidget {
         let total_ratio: f32 = ratios.iter().sum();
         let available = ui.available_width();
         let col_w: [f32; 5] = ratios.map(|r| (r / total_ratio) * available);
-        let header_h: f32 = 28.0;
-        let row_h: f32 = 24.0;
+        let header_h: f32 = 34.0;
+        let row_h: f32 = 30.0;
 
         // ── Search bar + count ──────────────────────────────────────────
         ui.horizontal(|ui| {
