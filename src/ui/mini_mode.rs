@@ -1,8 +1,10 @@
 //! TMOG-inspired Winamp-style floating always-on-top compact Mini-Mode telemetry strip!
+use crate::telemetry::history::LogSeriesSnapshot;
 use crate::telemetry::TelemetrySnapshot;
-use crate::types::{GraphStyle, RuleAction};
+use crate::types::{GraphStyle, RuleAction, TimeAxisMode};
 use crate::ui::charts::{
-    format_bytes, format_rate_compact, graph_style_picker, paint_sparkline_styled,
+    format_bytes, format_rate_compact, graph_style_picker, paint_sparkline_log,
+    TMOG_LINEAR_SPAN_SECS, TMOG_LOG_KNEE_SECS, TMOG_MIN_LOG_SPAN_SECS,
 };
 use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
@@ -13,6 +15,7 @@ pub fn render(
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
     graph_style: &mut GraphStyle,
+    time_axis: TimeAxisMode,
 ) -> (bool, bool) {
     let mut exit_mini = false;
     let mut style_changed = false;
@@ -69,6 +72,7 @@ pub fn render(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let style = *graph_style;
+                let empty = LogSeriesSnapshot::default();
                 mini_tile(
                     ui,
                     p,
@@ -77,9 +81,10 @@ pub fn render(
                     "CPU",
                     &format!("{:.0}%", snap.cpu_global_pct),
                     p.heat_color(snap.cpu_global_pct),
-                    &snap.cpu_history,
+                    &snap.cpu_log,
                     Some(100.0),
                     style,
+                    time_axis,
                 );
                 mini_tile(
                     ui,
@@ -89,20 +94,17 @@ pub fn render(
                     "RAM",
                     &format!("{:.0}%", snap.ram_pct),
                     p.purple,
-                    &snap.ram_history,
+                    &snap.ram_log,
                     Some(100.0),
                     style,
+                    time_axis,
                 );
                 let g_pct = snap
                     .gpus
                     .first()
                     .and_then(|g| g.utilization_pct)
                     .unwrap_or(0.0);
-                let g_hist = snap
-                    .gpu_util_history
-                    .first()
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+                let g_hist = snap.gpu_util_log.first().unwrap_or(&empty);
                 mini_tile(
                     ui,
                     p,
@@ -118,6 +120,7 @@ pub fn render(
                     g_hist,
                     Some(100.0),
                     style,
+                    time_axis,
                 );
             });
 
@@ -184,9 +187,10 @@ fn mini_tile(
     label: &str,
     val: &str,
     color: egui::Color32,
-    hist: &[f32],
+    hist: &LogSeriesSnapshot,
     max_v: Option<f32>,
     style: GraphStyle,
+    time_axis: TimeAxisMode,
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -197,7 +201,20 @@ fn mini_tile(
         Pos2::new(rect.min.x + 2.0, rect.min.y + 22.0),
         Pos2::new(rect.max.x - 2.0, rect.max.y - 2.0),
     );
-    paint_sparkline_styled(&painter, sr, hist, color, max_v, p.crt_glow, p.is_light, style);
+    paint_sparkline_log(
+        &painter,
+        sr,
+        hist,
+        color,
+        max_v,
+        p.crt_glow,
+        p.is_light,
+        style,
+        time_axis,
+        TMOG_LINEAR_SPAN_SECS,
+        TMOG_MIN_LOG_SPAN_SECS,
+        TMOG_LOG_KNEE_SECS,
+    );
 
     painter.text(
         Pos2::new(rect.min.x + 6.0, rect.min.y + 4.0),

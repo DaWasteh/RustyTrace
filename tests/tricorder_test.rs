@@ -526,15 +526,27 @@ fn graph_styles_and_time_windows_roundtrip_and_defaults() {
     }
     assert_eq!(cur, GraphStyle::ALL[0]);
 
-    // Time windows round-trip & corrupt fallback -> Live3s
-    assert_eq!(TricorderTimeWindow::ALL.len(), 4);
+    // Time windows round-trip & corrupt fallback -> Live3s (includes TMOG LogAll!)
+    assert_eq!(TricorderTimeWindow::ALL.len(), 5);
     for &tw in TricorderTimeWindow::ALL {
         assert_eq!(TricorderTimeWindow::from_str_lossy(tw.as_str()), tw);
         assert!(tw.total_seconds() >= 3.0);
     }
+    assert!(TricorderTimeWindow::LogAll.is_logarithmic());
+    assert!(!TricorderTimeWindow::Live3s.is_logarithmic());
     assert_eq!(
         TricorderTimeWindow::from_str_lossy("invalid"),
         TricorderTimeWindow::Live3s
+    );
+    use rustytrace::types::TimeAxisMode;
+    assert_eq!(TimeAxisMode::default(), TimeAxisMode::Logarithmic);
+    assert_eq!(
+        TimeAxisMode::from_str_lossy("linear", TimeAxisMode::Logarithmic),
+        TimeAxisMode::Linear
+    );
+    assert_eq!(
+        TimeAxisMode::from_str_lossy("garbage", TimeAxisMode::Logarithmic),
+        TimeAxisMode::Logarithmic
     );
 
     // Per-view defaults stay on their authentic original styles!

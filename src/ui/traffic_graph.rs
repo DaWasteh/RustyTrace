@@ -9,9 +9,10 @@
 //! - Click any App, Destination, or Edge -> live side Inspector with 1-click Perm / Temp Block!
 use crate::core::rule_engine::AccessRule;
 use crate::telemetry::{HubCommand, TelemetryHub, TelemetrySnapshot};
-use crate::types::{GraphStyle, RuleAction, RuleDirection};
+use crate::types::{GraphStyle, RuleAction, RuleDirection, TimeAxisMode};
 use crate::ui::charts::{
-    badge_pill, format_bytes, format_rate, graph_style_picker, oscilloscope_multi_styled,
+    badge_pill, format_bytes, format_rate, graph_style_picker, oscilloscope_multi_log,
+    time_axis_toggle,
 };
 use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Align2, Color32, Pos2, Rounding, Sense, Stroke, Vec2};
@@ -140,6 +141,7 @@ pub fn render(
     kill_existing: bool,
     anim_time: f64,
     graph_style: &mut GraphStyle,
+    time_axis: &mut TimeAxisMode,
 ) -> (Option<OpenRuleRequest>, bool) {
     let mut open_rule_req = None;
     let mut style_changed = false;
@@ -188,7 +190,7 @@ pub fn render(
             open_rule_req = render_topology(ui, p, snap, hub, state, kill_existing, anim_time);
         }
         GraphSubTab::Timeline => {
-            style_changed = render_bandwidth_charts(ui, p, snap, graph_style);
+            style_changed = render_bandwidth_charts(ui, p, snap, graph_style, time_axis);
         }
     }
 
@@ -1028,6 +1030,7 @@ fn render_bandwidth_charts(
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
     graph_style: &mut GraphStyle,
+    time_axis: &mut TimeAxisMode,
 ) -> bool {
     let mut style_changed = false;
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1048,15 +1051,18 @@ fn render_bandwidth_charts(
                     ) {
                         style_changed = true;
                     }
+                    if time_axis_toggle(ui, time_axis) {
+                        style_changed = true;
+                    }
                     ui.label(
-                        egui::RichText::new("Graph-Stil:")
+                        egui::RichText::new("Achse / Stil:")
                             .size(10.0)
                             .color(p.text_dim),
                     );
                 });
             });
             ui.add_space(4.0);
-            if snap.top_app_timelines.is_empty() {
+            if snap.top_app_log.is_empty() {
                 ui.label(
                     egui::RichText::new(
                         "Waiting for per-app socket byte telemetry (run elevated for full ETW/EStats TCP+UDP rates).",
@@ -1064,13 +1070,14 @@ fn render_bandwidth_charts(
                     .color(p.text_muted),
                 );
             } else {
-                oscilloscope_multi_styled(
+                oscilloscope_multi_log(
                     ui,
                     p,
                     230.0,
-                    &snap.top_app_timelines,
+                    &snap.top_app_log,
                     |v| format_rate(v as f64),
                     *graph_style,
+                    *time_axis,
                 );
             }
         });

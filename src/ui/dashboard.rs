@@ -2,12 +2,11 @@
 use crate::core::firewall::EventSeverity;
 use crate::core::rule_engine::format_countdown;
 use crate::telemetry::{TelemetryHub, TelemetrySnapshot};
-use crate::types::{GraphStyle, RuleAction};
+use crate::types::{GraphStyle, RuleAction, TimeAxisMode};
 use crate::ui::app::NavView;
 use crate::ui::charts::{
     badge_pill, format_bytes, format_rate, format_time_hms, format_uptime, graph_style_picker,
-    kpi_card_styled, oscilloscope_dual_styled, oscilloscope_single_styled, section_heading,
-    segmented_bar,
+    kpi_card_log, oscilloscope_dual_log, section_heading, segmented_bar, time_axis_toggle,
 };
 use crate::ui::theme::{mono, with_alpha, ThemePalette};
 use crate::ui::traffic_graph::quick_block_row;
@@ -26,6 +25,7 @@ pub fn render(
     hub: &TelemetryHub,
     kill_existing: bool,
     graph_style: &mut GraphStyle,
+    time_axis: &mut TimeAxisMode,
 ) -> DashboardOutcome {
     let mut out = DashboardOutcome {
         navigate_to: None,
@@ -33,6 +33,7 @@ pub fn render(
         graph_style_changed: false,
     };
     let active_style = *graph_style;
+    let active_axis = *time_axis;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         // ── Row 1: 6 Precision KPI Hero Cards ───────────────────────────────
@@ -93,7 +94,7 @@ pub fn render(
                 for i in range {
                     match i {
                         0 => {
-                            let r = kpi_card_styled(
+                            let r = kpi_card_log(
                                 ui,
                                 p,
                                 card_w,
@@ -106,16 +107,17 @@ pub fn render(
                                     snap.cpu_freq_mhz as f32 / 1000.0
                                 ),
                                 p.heat_color(snap.cpu_global_pct),
-                                Some(&snap.cpu_history),
+                                Some(&snap.cpu_log),
                                 Some(100.0),
                                 active_style,
+                                active_axis,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Performance);
                             }
                         }
                         1 => {
-                            let r = kpi_card_styled(
+                            let r = kpi_card_log(
                                 ui,
                                 p,
                                 card_w,
@@ -128,17 +130,18 @@ pub fn render(
                                     format_bytes(snap.ram_total_bytes)
                                 ),
                                 p.purple,
-                                Some(&snap.ram_history),
+                                Some(&snap.ram_log),
                                 Some(100.0),
                                 active_style,
+                                active_axis,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Performance);
                             }
                         }
                         2 => {
-                            let g_hist = snap.gpu_util_history.first().map(Vec::as_slice);
-                            let r = kpi_card_styled(
+                            let g_hist = snap.gpu_util_log.first();
+                            let r = kpi_card_log(
                                 ui,
                                 p,
                                 card_w,
@@ -150,13 +153,14 @@ pub fn render(
                                 g_hist,
                                 Some(100.0),
                                 active_style,
+                                active_axis,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Performance);
                             }
                         }
                         3 => {
-                            let r = kpi_card_styled(
+                            let r = kpi_card_log(
                                 ui,
                                 p,
                                 card_w,
@@ -165,16 +169,17 @@ pub fn render(
                                 &format_rate(snap.net_total_rx_bps),
                                 &format!("TX {}", format_rate(snap.net_total_tx_bps)),
                                 p.green,
-                                Some(&snap.net_rx_history),
+                                Some(&snap.net_rx_log),
                                 None,
                                 active_style,
+                                active_axis,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::TrafficGraph);
                             }
                         }
                         4 => {
-                            let r = kpi_card_styled(
+                            let r = kpi_card_log(
                                 ui,
                                 p,
                                 card_w,
@@ -191,6 +196,7 @@ pub fn render(
                                 None,
                                 None,
                                 active_style,
+                                active_axis,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Connections);
@@ -204,7 +210,7 @@ pub fn render(
                             } else {
                                 "elevate to enforce".to_string()
                             };
-                            let r = kpi_card_styled(
+                            let r = kpi_card_log(
                                 ui,
                                 p,
                                 card_w,
@@ -216,6 +222,7 @@ pub fn render(
                                 None,
                                 None,
                                 active_style,
+                                active_axis,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Rules);
@@ -254,30 +261,30 @@ pub fn render(
                             "dashboard_graph_style_cb",
                             graph_style,
                             GraphStyle::TmogOscilloscope,
-                            96.0,
+                            92.0,
                         ) {
                             out.graph_style_changed = true;
                         }
-                        ui.label(
-                            egui::RichText::new("Graph:")
-                                .size(10.0)
-                                .color(p.text_dim),
-                        );
+                        if time_axis_toggle(ui, time_axis) {
+                            out.graph_style_changed = true;
+                        }
                     });
                 });
                 ui.add_space(6.0);
-                oscilloscope_dual_styled(
+                oscilloscope_dual_log(
                     ui,
                     p,
-                    165.0,
+                    168.0,
                     "↓ RX",
-                    &snap.net_rx_history,
+                    &snap.net_rx_log,
                     p.green,
                     "↑ TX",
-                    &snap.net_tx_history,
+                    &snap.net_tx_log,
                     p.cyan,
+                    None,
                     |v| format_rate(v as f64),
                     *graph_style,
+                    *time_axis,
                 );
             });
 
@@ -285,25 +292,29 @@ pub fn render(
                 section_heading(
                     ui,
                     p,
-                    "System CPU & Flight Recorder",
+                    "System CPU & RAM",
                     Some(&format!(
-                        "Uptime {}  ·  {} procs  ·  {} frames buffered",
+                        "Uptime {}  ·  {} procs  ·  {} frames",
                         format_uptime(snap.uptime_secs),
                         snap.processes.len(),
                         snap.flight_frames.len()
                     )),
                 );
                 ui.add_space(6.0);
-                oscilloscope_single_styled(
+                oscilloscope_dual_log(
                     ui,
                     p,
-                    165.0,
-                    &snap.cpu_history,
+                    168.0,
+                    "CPU",
+                    &snap.cpu_log,
                     p.accent,
+                    "RAM",
+                    &snap.ram_log,
+                    p.purple,
                     Some(100.0),
                     |v| format!("{v:.1}%"),
-                    "Total CPU Utilization (%)",
                     *graph_style,
+                    *time_axis,
                 );
             });
         });

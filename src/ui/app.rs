@@ -5,9 +5,10 @@ use crate::trace_file::TraceFile;
 use crate::tricorder::autostart::StartupMode;
 use crate::tricorder::config::{SavedWindowPlacement, TricorderThemeMode};
 use crate::tricorder::tray::{sync_native_titlebar_theme, SystemTrayController, TrayAction};
-use crate::types::{GraphStyle, RuleAction, ThemeKind, TricorderTimeWindow};
+use crate::types::{GraphStyle, RuleAction, ThemeKind, TimeAxisMode, TricorderTimeWindow};
 use crate::ui::charts::{
-    badge_pill, format_bytes, format_rate_compact, graph_style_picker, paint_sparkline_styled,
+    badge_pill, format_bytes, format_rate_compact, graph_style_picker, paint_sparkline_log,
+    time_axis_toggle, TMOG_LINEAR_SPAN_SECS, TMOG_LOG_KNEE_SECS, TMOG_MIN_LOG_SPAN_SECS,
 };
 use crate::ui::connections_view::ConnectionsViewState;
 use crate::ui::flight_recorder_view::FlightRecorderViewState;
@@ -670,6 +671,7 @@ impl RustyTraceApp {
                                             GraphStyle::TmogOscilloscope;
                                         self.config.sidebar_graph_style =
                                             GraphStyle::TmogOscilloscope;
+                                        self.config.time_axis_mode = TimeAxisMode::Logarithmic;
                                         self.tricorder_state.config.graph_style =
                                             GraphStyle::TricorderClassic;
                                         self.tricorder_state.config.time_window =
@@ -705,6 +707,10 @@ impl RustyTraceApp {
                             .num_columns(2)
                             .spacing([18.0, 5.0])
                             .show(ui, |ui| {
+                                ui.label("TMOG Zeitachse (Std: Log)");
+                                time_axis_toggle(ui, &mut self.config.time_axis_mode);
+                                ui.end_row();
+
                                 ui.label("System Tricorder (Std: Classic)");
                                 ui.horizontal(|ui| {
                                     if graph_style_picker(
@@ -899,6 +905,7 @@ impl eframe::App for RustyTraceApp {
                 &p,
                 &snap,
                 &mut self.config.mini_graph_style,
+                self.config.time_axis_mode,
             );
             if style_changed {
                 let _ = self.config.save();
@@ -1175,15 +1182,19 @@ impl eframe::App for RustyTraceApp {
                             Vec2::new(ui.available_width(), 22.0),
                             Sense::click(),
                         );
-                        paint_sparkline_styled(
+                        paint_sparkline_log(
                             ui.painter(),
                             sr,
-                            &snap.cpu_history,
+                            &snap.cpu_log,
                             p.accent,
                             Some(100.0),
                             p.crt_glow,
                             p.is_light,
                             self.config.sidebar_graph_style,
+                            self.config.time_axis_mode,
+                            TMOG_LINEAR_SPAN_SECS,
+                            TMOG_MIN_LOG_SPAN_SECS,
+                            TMOG_LOG_KNEE_SECS,
                         );
                         sresp
                             .on_hover_text(format!(
@@ -1310,6 +1321,7 @@ impl eframe::App for RustyTraceApp {
                         &self.hub,
                         kill_existing,
                         &mut self.config.dashboard_graph_style,
+                        &mut self.config.time_axis_mode,
                     );
                     if res.graph_style_changed {
                         let _ = self.config.save();
@@ -1331,6 +1343,7 @@ impl eframe::App for RustyTraceApp {
                         kill_existing,
                         anim_time,
                         &mut self.config.traffic_graph_style,
+                        &mut self.config.time_axis_mode,
                     );
                     if style_changed {
                         let _ = self.config.save();
@@ -1388,6 +1401,7 @@ impl eframe::App for RustyTraceApp {
                         &mut self.proc_state,
                         kill_existing,
                         &mut self.config.processes_graph_style,
+                        self.config.time_axis_mode,
                     );
                     if style_changed {
                         let _ = self.config.save();
@@ -1403,6 +1417,7 @@ impl eframe::App for RustyTraceApp {
                         &snap,
                         &mut self.perf_state,
                         &mut self.config.performance_graph_style,
+                        &mut self.config.time_axis_mode,
                     );
                     if res.graph_style_changed {
                         let _ = self.config.save();
@@ -1419,6 +1434,7 @@ impl eframe::App for RustyTraceApp {
                         &self.hub,
                         &mut self.flight_state,
                         &mut self.config.flight_graph_style,
+                        &mut self.config.time_axis_mode,
                     ) {
                         let _ = self.config.save();
                     }

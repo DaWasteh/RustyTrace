@@ -1,10 +1,10 @@
 //! TMOG Pro-inspired Flight Recorder: rewind & step through historical telemetry & spikes!
 use crate::telemetry::flight_recorder::FlightRecorder;
 use crate::telemetry::{HubCommand, TelemetryHub, TelemetrySnapshot};
-use crate::types::GraphStyle;
+use crate::types::{GraphStyle, TimeAxisMode};
 use crate::ui::charts::{
-    badge_pill, draw_flight_timeline_styled, format_bytes, format_rate, format_time_hms,
-    graph_style_picker, section_heading, segmented_bar,
+    badge_pill, draw_flight_timeline_log, format_bytes, format_rate, format_time_hms,
+    graph_style_picker, section_heading, segmented_bar, time_axis_toggle,
 };
 use crate::ui::theme::{mono, with_alpha, ThemePalette};
 use eframe::egui;
@@ -32,6 +32,7 @@ pub fn render(
     hub: &TelemetryHub,
     state: &mut FlightRecorderViewState,
     graph_style: &mut GraphStyle,
+    time_axis: &mut TimeAxisMode,
 ) -> bool {
     let mut style_changed = false;
     let frames = &snap.flight_frames;
@@ -155,8 +156,11 @@ pub fn render(
                     "flight_graph_style_cb",
                     graph_style,
                     GraphStyle::TmogOscilloscope,
-                    92.0,
+                    90.0,
                 ) {
+                    style_changed = true;
+                }
+                if time_axis_toggle(ui, time_axis) {
                     style_changed = true;
                 }
                 ui.label(
@@ -178,10 +182,17 @@ pub fn render(
 
     ui.add_space(6.0);
 
-    // Interactive Rewind Timeline
+    // Interactive Rewind Timeline (supports logarithmic compressed scrubbing & peak preservation!)
     p.card_frame().show(ui, |ui| {
-        if draw_flight_timeline_styled(ui, p, frames, &mut state.selected_idx, 175.0, *graph_style)
-        {
+        if draw_flight_timeline_log(
+            ui,
+            p,
+            frames,
+            &mut state.selected_idx,
+            175.0,
+            *graph_style,
+            *time_axis,
+        ) {
             state.follow_live = false;
         }
     });

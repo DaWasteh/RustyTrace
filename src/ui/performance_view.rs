@@ -4,13 +4,15 @@
 //! - CPU Per-Core Grid with P-Core vs E-Core color coding!
 //! - Honest sensor readouts (never fabricates fake temperatures!).
 use crate::platform::CoreKind;
+use crate::telemetry::history::{format_span_label, LogSeriesSnapshot};
 use crate::telemetry::TelemetrySnapshot;
-use crate::types::GraphStyle;
+use crate::types::{GraphStyle, TimeAxisMode};
 use crate::ui::app::NavView;
 use crate::ui::charts::{
-    badge_pill, core_tile_styled, format_bytes, format_rate, format_rate_compact, format_uptime,
-    graph_style_picker, oscilloscope_dual_styled, oscilloscope_single_styled,
-    paint_sparkline_styled, segmented_bar,
+    badge_pill, core_tile_log, format_bytes, format_rate, format_rate_compact, format_uptime,
+    graph_style_picker, oscilloscope_dual_log, oscilloscope_single_log, paint_sparkline_log,
+    segmented_bar, time_axis_toggle, TMOG_LINEAR_SPAN_SECS, TMOG_LOG_KNEE_SECS,
+    TMOG_MIN_LOG_SPAN_SECS,
 };
 use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
@@ -51,10 +53,22 @@ pub fn render(
     snap: &TelemetrySnapshot,
     state: &mut PerformanceViewState,
     graph_style: &mut GraphStyle,
+    time_axis: &mut TimeAxisMode,
 ) -> PerformanceOutcome {
     let mut out = PerformanceOutcome::default();
 
-    // Compact top control bar: 1-click Tricorder <-> TMOG view toggle + Graph Style picker
+    // Compact top control bar: 1-click Tricorder <-> TMOG view toggle + Log/Lin + Graph Style
+    let span_txt = match *time_axis {
+        TimeAxisMode::Logarithmic => {
+            let s = snap.cpu_log.span_secs();
+            if s >= 1.0 {
+                format!("Log · {}", format_span_label(s))
+            } else {
+                "Log".to_string()
+            }
+        }
+        TimeAxisMode::Linear => format!("Lin · {}", format_span_label(TMOG_LINEAR_SPAN_SECS)),
+    };
     p.card_frame_compact().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -69,7 +83,7 @@ pub fn render(
             {
                 out.navigate_to = Some(NavView::Tricorder);
             }
-            let _ = ui.selectable_label(true, "Oszilloskop (TMOG · 120s)");
+            let _ = ui.selectable_label(true, format!("Oszilloskop (TMOG · {span_txt})"));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if graph_style_picker(
@@ -77,12 +91,21 @@ pub fn render(
                     "perf_graph_style_cb",
                     graph_style,
                     GraphStyle::TmogOscilloscope,
-                    108.0,
+                    104.0,
                 ) {
                     out.graph_style_changed = true;
                 }
                 ui.label(
-                    egui::RichText::new("Graph-Stil:")
+                    egui::RichText::new("Stil:")
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+                ui.separator();
+                if time_axis_toggle(ui, time_axis) {
+                    out.graph_style_changed = true;
+                }
+                ui.label(
+                    egui::RichText::new("Achse:")
                         .size(10.5)
                         .color(p.text_muted),
                 );
@@ -92,6 +115,8 @@ pub fn render(
     ui.add_space(6.0);
 
     let style = *graph_style;
+    let axis = *time_axis;
+    let empty_log = LogSeriesSnapshot::default();
     let strip_w = 248.0;
     let detail_h = ui.available_height().max(320.0);
 
@@ -114,10 +139,11 @@ pub fn render(
                             snap.cpu_freq_mhz as f32 / 1000.0
                         ),
                         p.accent,
-                        &snap.cpu_history,
+                        &snap.cpu_log,
                         Some(100.0),
                         state.selected == PerfTarget::Cpu,
                         style,
+                        axis,
                     ) {
                         state.selected = PerfTarget::Cpu;
                     }
@@ -135,10 +161,11 @@ pub fn render(
                             snap.ram_pct
                         ),
                         p.purple,
-                        &snap.ram_history,
+                        &snap.ram_log,
                         Some(100.0),
                         state.selected == PerfTarget::Memory,
                         style,
+                        axis,
                     ) {
                         state.selected = PerfTarget::Memory;
                     }
@@ -146,11 +173,7 @@ pub fn render(
 
                     // Every GPU gets its own live strip item!
                     for (i, g) in snap.gpus.iter().enumerate() {
-                        let hist = snap
-                            .gpu_util_history
-                            .get(i)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
+                        let hist = snap.gpu_util_log.get(i).unwrap_or(&empty_log);
                         let sub = format!(
                             "{} · {}",
                             g.utilization_pct
@@ -169,6 +192,7 @@ pub fn render(
                             Some(100.0),
                             state.selected == PerfTarget::Gpu(i),
                             style,
+                            axis,
                         ) {
                             state.selected = PerfTarget::Gpu(i);
                         }
@@ -187,10 +211,11 @@ pub fn render(
                             format_rate_compact(snap.disk_total_write_bps)
                         ),
                         p.amber,
-                        &snap.disk_read_history,
+                        &snap.disk_read_log,
                         None,
                         state.selected == PerfTarget::DiskIo,
                         style,
+                        axis,
                     ) {
                         state.selected = PerfTarget::DiskIo;
                     }
@@ -211,10 +236,11 @@ pub fn render(
                             &short,
                             &sub,
                             p.green,
-                            &nic.rx_history,
+                            &nic.rx_log,
                             None,
                             state.selected == PerfTarget::Nic(nic.name.clone()),
                             style,
+                            axis,
                         ) {
                             state.selected = PerfTarget::Nic(nic.name.clone());
                         }
@@ -229,10 +255,11 @@ pub fn render(
                         "Power & Temp",
                         &snap.power.status_label.chars().take(22).collect::<String>(),
                         p.orange,
-                        &[],
+                        &empty_log,
                         None,
                         state.selected == PerfTarget::PowerThermals,
                         style,
+                        axis,
                     ) {
                         state.selected = PerfTarget::PowerThermals;
                     }
@@ -248,12 +275,12 @@ pub fn render(
                 .max_height(detail_h)
                 .show(ui, |ui| match &state.selected {
                     PerfTarget::Cpu => {
-                        render_cpu_detail(ui, p, snap, &mut state.show_all_cores, style)
+                        render_cpu_detail(ui, p, snap, &mut state.show_all_cores, style, axis)
                     }
-                    PerfTarget::Memory => render_memory_detail(ui, p, snap, style),
-                    PerfTarget::Gpu(idx) => render_gpu_detail(ui, p, snap, *idx, style),
-                    PerfTarget::Nic(name) => render_nic_detail(ui, p, snap, name, style),
-                    PerfTarget::DiskIo => render_disk_detail(ui, p, snap, style),
+                    PerfTarget::Memory => render_memory_detail(ui, p, snap, style, axis),
+                    PerfTarget::Gpu(idx) => render_gpu_detail(ui, p, snap, *idx, style, axis),
+                    PerfTarget::Nic(name) => render_nic_detail(ui, p, snap, name, style, axis),
+                    PerfTarget::DiskIo => render_disk_detail(ui, p, snap, style, axis),
                     PerfTarget::PowerThermals => render_power_thermals(ui, p, snap),
                 });
         });
@@ -268,6 +295,7 @@ fn render_cpu_detail(
     snap: &TelemetrySnapshot,
     show_all_cores: &mut bool,
     style: GraphStyle,
+    axis: TimeAxisMode,
 ) {
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -295,16 +323,22 @@ fn render_cpu_detail(
         });
 
         ui.add_space(8.0);
-        oscilloscope_single_styled(
+        let cpu_title = match axis {
+            TimeAxisMode::Logarithmic => "Overall CPU Utilization (Log · Peak-Preserving)",
+            TimeAxisMode::Linear => "Overall CPU Utilization (Linear 120s)",
+        };
+        oscilloscope_single_log(
             ui,
             p,
-            200.0,
-            &snap.cpu_history,
+            210.0,
+            &snap.cpu_log,
             p.accent,
             Some(100.0),
             |v| format!("{v:.1}%"),
-            "Overall CPU Utilization (120s window)",
+            cpu_title,
             style,
+            axis,
+            None,
         );
 
         ui.add_space(10.0);
@@ -354,6 +388,7 @@ fn render_cpu_detail(
             let tw = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(70.0);
             let th = if n > 16 { 54.0 } else { 64.0 };
 
+            let empty = LogSeriesSnapshot::default();
             let mut i = 0;
             while i < n {
                 ui.horizontal(|ui| {
@@ -366,12 +401,8 @@ fn render_cpu_detail(
                             .unwrap_or(CoreKind::Standard);
                         let pct = snap.per_core_pct[c];
                         let freq = snap.per_core_freq_mhz.get(c).copied().unwrap_or(0);
-                        let hist = snap
-                            .per_core_history
-                            .get(c)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        core_tile_styled(ui, p, tw, th, c, kind, pct, freq, hist, style);
+                        let hist = snap.per_core_log.get(c).unwrap_or(&empty);
+                        core_tile_log(ui, p, tw, th, c, kind, pct, freq, hist, style, axis);
                     }
                 });
                 ui.add_space(gap);
@@ -386,6 +417,7 @@ fn render_memory_detail(
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
     style: GraphStyle,
+    axis: TimeAxisMode,
 ) {
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -397,16 +429,18 @@ fn render_memory_detail(
             );
         });
         ui.add_space(8.0);
-        oscilloscope_single_styled(
+        oscilloscope_single_log(
             ui,
             p,
-            210.0,
-            &snap.ram_history,
+            215.0,
+            &snap.ram_log,
             p.purple,
             Some(100.0),
             |v| format!("{v:.1}%"),
             "Physical RAM Usage (%)",
             style,
+            axis,
+            None,
         );
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Memory Composition").size(11.5).color(p.text_muted));
@@ -471,16 +505,14 @@ fn render_gpu_detail(
     snap: &TelemetrySnapshot,
     idx: usize,
     style: GraphStyle,
+    axis: TimeAxisMode,
 ) {
     let Some(g) = snap.gpus.get(idx) else {
         ui.label("GPU not found.");
         return;
     };
-    let hist = snap
-        .gpu_util_history
-        .get(idx)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let empty = LogSeriesSnapshot::default();
+    let hist = snap.gpu_util_log.get(idx).unwrap_or(&empty);
 
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -489,16 +521,18 @@ fn render_gpu_detail(
             badge_pill(ui, &g.vendor, p.cyan);
         });
         ui.add_space(8.0);
-        oscilloscope_single_styled(
+        oscilloscope_single_log(
             ui,
             p,
-            200.0,
+            205.0,
             hist,
             p.cyan,
             Some(100.0),
             |v| format!("{v:.1}%"),
             "Peak Engine Utilization (%)",
             style,
+            axis,
+            None,
         );
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -600,6 +634,7 @@ fn render_nic_detail(
     snap: &TelemetrySnapshot,
     name: &str,
     style: GraphStyle,
+    axis: TimeAxisMode,
 ) {
     let Some(nic) = snap.nics.iter().find(|n| n.name == name) else {
         ui.label("Adapter no longer present.");
@@ -621,18 +656,20 @@ fn render_nic_detail(
             .color(p.text_muted),
         );
         ui.add_space(8.0);
-        oscilloscope_dual_styled(
+        oscilloscope_dual_log(
             ui,
             p,
-            220.0,
+            225.0,
             "↓ Receive",
-            &nic.rx_history,
+            &nic.rx_log,
             p.green,
             "↑ Send",
-            &nic.tx_history,
+            &nic.tx_log,
             p.cyan,
+            None,
             |v| format_rate(v as f64),
             style,
+            axis,
         );
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -663,22 +700,25 @@ fn render_disk_detail(
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
     style: GraphStyle,
+    axis: TimeAxisMode,
 ) {
     p.card_frame().show(ui, |ui| {
         ui.label(egui::RichText::new("Aggregate Process Disk I/O").size(17.0).strong());
         ui.add_space(8.0);
-        oscilloscope_dual_styled(
+        oscilloscope_dual_log(
             ui,
             p,
-            210.0,
+            215.0,
             "Read",
-            &snap.disk_read_history,
+            &snap.disk_read_log,
             p.amber,
             "Write",
-            &snap.disk_write_history,
+            &snap.disk_write_log,
             p.orange,
+            None,
             |v| format_rate(v as f64),
             style,
+            axis,
         );
         ui.add_space(12.0);
         ui.label(egui::RichText::new("Mounted Volumes").strong().size(13.0));
@@ -788,10 +828,11 @@ fn selector_tile(
     title: &str,
     sub: &str,
     color: Color32,
-    hist: &[f32],
+    hist: &LogSeriesSnapshot,
     max_v: Option<f32>,
     selected: bool,
     style: GraphStyle,
+    axis: TimeAxisMode,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
     let painter = ui.painter_at(rect);
@@ -812,7 +853,7 @@ fn selector_tile(
     let spark_r = Rect::from_min_size(rect.min + Vec2::new(7.0, 8.0), Vec2::new(52.0, 38.0));
     painter.rect_filled(spark_r, Rounding::same(3.0), p.chart_bg);
     painter.rect_stroke(spark_r, Rounding::same(3.0), Stroke::new(1.0_f32, with_alpha(color, 120)));
-    paint_sparkline_styled(
+    paint_sparkline_log(
         &painter,
         spark_r.shrink(2.0),
         hist,
@@ -821,6 +862,10 @@ fn selector_tile(
         p.crt_glow,
         p.is_light,
         style,
+        axis,
+        TMOG_LINEAR_SPAN_SECS,
+        TMOG_MIN_LOG_SPAN_SECS,
+        TMOG_LOG_KNEE_SECS,
     );
 
     let tx = spark_r.max.x + 8.0;

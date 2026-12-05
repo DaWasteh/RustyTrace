@@ -1,10 +1,11 @@
 //! TMOG-style Precision Process Manager (Persistent Identity + Flat / Tree / Grouped + Inspector Drawer).
 use crate::platform::ProcessPriority;
 use crate::telemetry::{HubCommand, ProcessIdentity, RichProcess, TelemetryHub, TelemetrySnapshot};
-use crate::types::GraphStyle;
+use crate::types::{GraphStyle, TimeAxisMode};
 use crate::ui::charts::{
     badge_pill, format_bytes, format_rate_compact, format_uptime, graph_style_picker,
-    heat_bar_cell, paint_sparkline_styled,
+    heat_bar_cell, paint_sparkline_log, TMOG_LINEAR_SPAN_SECS, TMOG_LOG_KNEE_SECS,
+    TMOG_MIN_LOG_SPAN_SECS,
 };
 use crate::ui::theme::{mono, with_alpha, ThemePalette};
 use crate::ui::traffic_graph::{quick_block_row, OpenRuleRequest};
@@ -57,6 +58,7 @@ impl Default for ProcessesViewState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -65,6 +67,7 @@ pub fn render(
     state: &mut ProcessesViewState,
     kill_existing: bool,
     graph_style: &mut GraphStyle,
+    time_axis: TimeAxisMode,
 ) -> (Option<OpenRuleRequest>, bool) {
     let mut open_rule = None;
     let mut style_changed = false;
@@ -193,6 +196,7 @@ pub fn render(
                     kill_existing,
                     view_h,
                     graph_style,
+                    time_axis,
                 );
                 open_rule = req;
                 style_changed = chg;
@@ -509,6 +513,7 @@ fn render_inspector(
     kill_existing: bool,
     view_h: f32,
     graph_style: &mut GraphStyle,
+    time_axis: TimeAxisMode,
 ) -> (Option<OpenRuleRequest>, bool) {
     let mut open_rule = None;
     let mut style_changed = false;
@@ -585,15 +590,19 @@ fn render_inspector(
                     let (r1, _) = ui.allocate_exact_size(Vec2::new(sw, 40.0), egui::Sense::hover());
                     ui.painter().rect_filled(r1, 4.0, p.chart_bg);
                     ui.painter().rect_stroke(r1, 4.0, Stroke::new(1.0_f32, p.border));
-                    paint_sparkline_styled(
+                    paint_sparkline_log(
                         ui.painter(),
                         r1.shrink(3.0),
-                        &pr.cpu_history,
+                        &pr.cpu_log,
                         p.accent,
                         Some(100.0),
                         p.crt_glow,
                         p.is_light,
                         style,
+                        time_axis,
+                        TMOG_LINEAR_SPAN_SECS,
+                        TMOG_MIN_LOG_SPAN_SECS,
+                        TMOG_LOG_KNEE_SECS,
                     );
                     ui.painter().text(
                         r1.min + Vec2::new(5.0, 3.0),
@@ -606,15 +615,19 @@ fn render_inspector(
                     let (r2, _) = ui.allocate_exact_size(Vec2::new(sw, 40.0), egui::Sense::hover());
                     ui.painter().rect_filled(r2, 4.0, p.chart_bg);
                     ui.painter().rect_stroke(r2, 4.0, Stroke::new(1.0_f32, p.border));
-                    paint_sparkline_styled(
+                    paint_sparkline_log(
                         ui.painter(),
                         r2.shrink(3.0),
-                        &pr.net_history,
+                        &pr.net_log,
                         p.green,
                         None,
                         p.crt_glow,
                         p.is_light,
                         style,
+                        time_axis,
+                        TMOG_LINEAR_SPAN_SECS,
+                        TMOG_MIN_LOG_SPAN_SECS,
+                        TMOG_LOG_KNEE_SECS,
                     );
                     ui.painter().text(
                         r2.min + Vec2::new(5.0, 3.0),

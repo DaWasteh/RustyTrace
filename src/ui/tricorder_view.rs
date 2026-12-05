@@ -34,11 +34,13 @@ use crate::tricorder::telemetry::{
 };
 use crate::tricorder::tray::is_system_tray_available;
 use crate::tricorder::updater::{UpdateChecker, UpdateStatus};
+use crate::telemetry::history::{format_age_short, LogTimeSeries};
 use crate::tricorder::{ROW_BREAK, TRICORDER_VERSION};
-use crate::types::{GraphStyle, TricorderTimeWindow};
+use crate::types::{current_timestamp_ms, GraphStyle, TimeAxisMode, TricorderTimeWindow};
 use crate::ui::app::NavView;
 use crate::ui::charts::{
-    graph_style_picker, paint_hover_crosshair, paint_plot_grid, paint_series_styled, SeriesOpts,
+    graph_style_picker, paint_hover_crosshair, paint_log_plot_grid, paint_plot_grid,
+    paint_projected_series_styled, paint_series_styled, SeriesOpts,
 };
 use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
 use chrono::Local;
@@ -49,9 +51,6 @@ use eframe::egui::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const HISTORY_LEN_3S: usize = 90; // 30 FPS -> 3.0 s
-const HISTORY_LEN_30S: usize = 180; // avg 5 ticks (6 FPS) -> 30.0 s
-const HISTORY_LEN_120S: usize = 120; // avg 30 ticks (1 Hz) -> 120.0 s (matches TMOG)
-const HISTORY_LEN_5M: usize = 150; // avg 60 ticks (0.5 Hz) -> 300.0 s
 
 /// Events returned to `RustyTraceApp` after each frame of the Tricorder tab.
 #[derive(Default)]
@@ -62,89 +61,69 @@ pub struct TricorderFrameEvents {
     pub navigate_to: Option<NavView>,
 }
 
-/// Simultaneous 4-tier ring buffer so switching `TricorderTimeWindow` preserves history instantly.
+/// Authentic 3s 30 FPS ring buffer + timestamp-aware multi-tier peak-preserving `LogTimeSeries`.
+/// Stores both normalized (`0..100`) display height and exact raw physical value (`%`, `W`, `MB/s`)
+/// so off-tab 2Hz idle polling never corrupts time windows and decaying peaks never distort hover values.
 struct SparkHistory {
     buf_3s: VecDeque<f32>,
-    buf_30s: VecDeque<f32>,
-    buf_120s: VecDeque<f32>,
-    buf_5m: VecDeque<f32>,
-    acc_30s: (f32, u16),
-    acc_120s: (f32, u16),
-    acc_5m: (f32, u16),
+    raw_3s: VecDeque<f32>,
+    ts_3s: VecDeque<u64>,
+    log_raw: LogTimeSeries,
 }
 
 impl SparkHistory {
     fn new(_len: usize) -> Self {
-        let make = |n: usize| {
-            let mut d = VecDeque::with_capacity(n);
-            d.resize(n, 0.0);
-            d
-        };
+        let mut buf_3s = VecDeque::with_capacity(HISTORY_LEN_3S);
+        buf_3s.resize(HISTORY_LEN_3S, 0.0);
+        let mut raw_3s = VecDeque::with_capacity(HISTORY_LEN_3S);
+        raw_3s.resize(HISTORY_LEN_3S, 0.0);
+        let mut ts_3s = VecDeque::with_capacity(HISTORY_LEN_3S);
+        ts_3s.resize(HISTORY_LEN_3S, 0);
         Self {
-            buf_3s: make(HISTORY_LEN_3S),
-            buf_30s: make(HISTORY_LEN_30S),
-            buf_120s: make(HISTORY_LEN_120S),
-            buf_5m: make(HISTORY_LEN_5M),
-            acc_30s: (0.0, 0),
-            acc_120s: (0.0, 0),
-            acc_5m: (0.0, 0),
+            buf_3s,
+            raw_3s,
+            ts_3s,
+            log_raw: LogTimeSeries::tricorder_30hz(),
         }
     }
 
-    fn push(&mut self, value: f32) {
-        let v = if value.is_finite() {
-            value.clamp(0.0, 100.0)
+    fn push(&mut self, value_pct: f32) {
+        let v = if value_pct.is_finite() {
+            value_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        self.push_with_raw(v, v, current_timestamp_ms());
+    }
+
+    fn push_with_raw(&mut self, norm_pct: f32, raw_val: f32, now_ms: u64) {
+        let np = if norm_pct.is_finite() {
+            norm_pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let rv = if raw_val.is_finite() && raw_val >= 0.0 {
+            raw_val
         } else {
             0.0
         };
         if self.buf_3s.len() >= HISTORY_LEN_3S {
             self.buf_3s.pop_front();
+            self.raw_3s.pop_front();
+            self.ts_3s.pop_front();
         }
-        self.buf_3s.push_back(v);
-
-        Self::push_downsampled(&mut self.buf_30s, HISTORY_LEN_30S, &mut self.acc_30s, 5, v);
-        Self::push_downsampled(&mut self.buf_120s, HISTORY_LEN_120S, &mut self.acc_120s, 30, v);
-        Self::push_downsampled(&mut self.buf_5m, HISTORY_LEN_5M, &mut self.acc_5m, 60, v);
-    }
-
-    fn push_downsampled(
-        buf: &mut VecDeque<f32>,
-        cap: usize,
-        acc: &mut (f32, u16),
-        stride: u16,
-        v: f32,
-    ) {
-        acc.0 += v;
-        acc.1 += 1;
-        if acc.1 >= stride {
-            let avg = (acc.0 / acc.1 as f32).clamp(0.0, 100.0);
-            if buf.len() >= cap {
-                buf.pop_front();
-            }
-            buf.push_back(avg);
-            *acc = (0.0, 0);
-        }
+        self.buf_3s.push_back(np);
+        self.raw_3s.push_back(rv);
+        self.ts_3s.push_back(now_ms);
+        self.log_raw.push(now_ms, rv);
     }
 
     fn latest(&self) -> f32 {
         self.buf_3s.back().copied().unwrap_or(0.0)
     }
 
-    fn slice_vec(&self, window: TricorderTimeWindow) -> Vec<f32> {
-        let (buf, acc) = match window {
-            TricorderTimeWindow::Live3s => return self.buf_3s.iter().copied().collect(),
-            TricorderTimeWindow::Medium30s => (&self.buf_30s, self.acc_30s),
-            TricorderTimeWindow::Long120s => (&self.buf_120s, self.acc_120s),
-            TricorderTimeWindow::Extended5m => (&self.buf_5m, self.acc_5m),
-        };
-        if acc.1 > 0 && !buf.is_empty() {
-            let mut out = Vec::with_capacity(buf.len());
-            out.extend(buf.iter().skip(1).copied());
-            out.push((acc.0 / acc.1 as f32).clamp(0.0, 100.0));
-            out
-        } else {
-            buf.iter().copied().collect()
-        }
+    fn slice_3s(&self) -> Vec<f32> {
+        self.buf_3s.iter().copied().collect()
     }
 }
 
@@ -723,8 +702,9 @@ impl TricorderViewState {
                     }
                     *last_read = r;
                     *last_write = w;
-                    hist_r.push((r / *peak_mbps * 100.0).clamp(0.0, 100.0));
-                    hist_w.push((w / *peak_mbps * 100.0).clamp(0.0, 100.0));
+                    let now_ms = current_timestamp_ms();
+                    hist_r.push_with_raw((r / *peak_mbps * 100.0).clamp(0.0, 100.0), r, now_ms);
+                    hist_w.push_with_raw((w / *peak_mbps * 100.0).clamp(0.0, 100.0), w, now_ms);
                 }
             }
         }
@@ -1199,7 +1179,7 @@ impl TricorderViewState {
                         })
                         .response
                         .on_hover_text(format!(
-                            "Zeitfenster: {}\nAlle 4 Ringpuffer (3s / 30s / 120s / 5m) laufen parallel — kein Verlauf geht verloren.",
+                            "Zeitfenster: {}\nZeitstempel-basiert mit Peak-Erhalt (3s / 30s / 120s / 5m / Log TMOG).",
                             picked_win.label()
                         ));
                     if picked_win != prev_win {
@@ -2897,46 +2877,31 @@ fn update_power_tile(kind: &mut TileKind, watts: Option<f32>) {
         *peak_watts = (*baseline_watts).max(*peak_watts * 0.9995);
     }
     *last_watts = Some(w);
-    hist.push((w / *peak_watts * 100.0).clamp(0.0, 100.0));
+    hist.push_with_raw(
+        (w / *peak_watts * 100.0).clamp(0.0, 100.0),
+        w,
+        current_timestamp_ms(),
+    );
 }
 
 // ── Custom Vector Painters ──────────────────────────────────────────────────
 
-fn fmt_rel_time(age_secs: f32) -> String {
-    let a = age_secs.max(0.0);
-    if a < 0.05 {
-        "jetzt".to_string()
-    } else if a < 10.0 {
-        format!("-{a:.1}s")
-    } else if a < 60.0 {
-        format!("-{a:.0}s")
-    } else {
-        let total = a.round() as u32;
-        format!("-{}m{:02}s", total / 60, total % 60)
-    }
-}
-
-fn format_hover_readout(val_pct: f32, unit: SparkHoverUnit, age_secs: f32) -> String {
-    let t = fmt_rel_time(age_secs);
-    let p = val_pct.clamp(0.0, 100.0);
+fn format_raw_unit(raw: f32, unit: SparkHoverUnit) -> String {
     match unit {
-        SparkHoverUnit::Percent => format!("{p:.1}% · {t}"),
-        SparkHoverUnit::Watts(peak_w) => {
-            let w = p / 100.0 * peak_w;
-            if w >= 100.0 {
-                format!("{w:.0} W · {t}")
+        SparkHoverUnit::Percent => format!("{:.1}%", raw.clamp(0.0, 100.0)),
+        SparkHoverUnit::Watts(_) => {
+            if raw >= 100.0 {
+                format!("{raw:.0} W")
             } else {
-                format!("{w:.1} W · {t}")
+                format!("{raw:.1} W")
             }
         }
         SparkHoverUnit::Gb(total_gb) => {
+            let p = raw.clamp(0.0, 100.0);
             let used = p / 100.0 * total_gb;
-            format!("{used:.1} GB ({p:.0}%) · {t}")
+            format!("{used:.1} GB ({p:.0}%)")
         }
-        SparkHoverUnit::Mbps(peak_mbps) => {
-            let rate = p / 100.0 * peak_mbps;
-            format!("{} · {t}", fmt_mbps(rate))
-        }
+        SparkHoverUnit::Mbps(_) => fmt_mbps(raw.max(0.0)),
     }
 }
 
@@ -2957,49 +2922,130 @@ fn paint_tricorder_sparkline(
     }
     let p = painter.with_clip_rect(rect);
     p.rect_filled(rect, Rounding::ZERO, tc.graph_bg);
-    paint_plot_grid(&p, rect, tc.graph_grid, style, false);
 
-    let data = hist.slice_vec(window);
-    if data.len() < 2 {
+    let opts = SeriesOpts {
+        is_light: tc.is_light,
+        crt_glow: tc.crt_glow,
+        stroke_width: if rect.height() < 22.0 { 1.5 } else { 1.85 },
+        fill_alpha: if tc.is_light { 74 } else { 64 },
+        show_endpoint_dot: rect.height() >= 22.0,
+        series_slot: (0, 1),
+    };
+
+    if window == TricorderTimeWindow::Live3s {
+        paint_plot_grid(&p, rect, tc.graph_grid, style, false);
+        let data = hist.slice_3s();
+        if data.len() < 2 {
+            return;
+        }
+        paint_series_styled(&p, rect, &data, 100.0, color, style, opts);
+
+        if let Some(hp) = hover_pos {
+            if rect.contains(hp) {
+                let frac = ((hp.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                let idx = ((frac * (data.len() - 1) as f32).round() as usize).min(data.len() - 1);
+                let latest_ts = hist.ts_3s.back().copied().unwrap_or(0);
+                let sample_ts = hist.ts_3s.get(idx).copied().unwrap_or(0);
+                let age_secs = if latest_ts > 0 && sample_ts > 0 {
+                    latest_ts.saturating_sub(sample_ts) as f32 / 1000.0
+                } else {
+                    (1.0 - idx as f32 / (data.len() - 1) as f32) * window.total_seconds()
+                };
+                // Use true stored raw value (never affected by decaying peak_watts / peak_mbps!)
+                let raw_v = hist.raw_3s.get(idx).copied().unwrap_or(data[idx]);
+                let label = format!(
+                    "{} · {}",
+                    format_raw_unit(raw_v, unit),
+                    format_age_short(age_secs)
+                );
+                paint_hover_crosshair(
+                    &p,
+                    rect,
+                    hp,
+                    &data,
+                    100.0,
+                    color,
+                    &label,
+                    tc.card,
+                    tc.text_primary,
+                    tc.text_muted,
+                );
+            }
+        }
         return;
     }
 
-    paint_series_styled(
+    // Timestamp-accurate, peak-preserving windows (30s / 120s / 5m) & TMOG Logarithmic full-session!
+    let mode = if window.is_logarithmic() {
+        TimeAxisMode::Logarithmic
+    } else {
+        TimeAxisMode::Linear
+    };
+    let snap = hist.log_raw.snapshot();
+    let cols = (rect.width() * 0.6).round().clamp(16.0, 320.0) as usize;
+    let proj = snap.project(mode, window.total_seconds(), 10.0, 5.0, cols);
+    let max_v = match unit {
+        SparkHoverUnit::Percent | SparkHoverUnit::Gb(_) => 100.0_f32,
+        SparkHoverUnit::Watts(pk) => pk.max(proj.visible_peak * 1.05).max(1.0),
+        SparkHoverUnit::Mbps(pk) => pk.max(proj.visible_peak * 1.05).max(1.0),
+    };
+
+    paint_log_plot_grid(
         &p,
         rect,
-        &data,
-        100.0,
-        color,
+        tc.graph_grid,
+        tc.text_dim,
         style,
-        SeriesOpts {
-            is_light: tc.is_light,
-            crt_glow: tc.crt_glow,
-            stroke_width: if rect.height() < 22.0 { 1.5 } else { 1.85 },
-            fill_alpha: if tc.is_light { 74 } else { 64 },
-            show_endpoint_dot: rect.height() >= 22.0,
-            series_slot: (0, 1),
-        },
+        mode,
+        proj.display_span_secs,
+        proj.knee_secs,
+        false,
+        None,
+        None,
+        None,
     );
+    paint_projected_series_styled(&p, rect, &proj, max_v, color, style, opts);
 
     if let Some(hp) = hover_pos {
         if rect.contains(hp) {
-            let frac = ((hp.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
-            let idx = ((frac * (data.len() - 1) as f32).round() as usize).min(data.len() - 1);
-            let age_secs =
-                (1.0 - idx as f32 / (data.len() - 1) as f32) * window.total_seconds();
-            let label = format_hover_readout(data[idx], unit, age_secs);
-            paint_hover_crosshair(
-                &p,
-                rect,
-                hp,
-                &data,
-                100.0,
-                color,
-                &label,
-                tc.card,
-                tc.text_primary,
-                tc.text_muted,
-            );
+            let mouse_u = ((hp.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            if let Some(pt) = proj.nearest(mouse_u) {
+                let x = rect.min.x + pt.u * rect.width();
+                let norm = (pt.max / max_v.max(0.0001)).clamp(0.0, 1.0);
+                let y = rect.max.y - norm * rect.height();
+                let pos = Pos2::new(x, y);
+                p.line_segment(
+                    [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
+                    Stroke::new(1.0_f32, with_alpha(tc.text_muted, 165)),
+                );
+                p.circle_filled(pos, 3.0, color);
+                p.circle_stroke(pos, 4.3, Stroke::new(1.0_f32, tc.text_primary));
+                if rect.height() >= 18.0 && rect.width() >= 70.0 {
+                    let t = format_age_short(pt.age_mid_secs());
+                    let label = if pt.is_compressed() && (pt.max - pt.avg).abs() > 0.2 {
+                        format!(
+                            "Peak {} · Avg {} · {t}",
+                            format_raw_unit(pt.max, unit),
+                            format_raw_unit(pt.avg, unit)
+                        )
+                    } else {
+                        format!("{} · {t}", format_raw_unit(pt.max, unit))
+                    };
+                    let galley = p.layout_no_wrap(label, mono(9.2), tc.text_primary);
+                    let pad = Vec2::new(5.0, 2.0);
+                    let size = galley.size() + pad * 2.0;
+                    let mut tx = pos.x + 7.0;
+                    if tx + size.x > rect.max.x {
+                        tx = pos.x - size.x - 7.0;
+                    }
+                    let ty = (pos.y - size.y * 0.5)
+                        .clamp(rect.min.y, (rect.max.y - size.y).max(rect.min.y));
+                    let r = Rect::from_min_size(Pos2::new(tx.max(rect.min.x), ty), size);
+                    p.rect_filled(r, Rounding::same(3.5), with_alpha(tc.card, 238));
+                    p.rect_stroke(r, Rounding::same(3.5), Stroke::new(1.0_f32, color));
+                    p.galley(r.min + pad, galley, tc.text_primary);
+                }
+            }
         }
     }
 }

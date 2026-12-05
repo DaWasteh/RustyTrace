@@ -24,7 +24,7 @@ use crate::types::{current_timestamp_ms, ProtocolType, RuleAction};
 use flight_recorder::{
     FlightDestinationEntry, FlightFrame, FlightProcessEntry, FlightRecorder,
 };
-use history::RingSeries;
+use history::{LogSeriesSnapshot, LogTimeSeries, RingSeries};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,6 +76,8 @@ pub struct RichProcess {
     pub is_self: bool,
     pub cpu_history: Vec<f32>,
     pub net_history: Vec<f32>,
+    pub cpu_log: LogSeriesSnapshot,
+    pub net_log: LogSeriesSnapshot,
 }
 
 /// Per-application aggregated network traffic summary (Dashboard Top Talkers & Graph).
@@ -131,6 +133,8 @@ pub struct NicMetric {
     pub errors_tx: u64,
     pub rx_history: Vec<f32>,
     pub tx_history: Vec<f32>,
+    pub rx_log: LogSeriesSnapshot,
+    pub tx_log: LogSeriesSnapshot,
 }
 
 /// Logical mounted disk/volume telemetry row.
@@ -159,6 +163,7 @@ pub struct SelfUsage {
 pub struct TelemetrySnapshot {
     pub tick: u64,
     pub timestamp_ms: u64,
+    pub refresh_interval_ms: u64,
     pub uptime_secs: u64,
     pub elevated: bool,
     pub net_mode_label: String,
@@ -174,7 +179,9 @@ pub struct TelemetrySnapshot {
     pub per_core_pct: Vec<f32>,
     pub per_core_freq_mhz: Vec<u64>,
     pub cpu_history: Vec<f32>,
+    pub cpu_log: LogSeriesSnapshot,
     pub per_core_history: Vec<Vec<f32>>,
+    pub per_core_log: Vec<LogSeriesSnapshot>,
 
     // Memory
     pub ram_used_bytes: u64,
@@ -184,10 +191,12 @@ pub struct TelemetrySnapshot {
     pub swap_used_bytes: u64,
     pub swap_total_bytes: u64,
     pub ram_history: Vec<f32>,
+    pub ram_log: LogSeriesSnapshot,
 
     // GPUs (multi-GPU!)
     pub gpus: Vec<GpuMetric>,
     pub gpu_util_history: Vec<Vec<f32>>,
+    pub gpu_util_log: Vec<LogSeriesSnapshot>,
 
     // Networks (adapters)
     pub nics: Vec<NicMetric>,
@@ -197,7 +206,10 @@ pub struct TelemetrySnapshot {
     pub net_session_tx_bytes: u64,
     pub net_rx_history: Vec<f32>,
     pub net_tx_history: Vec<f32>,
+    pub net_rx_log: LogSeriesSnapshot,
+    pub net_tx_log: LogSeriesSnapshot,
     pub top_app_timelines: Vec<(String, Vec<f32>)>,
+    pub top_app_log: Vec<(String, LogSeriesSnapshot)>,
 
     // Disks
     pub disks: Vec<DiskMetric>,
@@ -205,6 +217,8 @@ pub struct TelemetrySnapshot {
     pub disk_total_write_bps: f64,
     pub disk_read_history: Vec<f32>,
     pub disk_write_history: Vec<f32>,
+    pub disk_read_log: LogSeriesSnapshot,
+    pub disk_write_log: LogSeriesSnapshot,
 
     // Power & Thermals
     pub power: PowerStatus,
@@ -260,6 +274,7 @@ impl Default for TelemetrySnapshot {
         Self {
             tick: 0,
             timestamp_ms: current_timestamp_ms(),
+            refresh_interval_ms: 1000,
             uptime_secs: 0,
             elevated: crate::winmanifest::is_elevated(),
             net_mode_label: "Initializing...".to_string(),
@@ -271,7 +286,9 @@ impl Default for TelemetrySnapshot {
             per_core_pct: Vec::new(),
             per_core_freq_mhz: Vec::new(),
             cpu_history: Vec::new(),
+            cpu_log: LogSeriesSnapshot::default(),
             per_core_history: Vec::new(),
+            per_core_log: Vec::new(),
             ram_used_bytes: 0,
             ram_total_bytes: 0,
             ram_available_bytes: 0,
@@ -279,8 +296,10 @@ impl Default for TelemetrySnapshot {
             swap_used_bytes: 0,
             swap_total_bytes: 0,
             ram_history: Vec::new(),
+            ram_log: LogSeriesSnapshot::default(),
             gpus: Vec::new(),
             gpu_util_history: Vec::new(),
+            gpu_util_log: Vec::new(),
             nics: Vec::new(),
             net_total_rx_bps: 0.0,
             net_total_tx_bps: 0.0,
@@ -288,12 +307,17 @@ impl Default for TelemetrySnapshot {
             net_session_tx_bytes: 0,
             net_rx_history: Vec::new(),
             net_tx_history: Vec::new(),
+            net_rx_log: LogSeriesSnapshot::default(),
+            net_tx_log: LogSeriesSnapshot::default(),
             top_app_timelines: Vec::new(),
+            top_app_log: Vec::new(),
             disks: Vec::new(),
             disk_total_read_bps: 0.0,
             disk_total_write_bps: 0.0,
             disk_read_history: Vec::new(),
             disk_write_history: Vec::new(),
+            disk_read_log: LogSeriesSnapshot::default(),
+            disk_write_log: LogSeriesSnapshot::default(),
             power: PowerStatus::default(),
             thermals: Vec::new(),
             processes: Vec::new(),
@@ -529,19 +553,32 @@ fn run_hub_loop(
         firewall_backend: firewall.summary().backend_name,
     };
 
-    // Ring buffers
+    // Ring buffers (linear legacy slices) + TMOG cascading peak-preserving LogTimeSeries
     let mut cpu_hist = RingSeries::new(HISTORY_LEN);
+    let mut cpu_log = LogTimeSeries::tmog_default();
     let mut per_core_hist: Vec<RingSeries> =
         (0..logical_cores).map(|_| RingSeries::new(60)).collect();
+    let mut per_core_log: Vec<LogTimeSeries> =
+        (0..logical_cores).map(|_| LogTimeSeries::compact()).collect();
     let mut ram_hist = RingSeries::new(HISTORY_LEN);
+    let mut ram_log = LogTimeSeries::tmog_default();
     let mut net_rx_hist = RingSeries::new(HISTORY_LEN);
     let mut net_tx_hist = RingSeries::new(HISTORY_LEN);
+    let mut net_rx_log = LogTimeSeries::tmog_default();
+    let mut net_tx_log = LogTimeSeries::tmog_default();
     let mut disk_r_hist = RingSeries::new(HISTORY_LEN);
     let mut disk_w_hist = RingSeries::new(HISTORY_LEN);
+    let mut disk_r_log = LogTimeSeries::tmog_default();
+    let mut disk_w_log = LogTimeSeries::tmog_default();
     let mut gpu_hist: Vec<RingSeries> = Vec::new();
-    let mut nic_hist: HashMap<String, (RingSeries, RingSeries)> = HashMap::new();
-    let mut proc_hist: HashMap<ProcessIdentity, (RingSeries, RingSeries)> = HashMap::new();
-    let mut app_rate_hist: HashMap<String, RingSeries> = HashMap::new();
+    let mut gpu_log: Vec<LogTimeSeries> = Vec::new();
+    let mut nic_hist: HashMap<String, (RingSeries, RingSeries, LogTimeSeries, LogTimeSeries)> =
+        HashMap::new();
+    let mut proc_hist: HashMap<
+        ProcessIdentity,
+        (RingSeries, RingSeries, LogTimeSeries, LogTimeSeries),
+    > = HashMap::new();
+    let mut app_rate_hist: HashMap<String, (RingSeries, LogTimeSeries)> = HashMap::new();
 
     // Connection state tracker (active + closed history)
     let mut conn_state: HashMap<String, PrevConnState> = HashMap::new();
@@ -672,9 +709,13 @@ fn run_hub_loop(
             0
         };
         cpu_hist.push(cpu_global);
+        cpu_log.push(now_ms, cpu_global);
         for (i, &pct) in per_core_pct.iter().enumerate() {
             if let Some(s) = per_core_hist.get_mut(i) {
                 s.push(pct);
+            }
+            if let Some(ls) = per_core_log.get_mut(i) {
+                ls.push(now_ms, pct);
             }
         }
 
@@ -688,15 +729,23 @@ fn run_hub_loop(
             0.0
         };
         ram_hist.push(ram_pct);
+        ram_log.push(now_ms, ram_pct);
 
         // Multi-GPU
         let gpus = platform::sample_gpus();
         while gpu_hist.len() < gpus.len() {
             gpu_hist.push(RingSeries::new(HISTORY_LEN));
         }
+        while gpu_log.len() < gpus.len() {
+            gpu_log.push(LogTimeSeries::tmog_default());
+        }
         for (i, g) in gpus.iter().enumerate() {
+            let u = g.utilization_pct.unwrap_or(0.0);
             if let Some(series) = gpu_hist.get_mut(i) {
-                series.push(g.utilization_pct.unwrap_or(0.0));
+                series.push(u);
+            }
+            if let Some(lseries) = gpu_log.get_mut(i) {
+                lseries.push(now_ms, u);
             }
         }
 
@@ -717,11 +766,18 @@ fn run_hub_loop(
                 net_session_rx = net_session_rx.saturating_add(rx_d);
                 net_session_tx = net_session_tx.saturating_add(tx_d);
             }
-            let (rh, th) = nic_hist
-                .entry(name.clone())
-                .or_insert_with(|| (RingSeries::new(HISTORY_LEN), RingSeries::new(HISTORY_LEN)));
+            let (rh, th, rl, tl) = nic_hist.entry(name.clone()).or_insert_with(|| {
+                (
+                    RingSeries::new(HISTORY_LEN),
+                    RingSeries::new(HISTORY_LEN),
+                    LogTimeSeries::tmog_default(),
+                    LogTimeSeries::tmog_default(),
+                )
+            });
             rh.push(rx_rate as f32);
             th.push(tx_rate as f32);
+            rl.push(now_ms, rx_rate as f32);
+            tl.push(now_ms, tx_rate as f32);
             let ips: Vec<String> = data
                 .ip_networks()
                 .iter()
@@ -741,6 +797,8 @@ fn run_hub_loop(
                 errors_tx: data.total_errors_on_transmitted(),
                 rx_history: rh.as_vec(),
                 tx_history: th.as_vec(),
+                rx_log: rl.snapshot(),
+                tx_log: tl.snapshot(),
             });
         }
         nics.sort_by(|a, b| {
@@ -751,6 +809,8 @@ fn run_hub_loop(
         });
         net_rx_hist.push(net_total_rx_bps as f32);
         net_tx_hist.push(net_total_tx_bps as f32);
+        net_rx_log.push(now_ms, net_total_rx_bps as f32);
+        net_tx_log.push(now_ms, net_total_tx_bps as f32);
 
         // Disks
         let disk_list: Vec<DiskMetric> = disks
@@ -1078,27 +1138,40 @@ fn run_hub_loop(
         let mut active_app_names: HashSet<String> = HashSet::new();
         for a in app_summaries.iter().take(12) {
             active_app_names.insert(a.name.clone());
-            let series = app_rate_hist
+            let (series, lseries) = app_rate_hist
                 .entry(a.name.clone())
-                .or_insert_with(|| RingSeries::new(60));
-            series.push((a.tx_rate_bps + a.rx_rate_bps) as f32);
+                .or_insert_with(|| (RingSeries::new(HISTORY_LEN), LogTimeSeries::compact()));
+            let rate = (a.tx_rate_bps + a.rx_rate_bps) as f32;
+            series.push(rate);
+            lseries.push(now_ms, rate);
         }
-        for (name, series) in app_rate_hist.iter_mut() {
+        for (name, (series, lseries)) in app_rate_hist.iter_mut() {
             if !active_app_names.contains(name) {
                 series.push(0.0);
+                lseries.push(now_ms, 0.0);
             }
         }
-        app_rate_hist.retain(|k, v| active_app_names.contains(k) || v.max() > 0.0);
+        app_rate_hist.retain(|k, (v, l)| active_app_names.contains(k) || v.max() > 0.0 || l.all_time_peak() > 0.0);
         let mut top_app_timelines: Vec<(String, Vec<f32>)> = app_summaries
             .iter()
             .take(6)
             .filter_map(|a| {
                 app_rate_hist
                     .get(&a.name)
-                    .map(|s| (a.name.clone(), s.as_vec()))
+                    .map(|(s, _)| (a.name.clone(), s.as_vec()))
             })
             .collect();
         top_app_timelines.truncate(6);
+        let mut top_app_log: Vec<(String, LogSeriesSnapshot)> = app_summaries
+            .iter()
+            .take(6)
+            .filter_map(|a| {
+                app_rate_hist
+                    .get(&a.name)
+                    .map(|(_, ls)| (a.name.clone(), ls.snapshot()))
+            })
+            .collect();
+        top_app_log.truncate(6);
 
         let mut dest_summaries: Vec<RemoteDestSummary> = dest_map
             .into_values()
@@ -1181,11 +1254,18 @@ fn run_hub_loop(
                     (0, 0, 0.0, 0.0, 0, Vec::new(), 0, 0, 0)
                 };
 
-            let (ch, nh) = proc_hist
-                .entry(identity)
-                .or_insert_with(|| (RingSeries::new(30), RingSeries::new(30)));
+            let (ch, nh, cl, nl) = proc_hist.entry(identity).or_insert_with(|| {
+                (
+                    RingSeries::new(60),
+                    RingSeries::new(60),
+                    LogTimeSeries::new(32),
+                    LogTimeSeries::new(32),
+                )
+            });
             ch.push(cpu_pct);
             nh.push((ntx + nrx) as f32);
+            cl.push(now_ms, cpu_pct);
+            nl.push(now_ms, (ntx + nrx) as f32);
 
             let mut has_block = false;
             let mut has_allow = false;
@@ -1267,11 +1347,15 @@ fn run_hub_loop(
                 is_self,
                 cpu_history: ch.as_vec(),
                 net_history: nh.as_vec(),
+                cpu_log: cl.snapshot(),
+                net_log: nl.snapshot(),
             });
         }
         proc_hist.retain(|id, _| live_identities.contains(id));
         disk_r_hist.push(disk_total_read_bps as f32);
         disk_w_hist.push(disk_total_write_bps as f32);
+        disk_r_log.push(now_ms, disk_total_read_bps as f32);
+        disk_w_log.push(now_ms, disk_total_write_bps as f32);
         app_history.maybe_autosave();
 
         // 7. Record Flight Recorder frame
@@ -1384,6 +1468,7 @@ fn run_hub_loop(
         let snap = TelemetrySnapshot {
             tick,
             timestamp_ms: now_ms,
+            refresh_interval_ms: cfg.refresh_interval_ms,
             uptime_secs: System::uptime(),
             elevated: crate::winmanifest::is_elevated(),
             net_mode_label: net_mon.mode_label(),
@@ -1395,7 +1480,9 @@ fn run_hub_loop(
             per_core_pct,
             per_core_freq_mhz: per_core_freq,
             cpu_history: cpu_hist.as_vec(),
+            cpu_log: cpu_log.snapshot(),
             per_core_history: per_core_hist.iter().map(RingSeries::as_vec).collect(),
+            per_core_log: per_core_log.iter().map(LogTimeSeries::snapshot).collect(),
             ram_used_bytes: ram_used,
             ram_total_bytes: ram_total,
             ram_available_bytes: ram_avail,
@@ -1403,8 +1490,10 @@ fn run_hub_loop(
             swap_used_bytes: sys.used_swap(),
             swap_total_bytes: sys.total_swap(),
             ram_history: ram_hist.as_vec(),
+            ram_log: ram_log.snapshot(),
             gpus,
             gpu_util_history: gpu_hist.iter().map(RingSeries::as_vec).collect(),
+            gpu_util_log: gpu_log.iter().map(LogTimeSeries::snapshot).collect(),
             nics,
             net_total_rx_bps,
             net_total_tx_bps,
@@ -1412,12 +1501,17 @@ fn run_hub_loop(
             net_session_tx_bytes: net_session_tx,
             net_rx_history: net_rx_hist.as_vec(),
             net_tx_history: net_tx_hist.as_vec(),
+            net_rx_log: net_rx_log.snapshot(),
+            net_tx_log: net_tx_log.snapshot(),
             top_app_timelines,
+            top_app_log,
             disks: disk_list,
             disk_total_read_bps,
             disk_total_write_bps,
             disk_read_history: disk_r_hist.as_vec(),
             disk_write_history: disk_w_hist.as_vec(),
+            disk_read_log: disk_r_log.snapshot(),
+            disk_write_log: disk_w_log.snapshot(),
             power: platform::sample_power_status(),
             thermals,
             processes,

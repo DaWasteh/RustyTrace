@@ -2,7 +2,11 @@
 use crate::platform::CoreKind;
 use crate::telemetry::disk_analyzer::DiskItem;
 use crate::telemetry::flight_recorder::{FlightFrame, SpikeKind};
-use crate::types::GraphStyle;
+use crate::telemetry::history::{
+    format_age_short, format_span_label, log_age_to_u, pick_time_ticks, u_to_log_age,
+    LogSeriesSnapshot, PlotPoint, ProjectedSeries,
+};
+use crate::types::{GraphStyle, TimeAxisMode};
 use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
 
@@ -1765,16 +1769,1572 @@ pub fn draw_flight_timeline_styled(
 
 fn map_series_to_rect(data: &[f32], plot: Rect, max_v: f32) -> Vec<Pos2> {
     let n = data.len();
+    let denom = max_v.max(0.0001);
     let step_x = plot.width() / (n - 1).max(1) as f32;
     let mut pts = Vec::with_capacity(n);
     for (i, &v) in data.iter().enumerate() {
-        let norm = (v / max_v).clamp(0.0, 1.0);
+        let norm = if v.is_finite() {
+            (v / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         pts.push(Pos2::new(
             plot.min.x + i as f32 * step_x,
             plot.max.y - norm * plot.height(),
         ));
     }
     pts
+}
+
+// ── TMOG Logarithmic Time-Axis Widget & Peak-Preserving Chart Painters ──────
+
+/// Default knee constant (seconds) for TMOG logarithmic compression:
+/// keeps the rightmost 0..60s spacious & detailed while stacking minutes/hours/days on the left.
+pub const TMOG_LOG_KNEE_SECS: f32 = 15.0;
+/// Default minimum display span (seconds) during initial warm-up before the oldest sample reaches
+/// the left edge (`u = 0.0`).
+pub const TMOG_MIN_LOG_SPAN_SECS: f32 = 30.0;
+/// Default rolling span (seconds) when user switches a TMOG view to `TimeAxisMode::Linear`.
+pub const TMOG_LINEAR_SPAN_SECS: f32 = 120.0;
+
+/// Compact segmented `[ Log | Lin ]` toggle for switching horizontal time-axis compression.
+/// Returns `true` when the mode changed.
+pub fn time_axis_toggle(ui: &mut egui::Ui, mode: &mut TimeAxisMode) -> bool {
+    let before = *mode;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.selectable_value(
+            mode,
+            TimeAxisMode::Logarithmic,
+            egui::RichText::new("Log").font(mono(10.0)),
+        )
+        .on_hover_text(TimeAxisMode::Logarithmic.description());
+        ui.selectable_value(
+            mode,
+            TimeAxisMode::Linear,
+            egui::RichText::new("Lin").font(mono(10.0)),
+        )
+        .on_hover_text(TimeAxisMode::Linear.description());
+    });
+    *mode != before
+}
+
+/// Paint a peak-envelope ribbon mesh between `avg_pts[i]` (bottom) and `max_pts[i]` (top),
+/// revealing transient spikes inside compressed historical buckets without obscuring average load.
+fn paint_envelope_band(
+    painter: &egui::Painter,
+    max_pts: &[Pos2],
+    avg_pts: &[Pos2],
+    band_color: Color32,
+) {
+    let n = max_pts.len().min(avg_pts.len());
+    if n < 2 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.vertices.reserve(n * 2);
+    mesh.indices.reserve((n - 1) * 6);
+    for i in 0..n {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: max_pts[i],
+            uv: egui::epaint::WHITE_UV,
+            color: band_color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: avg_pts[i],
+            uv: egui::epaint::WHITE_UV,
+            color: with_alpha(band_color, band_color.a() / 2),
+        });
+    }
+    for i in 0..(n - 1) as u32 {
+        let a = i * 2;
+        mesh.indices
+            .extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+#[inline]
+fn plot_point_to_pos(plot: Rect, u: f32, val: f32, max_v: f32) -> Pos2 {
+    let norm = if val.is_finite() {
+        (val / max_v.max(0.0001)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Pos2::new(
+        plot.min.x + u.clamp(0.0, 1.0) * plot.width(),
+        plot.max.y - norm * plot.height(),
+    )
+}
+
+/// Bin sparse `PlotPoint`s into `bins` uniform horizontal buckets preserving exact peak (`max`).
+fn bin_projected_max(points: &[PlotPoint], bins: usize) -> Vec<Option<f32>> {
+    let mut out = vec![None; bins];
+    if points.is_empty() || bins == 0 {
+        return out;
+    }
+    for pt in points {
+        let b = ((pt.u.clamp(0.0, 1.0) * (bins - 1) as f32).round() as usize).min(bins - 1);
+        out[b] = Some(out[b].map_or(pt.max, |prev: f32| prev.max(pt.max)));
+    }
+    // Fill interior gaps between widely-spaced live points on the right edge via linear interp
+    // so Bars / LED / Heatmap look continuous instead of empty vertical slits!
+    let mut prev_idx: Option<usize> = None;
+    for i in 0..bins {
+        if let Some(cur_v) = out[i] {
+            if let Some(pi) = prev_idx {
+                if i > pi + 1 {
+                    let pv = out[pi].unwrap_or(cur_v);
+                    let span = (i - pi) as f32;
+                    for k in (pi + 1)..i {
+                        let t = (k - pi) as f32 / span;
+                        out[k] = Some(pv + (cur_v - pv) * t);
+                    }
+                }
+            }
+            prev_idx = Some(i);
+        }
+    }
+    out
+}
+
+/// Paint horizontal value lines (+ optional Y-axis tick text) and vertical logarithmic/linear
+/// time lines (+ optional X-axis time tick text placed below `plot.max.y`).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_log_plot_grid(
+    painter: &egui::Painter,
+    plot: Rect,
+    grid_color: Color32,
+    label_color: Color32,
+    style: GraphStyle,
+    mode: TimeAxisMode,
+    display_span_secs: f32,
+    knee_secs: f32,
+    large: bool,
+    x_label_y: Option<f32>,
+    y_max: Option<f32>,
+    format_y: Option<&dyn Fn(f32) -> String>,
+) {
+    if plot.width() < 4.0 || plot.height() < 3.0 {
+        return;
+    }
+    let h_alpha = match style {
+        GraphStyle::HeatmapRibbon => 110,
+        GraphStyle::LedSegments => 95,
+        _ => grid_color.a(),
+    };
+    let h_col = Color32::from_rgba_unmultiplied(
+        grid_color.r(),
+        grid_color.g(),
+        grid_color.b(),
+        h_alpha,
+    );
+    let h_range = if large { 0..=4 } else { 1..=3 };
+    for i in h_range {
+        let frac = i as f32 / 4.0;
+        let y = plot.min.y + plot.height() * frac;
+        painter.line_segment(
+            [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
+            Stroke::new(if large { 0.9_f32 } else { 0.7_f32 }, h_col),
+        );
+        if large && i < 4 && plot.height() >= 84.0 {
+            if let (Some(ym), Some(fmt)) = (y_max, format_y) {
+                if i == 0 || i == 2 || (plot.height() >= 135.0 && (i == 1 || i == 3)) {
+                    let val = ym * (1.0 - frac);
+                    painter.text(
+                        Pos2::new(plot.min.x + 3.0, y + 1.5),
+                        Align2::LEFT_TOP,
+                        fmt(val),
+                        mono(8.2),
+                        with_alpha(label_color, 185),
+                    );
+                }
+            }
+        }
+    }
+
+    if matches!(style, GraphStyle::TricorderClassic) && mode == TimeAxisMode::Linear && !large {
+        let pitch = 25.0_f32;
+        let mut x = plot.min.x + pitch;
+        while x < plot.max.x {
+            painter.line_segment(
+                [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+                Stroke::new(0.8_f32, grid_color),
+            );
+            x += pitch;
+        }
+        return;
+    }
+
+    let min_gap = if large { 54.0 } else { 36.0 };
+    let ticks = pick_time_ticks(mode, display_span_secs, knee_secs, plot.width(), min_gap);
+    for (u, lbl) in &ticks {
+        let x = plot.min.x + u * plot.width();
+        if *u > 0.005 && *u < 0.995 && !matches!(style, GraphStyle::HeatmapRibbon | GraphStyle::LedSegments) {
+            painter.line_segment(
+                [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+                Stroke::new(0.7_f32, with_alpha(grid_color, if mode == TimeAxisMode::Logarithmic { 185 } else { 155 })),
+            );
+        }
+        if let Some(ly) = x_label_y {
+            let align = if *u <= 0.02 {
+                Align2::LEFT_BOTTOM
+            } else if *u >= 0.98 {
+                Align2::RIGHT_BOTTOM
+            } else {
+                Align2::CENTER_BOTTOM
+            };
+            painter.text(
+                Pos2::new(x, ly),
+                align,
+                lbl,
+                mono(8.5),
+                label_color,
+            );
+        }
+    }
+}
+
+/// Core 10-style pure-vector painter for `ProjectedSeries` (supports BOTH logarithmic compressed
+/// time-axis with peak-envelope spike preservation AND linear rolling windows).
+pub fn paint_projected_series_styled(
+    painter: &egui::Painter,
+    plot: Rect,
+    proj: &ProjectedSeries,
+    max_v: f32,
+    color: Color32,
+    style: GraphStyle,
+    opts: SeriesOpts,
+) {
+    if proj.points.is_empty() || plot.width() < 4.0 || plot.height() < 3.0 {
+        return;
+    }
+    let max_v = max_v.max(0.0001);
+    let (slot_idx, slot_total) = (opts.series_slot.0, opts.series_slot.1.max(1));
+    let is_multi = slot_total > 1;
+    let cp = painter.with_clip_rect(plot);
+
+    if proj.points.len() == 1 {
+        let pt = plot_point_to_pos(plot, proj.points[0].u, proj.points[0].max, max_v);
+        cp.circle_filled(pt, 2.6, color);
+        return;
+    }
+
+    let max_pts: Vec<Pos2> = proj
+        .points
+        .iter()
+        .map(|p| plot_point_to_pos(plot, p.u, p.max, max_v))
+        .collect();
+    let show_envelope = proj.has_compression && plot.height() >= 22.0;
+    let avg_pts: Vec<Pos2> = if show_envelope {
+        proj.points
+            .iter()
+            .map(|p| plot_point_to_pos(plot, p.u, p.avg, max_v))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    match style {
+        GraphStyle::TmogOscilloscope => {
+            if show_envelope {
+                if opts.fill_alpha > 0 {
+                    paint_area_under_curve(&cp, &avg_pts, plot.max.y, with_alpha(color, opts.fill_alpha));
+                }
+                let env_alpha = if is_multi { 46 } else if opts.is_light { 92 } else { 78 };
+                paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, env_alpha));
+                cp.add(Shape::line(avg_pts, Stroke::new((opts.stroke_width * 0.6).max(0.9), with_alpha(color, 140))));
+            } else if opts.fill_alpha > 0 {
+                paint_area_under_curve(&cp, &max_pts, plot.max.y, with_alpha(color, opts.fill_alpha));
+            }
+            if opts.crt_glow {
+                cp.add(Shape::line(
+                    max_pts.clone(),
+                    Stroke::new(opts.stroke_width + 2.4, with_alpha(color, 58)),
+                ));
+            }
+            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width, color)));
+            if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                if let Some(&last) = max_pts.last() {
+                    cp.circle_filled(last, 2.7, color);
+                }
+            }
+        }
+        GraphStyle::TricorderClassic => {
+            let alpha = if is_multi {
+                (opts.fill_alpha / 2).clamp(18, 36)
+            } else if opts.is_light {
+                46
+            } else {
+                36
+            };
+            if show_envelope {
+                paint_flat_area_under_curve(&cp, &avg_pts, plot.max.y, with_alpha(color, alpha));
+                paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, (alpha + 32).min(120)));
+            } else {
+                paint_flat_area_under_curve(&cp, &max_pts, plot.max.y, with_alpha(color, alpha));
+            }
+            if opts.crt_glow {
+                cp.add(Shape::line(
+                    max_pts.clone(),
+                    Stroke::new(opts.stroke_width + 1.8, with_alpha(color, 52)),
+                ));
+            }
+            cp.add(Shape::line(max_pts, Stroke::new(opts.stroke_width.max(1.6), color)));
+        }
+        GraphStyle::SmoothSpline => {
+            let steps = if max_pts.len() > 140 { 2 } else { 4 };
+            let sm_max = catmull_rom_subdivide(&max_pts, plot.min.y, plot.max.y, steps);
+            if show_envelope {
+                let sm_avg = catmull_rom_subdivide(&avg_pts, plot.min.y, plot.max.y, steps);
+                if opts.fill_alpha > 0 {
+                    paint_area_under_curve(&cp, &sm_avg, plot.max.y, with_alpha(color, opts.fill_alpha));
+                }
+                paint_envelope_band(&cp, &sm_max, &sm_avg, with_alpha(color, if is_multi { 44 } else { 76 }));
+            } else if opts.fill_alpha > 0 {
+                paint_area_under_curve(&cp, &sm_max, plot.max.y, with_alpha(color, opts.fill_alpha));
+            }
+            if opts.crt_glow {
+                cp.add(Shape::line(
+                    sm_max.clone(),
+                    Stroke::new(opts.stroke_width + 2.2, with_alpha(color, 52)),
+                ));
+            }
+            cp.add(Shape::line(sm_max.clone(), Stroke::new(opts.stroke_width, color)));
+            if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                if let Some(&last) = sm_max.last() {
+                    cp.circle_filled(last, 2.8, color);
+                }
+            }
+        }
+        GraphStyle::Stepped => {
+            let st_max = build_stepped_pts(&max_pts);
+            if show_envelope {
+                let st_avg = build_stepped_pts(&avg_pts);
+                if opts.fill_alpha > 0 {
+                    paint_area_under_curve(&cp, &st_avg, plot.max.y, with_alpha(color, (opts.fill_alpha as f32 * 0.85) as u8));
+                }
+                paint_envelope_band(&cp, &st_max, &st_avg, with_alpha(color, if is_multi { 42 } else { 72 }));
+            } else if opts.fill_alpha > 0 {
+                paint_area_under_curve(&cp, &st_max, plot.max.y, with_alpha(color, (opts.fill_alpha as f32 * 0.85) as u8));
+            }
+            cp.add(Shape::line(st_max, Stroke::new(opts.stroke_width, color)));
+        }
+        GraphStyle::LineOnly => {
+            if show_envelope {
+                paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, 34));
+                cp.add(Shape::line(avg_pts, Stroke::new(1.0_f32, with_alpha(color, 130))));
+            }
+            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width.max(1.7), color)));
+            if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                if let Some(&last) = max_pts.last() {
+                    cp.circle_filled(last, 2.6, color);
+                }
+            }
+        }
+        GraphStyle::NeonGlow => {
+            if show_envelope {
+                paint_area_under_curve(&cp, &avg_pts, plot.max.y, with_alpha(color, (opts.fill_alpha / 2).max(16)));
+                paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, 68));
+            } else if opts.fill_alpha > 0 {
+                paint_area_under_curve(&cp, &max_pts, plot.max.y, with_alpha(color, (opts.fill_alpha / 2).max(18)));
+            }
+            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width + 6.5, with_alpha(color, 22))));
+            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width + 3.2, with_alpha(color, 68))));
+            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width + 0.5, color)));
+            let core = if opts.is_light {
+                lerp_color(color, Color32::WHITE, 0.35)
+            } else {
+                lerp_color(color, Color32::WHITE, 0.72)
+            };
+            cp.add(Shape::line(max_pts.clone(), Stroke::new((opts.stroke_width * 0.48).max(0.8), core)));
+            if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                if let Some(&last) = max_pts.last() {
+                    cp.circle_filled(last, 5.2, with_alpha(color, 64));
+                    cp.circle_filled(last, 2.7, core);
+                }
+            }
+        }
+        GraphStyle::Bars => {
+            let min_bar = if is_multi && slot_total == 2 { 6.0 } else { 4.2 };
+            let bins = (plot.width() / min_bar).floor().clamp(6.0, 180.0) as usize;
+            let vals = bin_projected_max(&proj.points, bins);
+            let slot_w = plot.width() / bins as f32;
+            let gap = if slot_w >= 6.0 { 1.2 } else { 0.6 };
+            for (i, opt_v) in vals.into_iter().enumerate() {
+                let Some(v) = opt_v else { continue };
+                let norm = (v / max_v).clamp(0.0, 1.0);
+                let bh = norm * plot.height();
+                if bh < 0.6 {
+                    continue;
+                }
+                let (x0, x1) = if slot_total == 2 {
+                    let sub_w = ((slot_w - gap) * 0.5).max(1.2);
+                    let base = plot.min.x + i as f32 * slot_w + slot_idx as f32 * sub_w;
+                    (base, (base + sub_w - 0.3).max(base + 0.8))
+                } else {
+                    let base = plot.min.x + i as f32 * slot_w;
+                    (base, (base + slot_w - gap).max(base + 1.0))
+                };
+                let bar_r = Rect::from_min_max(Pos2::new(x0, plot.max.y - bh), Pos2::new(x1, plot.max.y));
+                let body_a = if is_multi && slot_total > 2 { 115 } else if opts.is_light { 190 } else { 165 };
+                cp.rect_filled(bar_r, Rounding::ZERO, with_alpha(color, body_a));
+                let cap_h = 1.8_f32.min(bh);
+                cp.rect_filled(
+                    Rect::from_min_max(bar_r.min, Pos2::new(bar_r.max.x, bar_r.min.y + cap_h)),
+                    Rounding::ZERO,
+                    color,
+                );
+            }
+        }
+        GraphStyle::LedSegments => {
+            let min_col = if plot.width() > 260.0 { 7.5 } else { 5.2 };
+            let bins = (plot.width() / min_col).floor().clamp(4.0, 120.0) as usize;
+            let vals = bin_projected_max(&proj.points, bins);
+            let col_w = plot.width() / bins as f32;
+            let seg_pitch = if plot.height() >= 90.0 { 6.0 } else if plot.height() >= 36.0 { 4.2 } else { 3.0 };
+            let rows = (plot.height() / seg_pitch).floor().clamp(3.0, 32.0) as usize;
+            let seg_h = (plot.height() / rows as f32 - 1.2).max(1.2);
+            let amber = if opts.is_light { Color32::from_rgb(205, 130, 10) } else { Color32::from_rgb(255, 195, 45) };
+            let red = if opts.is_light { Color32::from_rgb(205, 40, 56) } else { Color32::from_rgb(255, 68, 88) };
+            for (i, opt_v) in vals.into_iter().enumerate() {
+                let Some(v) = opt_v else { continue };
+                let norm = (v / max_v).clamp(0.0, 1.0);
+                let lit = (norm * rows as f32).round() as usize;
+                let (x0, x1) = if slot_total == 2 {
+                    let sub_w = ((col_w - 1.2) * 0.5).max(1.5);
+                    let base = plot.min.x + i as f32 * col_w + slot_idx as f32 * sub_w;
+                    (base, base + sub_w - 0.5)
+                } else {
+                    let base = plot.min.x + i as f32 * col_w;
+                    (base, (base + col_w - 1.5).max(base + 1.5))
+                };
+                for r in 0..lit {
+                    let y1 = plot.max.y - (r as f32) * (plot.height() / rows as f32);
+                    let y0 = (y1 - seg_h).max(plot.min.y);
+                    let rf = (r + 1) as f32 / rows as f32;
+                    let sc = if is_multi {
+                        with_alpha(color, if slot_total > 2 { 150 } else { 225 })
+                    } else if rf >= 0.85 {
+                        red
+                    } else if rf >= 0.65 {
+                        amber
+                    } else {
+                        color
+                    };
+                    cp.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)), Rounding::same(0.8), sc);
+                }
+            }
+        }
+        GraphStyle::HeatmapRibbon => {
+            let bins = (plot.width() / 2.5).floor().clamp(6.0, 260.0) as usize;
+            let vals = bin_projected_max(&proj.points, bins);
+            let cell_w = plot.width() / bins as f32;
+            for (i, opt_v) in vals.into_iter().enumerate() {
+                let Some(v) = opt_v else { continue };
+                let norm = (v / max_v).clamp(0.0, 1.0);
+                let x0 = plot.min.x + i as f32 * cell_w;
+                let x1 = (x0 + cell_w + 0.4).min(plot.max.x);
+                if is_multi {
+                    let bh = norm * plot.height();
+                    if bh > 0.5 {
+                        cp.rect_filled(
+                            Rect::from_min_max(Pos2::new(x0, plot.max.y - bh), Pos2::new(x1, plot.max.y)),
+                            Rounding::ZERO,
+                            with_alpha(color, (35.0 + norm * 145.0) as u8),
+                        );
+                    }
+                } else {
+                    let hc = thermal_color(norm, color, opts.is_light);
+                    let bg_alpha = (22.0 + norm * 155.0) as u8;
+                    cp.rect_filled(
+                        Rect::from_min_max(Pos2::new(x0, plot.min.y), Pos2::new(x1, plot.max.y)),
+                        Rounding::ZERO,
+                        with_alpha(hc, bg_alpha / 3),
+                    );
+                    let bh = norm * plot.height();
+                    if bh > 0.5 {
+                        cp.rect_filled(
+                            Rect::from_min_max(Pos2::new(x0, plot.max.y - bh), Pos2::new(x1, plot.max.y)),
+                            Rounding::ZERO,
+                            with_alpha(hc, (90.0 + norm * 145.0) as u8),
+                        );
+                    }
+                }
+            }
+            let trace_col = if is_multi {
+                color
+            } else if opts.is_light {
+                Color32::from_rgb(30, 38, 52)
+            } else {
+                with_alpha(Color32::WHITE, 210)
+            };
+            cp.add(Shape::line(max_pts, Stroke::new(1.25_f32, trace_col)));
+        }
+        GraphStyle::DotsStem => {
+            let min_pitch = if plot.width() > 260.0 { 6.5 } else { 5.0 };
+            let bins = (plot.width() / min_pitch).floor().clamp(4.0, 140.0) as usize;
+            let vals = bin_projected_max(&proj.points, bins);
+            let step_x = plot.width() / (bins.saturating_sub(1)).max(1) as f32;
+            let dot_r = if plot.height() < 20.0 { 1.6 } else { 2.4 };
+            let stem_col = with_alpha(color, if is_multi { 110 } else { 150 });
+            for (i, opt_v) in vals.into_iter().enumerate() {
+                let Some(v) = opt_v else { continue };
+                let norm = (v / max_v).clamp(0.0, 1.0);
+                let x = plot.min.x + i as f32 * step_x;
+                let y = plot.max.y - norm * plot.height();
+                if norm > 0.002 {
+                    cp.line_segment(
+                        [Pos2::new(x, plot.max.y), Pos2::new(x, y)],
+                        Stroke::new(1.1_f32, stem_col),
+                    );
+                }
+                cp.circle_filled(Pos2::new(x, y), dot_r, color);
+            }
+        }
+    }
+}
+
+/// Paint a compact inline sparkline backed by `LogSeriesSnapshot` (peak-preserving & right-aligned).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_sparkline_log(
+    painter: &egui::Painter,
+    rect: Rect,
+    series: &LogSeriesSnapshot,
+    color: Color32,
+    fixed_max: Option<f32>,
+    glow: bool,
+    is_light: bool,
+    style: GraphStyle,
+    mode: TimeAxisMode,
+    linear_span_secs: f32,
+    min_log_span_secs: f32,
+    knee_secs: f32,
+) {
+    if series.is_empty() || rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let cols = (rect.width() * 0.75).round().clamp(16.0, 160.0) as usize;
+    let proj = series.project(mode, linear_span_secs, min_log_span_secs, knee_secs, cols);
+    if proj.points.is_empty() {
+        return;
+    }
+    let max_v = fixed_max
+        .unwrap_or_else(|| nice_upper_bound(proj.visible_peak).max(1.0))
+        .max(0.0001);
+    paint_projected_series_styled(
+        painter,
+        rect,
+        &proj,
+        max_v,
+        color,
+        style,
+        SeriesOpts {
+            is_light,
+            crt_glow: glow,
+            stroke_width: 1.5,
+            fill_alpha: if is_light { 72 } else { 58 },
+            show_endpoint_dot: false,
+            series_slot: (0, 1),
+        },
+    );
+}
+
+/// KPI Hero Card using `LogSeriesSnapshot` (TMOG logarithmic peak-preserving sparkline).
+#[allow(clippy::too_many_arguments)]
+pub fn kpi_card_log(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    width: f32,
+    height: f32,
+    label: &str,
+    value: &str,
+    sub: &str,
+    accent: Color32,
+    spark: Option<&LogSeriesSnapshot>,
+    spark_max: Option<f32>,
+    style: GraphStyle,
+    mode: TimeAxisMode,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let painter = ui.painter();
+    let bg = if resp.hovered() { p.card_hover } else { p.card };
+    painter.rect_filled(rect, Rounding::same(8.0), bg);
+    painter.rect_stroke(
+        rect,
+        Rounding::same(8.0),
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                with_alpha(accent, 140)
+            } else {
+                p.border
+            },
+        ),
+    );
+    let bar = Rect::from_min_max(
+        Pos2::new(rect.min.x + 1.0, rect.min.y + 8.0),
+        Pos2::new(rect.min.x + 4.0, rect.max.y - 8.0),
+    );
+    painter.rect_filled(bar, Rounding::same(2.0), accent);
+
+    let x = rect.min.x + 13.0;
+    painter.text(
+        Pos2::new(x, rect.min.y + 10.0),
+        Align2::LEFT_TOP,
+        label.to_uppercase(),
+        prop(10.0),
+        p.text_muted,
+    );
+    painter.text(
+        Pos2::new(x, rect.min.y + 27.0),
+        Align2::LEFT_TOP,
+        value,
+        mono(17.5),
+        p.text,
+    );
+    painter.text(
+        Pos2::new(x, rect.max.y - 11.0),
+        Align2::LEFT_BOTTOM,
+        sub,
+        prop(10.5),
+        p.text_muted,
+    );
+
+    if let Some(series) = spark {
+        if !series.is_empty() && width >= 170.0 {
+            let sr = Rect::from_min_max(
+                Pos2::new(rect.max.x - 62.0, rect.min.y + 18.0),
+                Pos2::new(rect.max.x - 10.0, rect.max.y - 14.0),
+            );
+            paint_sparkline_log(
+                painter,
+                sr,
+                series,
+                accent,
+                spark_max,
+                p.crt_glow,
+                p.is_light,
+                style,
+                mode,
+                TMOG_LINEAR_SPAN_SECS,
+                TMOG_MIN_LOG_SPAN_SECS,
+                TMOG_LOG_KNEE_SECS,
+            );
+        }
+    }
+    resp
+}
+
+/// Format a crisp hover readout for a `PlotPoint`, explicitly showing both Peak & Avg
+/// when older frames are logarithmically compressed into that column.
+pub fn format_plot_point_tip(pt: &PlotPoint, fmt: &impl Fn(f32) -> String) -> String {
+    let time_lbl = if pt.is_compressed() && (pt.age_old_secs - pt.age_new_secs) >= 1.5 {
+        format!(
+            "{} .. {}",
+            format_age_short(pt.age_old_secs),
+            format_age_short(pt.age_new_secs)
+        )
+    } else {
+        format_age_short(pt.age_mid_secs())
+    };
+    if pt.is_compressed() && (pt.max - pt.avg).abs() > 0.15 {
+        format!(
+            "Peak {} · Avg {}  ({time_lbl}, {}×)",
+            fmt(pt.max),
+            fmt(pt.avg),
+            pt.count
+        )
+    } else {
+        format!("{}  ({time_lbl})", fmt(pt.max))
+    }
+}
+
+/// Single-series TMOG oscilloscope with logarithmic peak-preserving compression, Y/X tick labels,
+/// optional overlay trace (e.g. classic red **Kernel Times**), and accurate Peak+Avg hover crosshair.
+/// Returns the `egui::Response` (supports `double_clicked()` for TMOG Summary View).
+#[allow(clippy::too_many_arguments)]
+pub fn oscilloscope_single_log(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    height: f32,
+    series: &LogSeriesSnapshot,
+    color: Color32,
+    fixed_max: Option<f32>,
+    format_val: impl Fn(f32) -> String,
+    label: &str,
+    style: GraphStyle,
+    mode: TimeAxisMode,
+    overlay: Option<(&str, &LogSeriesSnapshot, Color32)>,
+) -> egui::Response {
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, Rounding::same(6.0), p.chart_bg);
+    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, p.border));
+
+    let pad_l = 8.0;
+    let pad_r = 8.0;
+    let pad_t = 22.0;
+    let pad_b = if height >= 95.0 { 17.0 } else { 8.0 };
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.min.x + pad_l, rect.min.y + pad_t),
+        Pos2::new(rect.max.x - pad_r, rect.max.y - pad_b),
+    );
+
+    let cols = (plot.width() * 0.55).round().clamp(24.0, 420.0) as usize;
+    let proj = series.project(
+        mode,
+        TMOG_LINEAR_SPAN_SECS,
+        TMOG_MIN_LOG_SPAN_SECS,
+        TMOG_LOG_KNEE_SECS,
+        cols,
+    );
+    let max_v = fixed_max
+        .unwrap_or_else(|| nice_upper_bound(proj.visible_peak))
+        .max(0.001);
+
+    let x_lbl_y = (height >= 95.0).then_some(rect.max.y - 2.5);
+    paint_log_plot_grid(
+        &painter,
+        plot,
+        p.grid,
+        p.text_dim,
+        style,
+        mode,
+        proj.display_span_secs,
+        proj.knee_secs,
+        height >= 85.0,
+        x_lbl_y,
+        Some(max_v),
+        Some(&format_val),
+    );
+
+    // Header label (+ compact overlay legend if present)
+    let mut lx = rect.min.x + 10.0;
+    let g_lbl = painter.layout_no_wrap(label.to_string(), prop(10.5), p.text_muted);
+    let gw = g_lbl.size().x;
+    painter.galley(Pos2::new(lx, rect.min.y + 4.5), g_lbl, p.text_muted);
+    lx += gw + 10.0;
+    if let Some((ov_name, ov_series, ov_col)) = overlay {
+        if lx < rect.max.x - 170.0 {
+            painter.circle_filled(Pos2::new(lx + 3.0, rect.min.y + 11.0), 3.0, ov_col);
+            painter.text(
+                Pos2::new(lx + 9.0, rect.min.y + 5.0),
+                Align2::LEFT_TOP,
+                format!("{ov_name}: {}", format_val(ov_series.latest_val)),
+                mono(9.5),
+                ov_col,
+            );
+        }
+    }
+
+    let span_badge = match mode {
+        TimeAxisMode::Logarithmic => {
+            if proj.recorded_span_secs >= 1.0 {
+                format!("LOG {}", format_span_label(proj.recorded_span_secs))
+            } else {
+                "LOG".to_string()
+            }
+        }
+        TimeAxisMode::Linear => format!("LIN {}", format_span_label(TMOG_LINEAR_SPAN_SECS)),
+    };
+    let peak_disp = if mode == TimeAxisMode::Logarithmic {
+        proj.all_time_peak.max(proj.visible_peak)
+    } else {
+        proj.visible_peak
+    };
+    painter.text(
+        Pos2::new(rect.max.x - 10.0, rect.min.y + 5.0),
+        Align2::RIGHT_TOP,
+        format!(
+            "{span_badge}  |  peak {}  |  max {}",
+            format_val(peak_disp),
+            format_val(max_v)
+        ),
+        mono(9.5),
+        p.text_dim,
+    );
+
+    if !proj.points.is_empty() {
+        paint_projected_series_styled(
+            &painter,
+            plot,
+            &proj,
+            max_v,
+            color,
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.85,
+                fill_alpha: 72,
+                show_endpoint_dot: true,
+                series_slot: (0, 1),
+            },
+        );
+    }
+
+    // Optional Kernel-Times / secondary overlay trace projected on the exact same display span!
+    let ov_proj = overlay.map(|(_, ov_s, _)| {
+        ov_s.project(
+            mode,
+            TMOG_LINEAR_SPAN_SECS,
+            proj.display_span_secs,
+            TMOG_LOG_KNEE_SECS,
+            cols,
+        )
+    });
+    if let (Some((_, _, ov_col)), Some(ref op)) = (overlay, &ov_proj) {
+        if !op.points.is_empty() {
+            paint_projected_series_styled(
+                &painter,
+                plot,
+                op,
+                max_v,
+                ov_col,
+                style,
+                SeriesOpts {
+                    is_light: p.is_light,
+                    crt_glow: false,
+                    stroke_width: 1.35,
+                    fill_alpha: 46,
+                    show_endpoint_dot: false,
+                    series_slot: (1, 2),
+                },
+            );
+        }
+    }
+
+    // Accurate hover crosshair aligned directly with the projected column peak!
+    if let Some(hover) = resp.hover_pos() {
+        if plot.contains(hover) {
+            let mouse_u = ((hover.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+            if let Some(pt) = proj.nearest(mouse_u) {
+                let pos = plot_point_to_pos(plot, pt.u, pt.max, max_v);
+                painter.line_segment(
+                    [Pos2::new(pos.x, plot.min.y), Pos2::new(pos.x, plot.max.y)],
+                    Stroke::new(1.0_f32, with_alpha(p.text_muted, 165)),
+                );
+                if pt.is_compressed() && (pt.max - pt.avg) > 0.15 {
+                    let avg_pos = plot_point_to_pos(plot, pt.u, pt.avg, max_v);
+                    painter.circle_filled(avg_pos, 2.5, with_alpha(color, 180));
+                }
+                painter.circle_filled(pos, 3.3, color);
+                painter.circle_stroke(pos, 4.7, Stroke::new(1.1_f32, p.text));
+                let mut tip = format_plot_point_tip(pt, &format_val);
+                if let (Some((ov_name, _, ov_col)), Some(ref op)) = (overlay, &ov_proj) {
+                    if let Some(opt) = op.nearest(mouse_u) {
+                        let opos = plot_point_to_pos(plot, opt.u, opt.max, max_v);
+                        painter.circle_filled(opos, 2.6, ov_col);
+                        tip.push_str(&format!("  |  {ov_name} {}", format_val(opt.max)));
+                    }
+                }
+                paint_inline_tooltip(&painter, plot, pos, &tip, p);
+            }
+        }
+    }
+
+    resp
+}
+
+/// Dual-series TMOG oscilloscope with logarithmic peak-preserving time axis & optional `fixed_max`.
+#[allow(clippy::too_many_arguments)]
+pub fn oscilloscope_dual_log(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    height: f32,
+    a_label: &str,
+    a_series: &LogSeriesSnapshot,
+    a_color: Color32,
+    b_label: &str,
+    b_series: &LogSeriesSnapshot,
+    b_color: Color32,
+    fixed_max: Option<f32>,
+    format_val: impl Fn(f32) -> String,
+    style: GraphStyle,
+    mode: TimeAxisMode,
+) -> egui::Response {
+    let width = ui.available_width().max(140.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, Rounding::same(6.0), p.chart_bg);
+    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, p.border));
+
+    let pad_b = if height >= 95.0 { 17.0 } else { 8.0 };
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.min.x + 8.0, rect.min.y + 24.0),
+        Pos2::new(rect.max.x - 8.0, rect.max.y - pad_b),
+    );
+
+    let shared_min_span = a_series
+        .span_secs()
+        .max(b_series.span_secs())
+        .max(TMOG_MIN_LOG_SPAN_SECS);
+    let cols = (plot.width() * 0.55).round().clamp(24.0, 420.0) as usize;
+    let proj_a = a_series.project(mode, TMOG_LINEAR_SPAN_SECS, shared_min_span, TMOG_LOG_KNEE_SECS, cols);
+    let proj_b = b_series.project(mode, TMOG_LINEAR_SPAN_SECS, shared_min_span, TMOG_LOG_KNEE_SECS, cols);
+
+    let peak_ab = proj_a.visible_peak.max(proj_b.visible_peak);
+    let max_v = fixed_max
+        .unwrap_or_else(|| nice_upper_bound(peak_ab).max(1024.0))
+        .max(0.001);
+
+    let display_span = proj_a.display_span_secs.max(proj_b.display_span_secs);
+    paint_log_plot_grid(
+        &painter,
+        plot,
+        p.grid,
+        p.text_dim,
+        style,
+        mode,
+        display_span,
+        TMOG_LOG_KNEE_SECS,
+        height >= 85.0,
+        (height >= 95.0).then_some(rect.max.y - 2.5),
+        Some(max_v),
+        Some(&format_val),
+    );
+
+    // Legend
+    let mut lx = rect.min.x + 10.0;
+    let ly = rect.min.y + 11.0;
+    painter.circle_filled(Pos2::new(lx + 3.0, ly), 3.5, a_color);
+    lx += 11.0;
+    let a_txt = format!("{a_label}: {}", format_val(a_series.latest_val));
+    let g_a = painter.layout_no_wrap(a_txt, mono(10.2), p.text);
+    let g_aw = g_a.size().x;
+    painter.galley(Pos2::new(lx, rect.min.y + 5.0), g_a, p.text);
+    lx += g_aw + 14.0;
+
+    painter.circle_filled(Pos2::new(lx + 3.0, ly), 3.5, b_color);
+    lx += 11.0;
+    let b_txt = format!("{b_label}: {}", format_val(b_series.latest_val));
+    let g_b = painter.layout_no_wrap(b_txt, mono(10.2), p.text);
+    painter.galley(Pos2::new(lx, rect.min.y + 5.0), g_b, p.text);
+
+    let rec = a_series.span_secs().max(b_series.span_secs());
+    let span_badge = match mode {
+        TimeAxisMode::Logarithmic if rec >= 1.0 => format!("LOG {}", format_span_label(rec)),
+        TimeAxisMode::Logarithmic => "LOG".to_string(),
+        TimeAxisMode::Linear => format!("LIN {}", format_span_label(TMOG_LINEAR_SPAN_SECS)),
+    };
+    painter.text(
+        Pos2::new(rect.max.x - 10.0, rect.min.y + 5.5),
+        Align2::RIGHT_TOP,
+        format!("{span_badge}  |  scale {}", format_val(max_v)),
+        mono(9.3),
+        p.text_dim,
+    );
+
+    if !proj_a.points.is_empty() {
+        paint_projected_series_styled(
+            &painter,
+            plot,
+            &proj_a,
+            max_v,
+            a_color,
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.8,
+                fill_alpha: 64,
+                show_endpoint_dot: true,
+                series_slot: (0, 2),
+            },
+        );
+    }
+    if !proj_b.points.is_empty() {
+        paint_projected_series_styled(
+            &painter,
+            plot,
+            &proj_b,
+            max_v,
+            b_color,
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.6,
+                fill_alpha: 38,
+                show_endpoint_dot: true,
+                series_slot: (1, 2),
+            },
+        );
+    }
+
+    if let Some(hover) = resp.hover_pos() {
+        if plot.contains(hover) {
+            let mouse_u = ((hover.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+            let pa = proj_a.nearest(mouse_u);
+            let pb = proj_b.nearest(mouse_u);
+            if pa.is_some() || pb.is_some() {
+                let ref_u = pa.map(|q| q.u).or_else(|| pb.map(|q| q.u)).unwrap_or(mouse_u);
+                let x = plot.min.x + ref_u * plot.width();
+                painter.line_segment(
+                    [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+                    Stroke::new(1.0_f32, with_alpha(p.text_muted, 160)),
+                );
+                if let Some(qa) = pa {
+                    let pos = plot_point_to_pos(plot, qa.u, qa.max, max_v);
+                    painter.circle_filled(pos, 3.0, a_color);
+                    painter.circle_stroke(pos, 4.2, Stroke::new(1.0_f32, p.text));
+                }
+                if let Some(qb) = pb {
+                    let pos = plot_point_to_pos(plot, qb.u, qb.max, max_v);
+                    painter.circle_filled(pos, 3.0, b_color);
+                    painter.circle_stroke(pos, 4.2, Stroke::new(1.0_f32, p.text));
+                }
+                let age = pa.or(pb).map_or(0.0, PlotPoint::age_mid_secs);
+                let compressed = pa.is_some_and(PlotPoint::is_compressed)
+                    || pb.is_some_and(PlotPoint::is_compressed);
+                let prefix = if compressed { "Peak " } else { "" };
+                let tip = format!(
+                    "{prefix}{a_label} {}  |  {b_label} {}  ({})",
+                    format_val(pa.map_or(0.0, |q| q.max)),
+                    format_val(pb.map_or(0.0, |q| q.max)),
+                    format_age_short(age)
+                );
+                paint_inline_tooltip(&painter, plot, Pos2::new(x, plot.min.y + 18.0), &tip, p);
+            }
+        }
+    }
+
+    resp
+}
+
+/// Multi-series TMOG bandwidth timeline with logarithmic compression + full hover crosshair readout.
+pub fn oscilloscope_multi_log(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    height: f32,
+    series: &[(String, LogSeriesSnapshot)],
+    format_val: impl Fn(f32) -> String,
+    style: GraphStyle,
+    mode: TimeAxisMode,
+) -> egui::Response {
+    let width = ui.available_width().max(140.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, Rounding::same(6.0), p.chart_bg);
+    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, p.border));
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.min.x + 8.0, rect.min.y + 24.0),
+        Pos2::new(rect.max.x - 8.0, rect.max.y - 17.0),
+    );
+    let max_span = series
+        .iter()
+        .map(|(_, s)| s.span_secs())
+        .fold(0.0_f32, f32::max);
+    let shared_min = max_span.max(TMOG_MIN_LOG_SPAN_SECS);
+    let cols = (plot.width() * 0.55).round().clamp(24.0, 360.0) as usize;
+    let projected: Vec<(&str, ProjectedSeries)> = series
+        .iter()
+        .map(|(nm, s)| {
+            (
+                nm.as_str(),
+                s.project(mode, TMOG_LINEAR_SPAN_SECS, shared_min, TMOG_LOG_KNEE_SECS, cols),
+            )
+        })
+        .collect();
+
+    let peak = projected
+        .iter()
+        .map(|(_, pr)| pr.visible_peak)
+        .fold(0.0_f32, f32::max);
+    let max_v = nice_upper_bound(peak).max(1024.0);
+    let display_span = match mode {
+        TimeAxisMode::Logarithmic => shared_min,
+        TimeAxisMode::Linear => TMOG_LINEAR_SPAN_SECS,
+    };
+
+    paint_log_plot_grid(
+        &painter,
+        plot,
+        p.grid,
+        p.text_dim,
+        style,
+        mode,
+        display_span,
+        TMOG_LOG_KNEE_SECS,
+        true,
+        Some(rect.max.y - 2.5),
+        Some(max_v),
+        Some(&format_val),
+    );
+
+    let total = projected.len().max(1);
+    let mut lx = rect.min.x + 10.0;
+    for (i, (name, proj)) in projected.iter().enumerate() {
+        let col = p.series_color(i);
+        if lx < rect.max.x - 165.0 {
+            painter.circle_filled(Pos2::new(lx + 3.0, rect.min.y + 11.0), 3.5, col);
+            lx += 10.0;
+            let short: String = name.chars().take(15).collect();
+            let g = painter.layout_no_wrap(short, prop(10.5), p.text);
+            let gw = g.size().x;
+            painter.galley(Pos2::new(lx, rect.min.y + 5.0), g, p.text);
+            lx += gw + 12.0;
+        }
+        if !proj.points.is_empty() {
+            paint_projected_series_styled(
+                &painter,
+                plot,
+                proj,
+                max_v,
+                col,
+                style,
+                SeriesOpts {
+                    is_light: p.is_light,
+                    crt_glow: p.crt_glow,
+                    stroke_width: 1.65,
+                    fill_alpha: 26,
+                    show_endpoint_dot: false,
+                    series_slot: (i, total.max(2)),
+                },
+            );
+        }
+    }
+
+    let span_badge = match mode {
+        TimeAxisMode::Logarithmic if max_span >= 1.0 => format!("LOG {}", format_span_label(max_span)),
+        TimeAxisMode::Logarithmic => "LOG".to_string(),
+        TimeAxisMode::Linear => format!("LIN {}", format_span_label(TMOG_LINEAR_SPAN_SECS)),
+    };
+    painter.text(
+        Pos2::new(rect.max.x - 10.0, rect.min.y + 5.5),
+        Align2::RIGHT_TOP,
+        format!("{span_badge}  |  scale {}", format_val(max_v)),
+        mono(9.3),
+        p.text_dim,
+    );
+
+    // Interactive multi-series hover crosshair + readout!
+    if let Some(hover) = resp.hover_pos() {
+        if plot.contains(hover) && !projected.is_empty() {
+            let mouse_u = ((hover.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+            let x = plot.min.x + mouse_u * plot.width();
+            painter.line_segment(
+                [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+                Stroke::new(1.0_f32, with_alpha(p.text_muted, 160)),
+            );
+            let age = match mode {
+                TimeAxisMode::Logarithmic => u_to_log_age(mouse_u, display_span, TMOG_LOG_KNEE_SECS),
+                TimeAxisMode::Linear => (1.0 - mouse_u) * display_span,
+            };
+            let mut rows: Vec<(&str, f32, Color32)> = Vec::new();
+            for (i, (nm, pr)) in projected.iter().enumerate() {
+                if let Some(pt) = pr.nearest(mouse_u) {
+                    let col = p.series_color(i);
+                    let pos = plot_point_to_pos(plot, pt.u, pt.max, max_v);
+                    painter.circle_filled(pos, 2.8, col);
+                    rows.push((nm, pt.max, col));
+                }
+            }
+            if !rows.is_empty() {
+                rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let summary: Vec<String> = rows
+                    .iter()
+                    .take(4)
+                    .map(|(nm, v, _)| {
+                        let s: String = nm.chars().take(12).collect();
+                        format!("{s}: {}", format_val(*v))
+                    })
+                    .collect();
+                let tip = format!("{}  ({})", summary.join(" · "), format_age_short(age));
+                paint_inline_tooltip(&painter, plot, Pos2::new(x, plot.min.y + 18.0), &tip, p);
+            }
+        }
+    }
+
+    resp
+}
+
+/// Per-Core CPU tile powered by `LogSeriesSnapshot` (displays compact clock frequency on tile too!).
+#[allow(clippy::too_many_arguments)]
+pub fn core_tile_log(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    width: f32,
+    height: f32,
+    core_idx: usize,
+    kind: CoreKind,
+    pct: f32,
+    freq_mhz: u64,
+    series: &LogSeriesSnapshot,
+    style: GraphStyle,
+    mode: TimeAxisMode,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    let color = match kind {
+        CoreKind::Performance => p.p_core,
+        CoreKind::Efficiency => p.e_core,
+        CoreKind::Standard => p.accent,
+    };
+    let fill_color = if pct >= 88.0 {
+        with_alpha(p.red, 36)
+    } else if pct >= 60.0 {
+        with_alpha(p.amber, 24)
+    } else {
+        p.chart_bg
+    };
+
+    painter.rect_filled(rect, Rounding::same(5.0), fill_color);
+    painter.rect_stroke(
+        rect,
+        Rounding::same(5.0),
+        Stroke::new(1.0_f32, if resp.hovered() { color } else { p.border }),
+    );
+
+    let spark_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 2.0, rect.min.y + 18.0),
+        Pos2::new(rect.max.x - 2.0, rect.max.y - 2.0),
+    );
+    paint_sparkline_log(
+        &painter,
+        spark_rect,
+        series,
+        color,
+        Some(100.0),
+        p.crt_glow,
+        p.is_light,
+        style,
+        mode,
+        TMOG_LINEAR_SPAN_SECS,
+        TMOG_MIN_LOG_SPAN_SECS,
+        TMOG_LOG_KNEE_SECS,
+    );
+
+    painter.text(
+        Pos2::new(rect.min.x + 6.0, rect.min.y + 4.0),
+        Align2::LEFT_TOP,
+        format!("{}{core_idx}", kind.short_label()),
+        mono(9.5),
+        color,
+    );
+    if width >= 112.0 && freq_mhz > 0 {
+        painter.text(
+            Pos2::new(rect.center().x, rect.min.y + 4.5),
+            Align2::CENTER_TOP,
+            format!("{:.1}G", freq_mhz as f32 / 1000.0),
+            mono(8.2),
+            p.text_dim,
+        );
+    }
+    painter.text(
+        Pos2::new(rect.max.x - 6.0, rect.min.y + 4.0),
+        Align2::RIGHT_TOP,
+        format!("{pct:.0}%"),
+        mono(10.0),
+        p.text,
+    );
+
+    let peak_note = if series.all_time_peak > pct + 1.0 {
+        format!("\nSession Peak: {:.1}%", series.all_time_peak)
+    } else {
+        String::new()
+    };
+    resp.on_hover_text(format!(
+        "Logical Core #{core_idx} ({kind:?})\nUsage: {pct:.1}%\nClock: {freq_mhz} MHz{peak_note}"
+    ));
+}
+
+/// Interactive Flight Recorder rewind scrubber supporting BOTH TMOG `Logarithmic` compressed
+/// time-axis (peak-preserving!) and `Linear` mode, with polyline decimation and `net_max` scale badge.
+pub fn draw_flight_timeline_log(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    frames: &[FlightFrame],
+    selected_idx: &mut usize,
+    height: f32,
+    style: GraphStyle,
+    mode: TimeAxisMode,
+) -> bool {
+    let w = ui.available_width().max(200.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, Rounding::same(6.0), p.chart_bg);
+    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, p.border));
+
+    if frames.is_empty() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Waiting for telemetry frames...",
+            prop(12.0),
+            p.text_muted,
+        );
+        return false;
+    }
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.min.x + 8.0, rect.min.y + 24.0),
+        Pos2::new(rect.max.x - 8.0, rect.max.y - 18.0),
+    );
+
+    let first_ms = frames.first().unwrap().timestamp_ms;
+    let last_ms = frames.last().unwrap().timestamp_ms.max(first_ms);
+    let span_secs = ((last_ms.saturating_sub(first_ms)) as f32 / 1000.0).max(1.0);
+    let knee = TMOG_LOG_KNEE_SECS;
+
+    let frame_u = |ts_ms: u64, idx: usize| -> f32 {
+        if frames.len() <= 1 {
+            return 1.0;
+        }
+        match mode {
+            TimeAxisMode::Logarithmic => {
+                let age = last_ms.saturating_sub(ts_ms) as f32 / 1000.0;
+                log_age_to_u(age, span_secs, knee)
+            }
+            TimeAxisMode::Linear => idx as f32 / (frames.len() - 1) as f32,
+        }
+    };
+
+    // Build peak-preserving decimated ProjectedSeries so even 7,200 frames stay silky @ 60Hz!
+    let cols = (plot.width() * 0.55).round().clamp(32.0, 420.0) as usize;
+    let build_proj = |extract: fn(&FlightFrame) -> f32| -> ProjectedSeries {
+        let mut pts: Vec<PlotPoint> = Vec::with_capacity(frames.len().min(cols + 2));
+        let mut last_col: Option<usize> = None;
+        let mut vpeak = 0.0_f32;
+        let mut has_comp = false;
+        for (i, f) in frames.iter().enumerate() {
+            let v = extract(f);
+            let v = if v.is_finite() { v } else { 0.0 };
+            if v > vpeak {
+                vpeak = v;
+            }
+            let age = last_ms.saturating_sub(f.timestamp_ms) as f32 / 1000.0;
+            let u = frame_u(f.timestamp_ms, i);
+            let col = ((u * (cols - 1) as f32).round() as usize).min(cols - 1);
+            if last_col == Some(col) {
+                if let Some(prev) = pts.last_mut() {
+                    let tot = prev.count + 1;
+                    prev.avg = (prev.avg * prev.count as f32 + v) / tot as f32;
+                    prev.min = prev.min.min(v);
+                    prev.max = prev.max.max(v);
+                    prev.count = tot;
+                    prev.age_old_secs = prev.age_old_secs.max(age);
+                    prev.age_new_secs = prev.age_new_secs.min(age);
+                    prev.u = u;
+                    if (prev.max - prev.avg) > 0.1 {
+                        has_comp = true;
+                    }
+                    continue;
+                }
+            }
+            last_col = Some(col);
+            pts.push(PlotPoint {
+                u,
+                min: v,
+                avg: v,
+                max: v,
+                count: 1,
+                age_old_secs: age,
+                age_new_secs: age,
+            });
+        }
+        ProjectedSeries {
+            points: pts,
+            mode,
+            display_span_secs: span_secs,
+            recorded_span_secs: span_secs,
+            knee_secs: knee,
+            visible_peak: vpeak,
+            all_time_peak: vpeak,
+            has_compression: has_comp,
+            total_samples: frames.len() as u64,
+        }
+    };
+
+    let cpu_proj = build_proj(|f| f.cpu_pct);
+    let ram_proj = build_proj(|f| f.ram_pct);
+    let net_proj = build_proj(|f| (f.net_rx_bps + f.net_tx_bps) as f32);
+    let net_max = nice_upper_bound(net_proj.visible_peak).max(1024.0);
+
+    let pct_fmt = |v: f32| format!("{v:.0}%");
+    paint_log_plot_grid(
+        &painter,
+        plot,
+        p.grid,
+        p.text_dim,
+        style,
+        mode,
+        span_secs,
+        knee,
+        true,
+        None,
+        Some(100.0),
+        Some(&pct_fmt),
+    );
+
+    if frames.len() >= 2 {
+        paint_projected_series_styled(
+            &painter,
+            plot,
+            &net_proj,
+            net_max,
+            with_alpha(p.green, 200),
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.25,
+                fill_alpha: 38,
+                show_endpoint_dot: false,
+                series_slot: (0, 3),
+            },
+        );
+        paint_projected_series_styled(
+            &painter,
+            plot,
+            &ram_proj,
+            100.0,
+            with_alpha(p.purple, 210),
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.35,
+                fill_alpha: 0,
+                show_endpoint_dot: false,
+                series_slot: (1, 3),
+            },
+        );
+        paint_projected_series_styled(
+            &painter,
+            plot,
+            &cpu_proj,
+            100.0,
+            p.accent,
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.85,
+                fill_alpha: 60,
+                show_endpoint_dot: false,
+                series_slot: (2, 3),
+            },
+        );
+    }
+
+    // Spike markers along top edge (mapped on exact same time axis!)
+    for (i, f) in frames.iter().enumerate() {
+        if f.spikes.is_empty() {
+            continue;
+        }
+        let x = plot.min.x + frame_u(f.timestamp_ms, i) * plot.width();
+        let scol = if f.spikes.contains(&SpikeKind::CpuSpike) {
+            p.red
+        } else if f.spikes.contains(&SpikeKind::NetworkBurst) {
+            p.amber
+        } else {
+            p.orange
+        };
+        painter.line_segment(
+            [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+            Stroke::new(1.0_f32, with_alpha(scol, 70)),
+        );
+        painter.circle_filled(Pos2::new(x, plot.min.y - 5.0), 3.0, scol);
+    }
+
+    // Interactive scrubbing (logarithmic-aware!)
+    let mut scrubbed = false;
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+            *selected_idx = match mode {
+                TimeAxisMode::Linear => {
+                    ((frac * (frames.len().saturating_sub(1)) as f32).round() as usize)
+                        .min(frames.len() - 1)
+                }
+                TimeAxisMode::Logarithmic => {
+                    let target_age_ms = (u_to_log_age(frac, span_secs, knee) * 1000.0).round() as u64;
+                    let target_ts = last_ms.saturating_sub(target_age_ms);
+                    let p_idx = frames.partition_point(|f| f.timestamp_ms < target_ts);
+                    if p_idx == 0 {
+                        0
+                    } else if p_idx >= frames.len() {
+                        frames.len() - 1
+                    } else if target_ts.saturating_sub(frames[p_idx - 1].timestamp_ms)
+                        <= frames[p_idx].timestamp_ms.saturating_sub(target_ts)
+                    {
+                        p_idx - 1
+                    } else {
+                        p_idx
+                    }
+                }
+            };
+            scrubbed = true;
+        }
+    }
+
+    // Playhead indicator
+    let clamped = (*selected_idx).min(frames.len() - 1);
+    let px = plot.min.x + frame_u(frames[clamped].timestamp_ms, clamped) * plot.width();
+    painter.line_segment(
+        [Pos2::new(px, rect.min.y + 18.0), Pos2::new(px, plot.max.y)],
+        Stroke::new(2.0_f32, p.amber),
+    );
+    painter.circle_filled(Pos2::new(px, plot.max.y), 4.5, p.amber);
+
+    // Legend + net scale readout
+    painter.text(
+        Pos2::new(rect.min.x + 10.0, rect.min.y + 4.0),
+        Align2::LEFT_TOP,
+        "● CPU %   ● RAM %   ● Net (auto)   ● Spikes",
+        mono(10.0),
+        p.text_muted,
+    );
+    painter.text(
+        Pos2::new(rect.max.x - 10.0, rect.min.y + 4.5),
+        Align2::RIGHT_TOP,
+        format!(
+            "{} {}  |  Net max {}",
+            if mode == TimeAxisMode::Logarithmic { "LOG" } else { "LIN" },
+            format_span_label(span_secs),
+            format_rate(net_max as f64)
+        ),
+        mono(9.3),
+        p.text_dim,
+    );
+
+    let play_x = px.clamp(plot.min.x + 36.0, plot.max.x - 36.0);
+    if (play_x - plot.min.x) > 78.0 {
+        painter.text(
+            Pos2::new(plot.min.x, rect.max.y - 3.0),
+            Align2::LEFT_BOTTOM,
+            format_time_hms(first_ms),
+            mono(9.3),
+            p.text_dim,
+        );
+    }
+    painter.text(
+        Pos2::new(play_x, rect.max.y - 3.0),
+        Align2::CENTER_BOTTOM,
+        format_time_hms(frames[clamped].timestamp_ms),
+        mono(9.3),
+        p.amber,
+    );
+    if (plot.max.x - play_x) > 78.0 {
+        painter.text(
+            Pos2::new(plot.max.x, rect.max.y - 3.0),
+            Align2::RIGHT_BOTTOM,
+            format_time_hms(last_ms),
+            mono(9.3),
+            p.text_dim,
+        );
+    }
+
+    scrubbed
 }
 
 fn nice_upper_bound(val: f32) -> f32 {

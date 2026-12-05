@@ -386,20 +386,80 @@ impl GraphStyle {
     }
 }
 
+/// Horizontal time-axis scaling mode for performance & telemetry graphs.
+///
+/// TMOG's signature mode is `Logarithmic`: recent seconds remain wide and high-resolution
+/// on the right while older frames compress logarithmically toward the left instead of
+/// scrolling off-screen, preserving every transient peak via max-pooling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeAxisMode {
+    /// Authentic TMOG compressed logarithmic timeline with peak-spike preservation.
+    #[default]
+    Logarithmic,
+    /// Classic fixed-width linear rolling time window (120s for TMOG views).
+    Linear,
+}
+
+impl TimeAxisMode {
+    pub const ALL: &'static [TimeAxisMode] = &[TimeAxisMode::Logarithmic, TimeAxisMode::Linear];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TimeAxisMode::Logarithmic => "logarithmic",
+            TimeAxisMode::Linear => "linear",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str, default: Self) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "log" | "logarithmic" | "tmog" | "compressed" => TimeAxisMode::Logarithmic,
+            "lin" | "linear" | "scroll" | "rolling" => TimeAxisMode::Linear,
+            _ => default,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TimeAxisMode::Logarithmic => "Logarithmisch (TMOG · Peak-Erhalt)",
+            TimeAxisMode::Linear => "Linear (Rollend · 120s)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            TimeAxisMode::Logarithmic => "Log",
+            TimeAxisMode::Linear => "Lin",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            TimeAxisMode::Logarithmic => {
+                "Staut ältere Frames logarithmisch links an statt sie rauszuschieben — alle Spitzen (Peak + Avg) bleiben über Stunden sichtbar."
+            }
+            TimeAxisMode::Linear => "Klassisches festes Zeitfenster mit gleichmäßiger X-Achse.",
+        }
+    }
+}
+
 /// Time-window options for the integrated System Tricorder sparklines.
-/// All four ring buffers record simultaneously so switching windows preserves history instantly.
+/// Backed by a timestamp-aware multi-tier peak-preserving history so switching windows
+/// preserves history instantly and never loses spikes or stretches when off-tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TricorderTimeWindow {
-    /// Default 30 FPS Tricorder history: 90 samples ≈ 3 seconds.
+    /// Default 30 FPS Tricorder history: 3 seconds (linear rolling).
     #[default]
     Live3s,
-    /// Medium 6 FPS history: 180 samples ≈ 30 seconds.
+    /// Medium history: 30 seconds (peak-preserving).
     Medium30s,
-    /// Long 1 Hz history (matches TMOG Performance window): 120 samples = 120 seconds.
+    /// Long history (matches classic 120s window, peak-preserving).
     Long120s,
-    /// Extended 0.5 Hz history: 150 samples = 5 minutes.
+    /// Extended history: 5 minutes (peak-preserving).
     Extended5m,
+    /// Full-session TMOG logarithmic compressed timeline (never scrolls off, preserves peaks).
+    LogAll,
 }
 
 impl TricorderTimeWindow {
@@ -408,6 +468,7 @@ impl TricorderTimeWindow {
         TricorderTimeWindow::Medium30s,
         TricorderTimeWindow::Long120s,
         TricorderTimeWindow::Extended5m,
+        TricorderTimeWindow::LogAll,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -416,6 +477,7 @@ impl TricorderTimeWindow {
             TricorderTimeWindow::Medium30s => "30s",
             TricorderTimeWindow::Long120s => "120s",
             TricorderTimeWindow::Extended5m => "5m",
+            TricorderTimeWindow::LogAll => "log",
         }
     }
 
@@ -424,6 +486,7 @@ impl TricorderTimeWindow {
             "30s" | "medium30s" | "medium" => TricorderTimeWindow::Medium30s,
             "120s" | "2m" | "long120s" | "long" => TricorderTimeWindow::Long120s,
             "5m" | "300s" | "extended5m" | "extended" => TricorderTimeWindow::Extended5m,
+            "log" | "log_all" | "tmog" | "all" => TricorderTimeWindow::LogAll,
             _ => TricorderTimeWindow::Live3s,
         }
     }
@@ -431,9 +494,10 @@ impl TricorderTimeWindow {
     pub fn label(self) -> &'static str {
         match self {
             TricorderTimeWindow::Live3s => "3s (30 FPS)",
-            TricorderTimeWindow::Medium30s => "30s (6 FPS)",
-            TricorderTimeWindow::Long120s => "120s (TMOG 1 Hz)",
-            TricorderTimeWindow::Extended5m => "5m (0.5 Hz)",
+            TricorderTimeWindow::Medium30s => "30s (Peak)",
+            TricorderTimeWindow::Long120s => "120s (Peak)",
+            TricorderTimeWindow::Extended5m => "5m (Peak)",
+            TricorderTimeWindow::LogAll => "Log (TMOG · Gesamt)",
         }
     }
 
@@ -443,6 +507,7 @@ impl TricorderTimeWindow {
             TricorderTimeWindow::Medium30s => "30s",
             TricorderTimeWindow::Long120s => "120s",
             TricorderTimeWindow::Extended5m => "5m",
+            TricorderTimeWindow::LogAll => "Log",
         }
     }
 
@@ -452,6 +517,11 @@ impl TricorderTimeWindow {
             TricorderTimeWindow::Medium30s => 30.0,
             TricorderTimeWindow::Long120s => 120.0,
             TricorderTimeWindow::Extended5m => 300.0,
+            TricorderTimeWindow::LogAll => 30.0,
         }
+    }
+
+    pub fn is_logarithmic(self) -> bool {
+        matches!(self, TricorderTimeWindow::LogAll)
     }
 }

@@ -1,7 +1,7 @@
 /// Configuration management for RustyTrace
 ///
 /// Handles loading, saving, and accessing application configuration.
-use crate::types::{GraphStyle, ThemeKind};
+use crate::types::{GraphStyle, ThemeKind, TimeAxisMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -76,6 +76,15 @@ pub struct AppConfig {
     pub mini_graph_style: GraphStyle,
     #[serde(default)]
     pub sidebar_graph_style: GraphStyle,
+    /// Horizontal time-axis scaling for TMOG views (defaults to `Logarithmic` with peak preservation)
+    #[serde(default)]
+    pub time_axis_mode: TimeAxisMode,
+    /// Overlay CPU kernel-mode utilization trace (classic NT Task Manager / TMOG feature)
+    #[serde(default)]
+    pub show_kernel_times: bool,
+    /// Keep the main RustyTrace window always on top of other windows
+    #[serde(default)]
+    pub always_on_top: bool,
 }
 
 fn default_ipc_address() -> String {
@@ -136,6 +145,9 @@ impl Default for AppConfig {
             processes_graph_style: GraphStyle::TmogOscilloscope,
             mini_graph_style: GraphStyle::TmogOscilloscope,
             sidebar_graph_style: GraphStyle::TmogOscilloscope,
+            time_axis_mode: TimeAxisMode::Logarithmic,
+            show_kernel_times: false,
+            always_on_top: false,
         }
     }
 }
