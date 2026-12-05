@@ -1,0 +1,1232 @@
+/// Windows Native TMOG System Telemetry & Control
+///
+/// - Multi-GPU enumeration via DXGI (`IDXGIAdapter1` + `IDXGIAdapter3::QueryVideoMemoryInfo`)
+///   paired with live PDH `\GPU Engine(*)\Utilization Percentage` per LUID (works on AMD, NVIDIA, Intel!)
+/// - Hybrid CPU P-Core / E-Core topology via `GetSystemCpuSetInformation`
+/// - Windows SCM Services list & Start / Stop / Restart
+/// - Registry Startup Apps (`Run` + official `StartupApproved` non-destructive enable/disable!)
+/// - Registry Installed Apps (`Uninstall` 64-bit, WOW6432Node, HKCU)
+/// - Active User Sessions via WTS (`WTSEnumerateSessionsW`)
+/// - AC / Battery Power Status via `GetSystemPowerStatus`
+/// - Motherboard & BIOS via Registry (`HARDWARE\DESCRIPTION\System\BIOS`)
+/// - Drive SMART / NVMe Health via hidden PowerShell `Get-PhysicalDisk` / `Get-StorageReliabilityCounter`
+/// - Process Control: Terminate, Suspend/Resume (`ntdll!NtSuspendProcess`), Priority (`SetPriorityClass`)
+use crate::platform::{
+    CoreKind, DriveSmartInfo, GpuMetric, InstalledApp, PowerStatus, ProcessPriority,
+    ServiceAction, ServiceEntry, StartupEntry, UserSession,
+};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::sync::{LazyLock, Mutex};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE};
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Performance::*;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::Services::*;
+use windows::Win32::System::SystemInformation::{
+    GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+};
+use windows::Win32::System::Threading::*;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn wide_slice_to_string(slice: &[u16]) -> String {
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..end]).trim().to_string()
+}
+
+// ── CPU P-Core / E-Core Topology ────────────────────────────────────────────
+
+pub fn detect_core_topology(logical_count: usize) -> Vec<CoreKind> {
+    let mut result = vec![CoreKind::Standard; logical_count];
+    let mut needed = 0u32;
+    unsafe {
+        let _ = GetSystemCpuSetInformation(None, 0, &mut needed, None, Some(0));
+    }
+    if needed == 0 {
+        return result;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetSystemCpuSetInformation(
+            Some(buf.as_mut_ptr() as *mut SYSTEM_CPU_SET_INFORMATION),
+            needed,
+            &mut needed,
+            None,
+            Some(0),
+        )
+        .as_bool()
+    };
+    if !ok {
+        return result;
+    }
+
+    let mut classes: Vec<(usize, u8)> = Vec::new();
+    let mut offset = 0usize;
+    while offset + 8 <= needed as usize {
+        let info = unsafe { &*(buf.as_ptr().add(offset) as *const SYSTEM_CPU_SET_INFORMATION) };
+        if info.Size == 0 {
+            break;
+        }
+        // CpuSetInformation == 0
+        if info.Type.0 == 0 {
+            let cs = unsafe { &info.Anonymous.CpuSet };
+            let idx = cs.LogicalProcessorIndex as usize;
+            let eff = cs.EfficiencyClass;
+            if idx < logical_count {
+                classes.push((idx, eff));
+            }
+        }
+        offset += info.Size as usize;
+    }
+
+    if classes.is_empty() {
+        return result;
+    }
+    let min_eff = classes.iter().map(|(_, e)| *e).min().unwrap_or(0);
+    let max_eff = classes.iter().map(|(_, e)| *e).max().unwrap_or(0);
+    if min_eff == max_eff {
+        return result; // Homogeneous CPU (all Standard cores)
+    }
+    for (idx, eff) in classes {
+        result[idx] = if eff == max_eff {
+            CoreKind::Performance
+        } else {
+            CoreKind::Efficiency
+        };
+    }
+    result
+}
+
+// ── Multi-GPU Telemetry (DXGI + PDH GPU Engine Counters) ────────────────────
+
+#[derive(Default, Clone)]
+struct GpuEngineStats {
+    max_any: f32,
+    eng_3d: f32,
+    eng_copy: f32,
+    eng_video: f32,
+    eng_compute: f32,
+    vram_dedicated_used: Option<u64>,
+    vram_shared_used: Option<u64>,
+}
+
+struct GpuPdhState {
+    query: isize,
+    eng_counter: isize,
+    ded_mem_counter: Option<isize>,
+    shr_mem_counter: Option<isize>,
+    primed: bool,
+}
+
+static GPU_PDH: LazyLock<Mutex<Option<GpuPdhState>>> = LazyLock::new(|| Mutex::new(None));
+
+fn extract_luid_key(inst: &str) -> Option<String> {
+    let luid_pos = inst.find("luid_")?;
+    let rest = &inst[luid_pos + 5..];
+    let mut it = rest.split('_');
+    let p0 = it.next()?;
+    let p1 = it.next()?;
+    Some(format!("{p0}_{p1}"))
+}
+
+fn read_pdh_double_array(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+    let mut buf_size = 0u32;
+    let mut item_count = 0u32;
+    let rc = unsafe {
+        PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_size, &mut item_count, None)
+    };
+    if rc != 0x8000_07D2 || buf_size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; buf_size as usize];
+    let rc = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
+        )
+    };
+    if rc != 0 {
+        return Vec::new();
+    }
+    let items = unsafe {
+        std::slice::from_raw_parts(
+            buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
+            item_count as usize,
+        )
+    };
+    let mut res = Vec::with_capacity(items.len());
+    for item in items {
+        if item.FmtValue.CStatus != 0 || item.szName.0.is_null() {
+            continue;
+        }
+        let val = unsafe { item.FmtValue.Anonymous.doubleValue };
+        if !val.is_finite() || val < 0.0 {
+            continue;
+        }
+        let inst = unsafe { item.szName.to_string().unwrap_or_default() }.to_lowercase();
+        res.push((inst, val));
+    }
+    res
+}
+
+fn sample_gpu_pdh_utilization() -> HashMap<String, GpuEngineStats> {
+    let mut out: HashMap<String, GpuEngineStats> = HashMap::new();
+    let Ok(mut guard) = GPU_PDH.lock() else {
+        return out;
+    };
+
+    if guard.is_none() {
+        let mut query = PDH_HQUERY(std::ptr::null_mut());
+        if unsafe { PdhOpenQueryW(None, 0, &mut query) } != 0 {
+            return out;
+        }
+        let eng_w = to_wide_null(r"\GPU Engine(*)\Utilization Percentage");
+        let mut eng_counter = PDH_HCOUNTER(std::ptr::null_mut());
+        if unsafe { PdhAddEnglishCounterW(query, PCWSTR(eng_w.as_ptr()), 0, &mut eng_counter) } != 0
+        {
+            unsafe {
+                let _ = PdhCloseQuery(query);
+            }
+            return out;
+        }
+
+        let ded_w = to_wide_null(r"\GPU Adapter Memory(*)\Dedicated Usage");
+        let mut ded_c = PDH_HCOUNTER(std::ptr::null_mut());
+        let ded_mem_counter =
+            (unsafe { PdhAddEnglishCounterW(query, PCWSTR(ded_w.as_ptr()), 0, &mut ded_c) } == 0)
+                .then_some(ded_c.0 as isize);
+
+        let shr_w = to_wide_null(r"\GPU Adapter Memory(*)\Shared Usage");
+        let mut shr_c = PDH_HCOUNTER(std::ptr::null_mut());
+        let shr_mem_counter =
+            (unsafe { PdhAddEnglishCounterW(query, PCWSTR(shr_w.as_ptr()), 0, &mut shr_c) } == 0)
+                .then_some(shr_c.0 as isize);
+
+        unsafe {
+            let _ = PdhCollectQueryData(query);
+        }
+        *guard = Some(GpuPdhState {
+            query: query.0 as isize,
+            eng_counter: eng_counter.0 as isize,
+            ded_mem_counter,
+            shr_mem_counter,
+            primed: true,
+        });
+        return out; // First sample primes delta counters
+    }
+
+    let Some(st) = guard.as_mut() else {
+        return out;
+    };
+    let query = PDH_HQUERY(st.query as *mut _);
+    let eng_counter = PDH_HCOUNTER(st.eng_counter as *mut _);
+
+    if unsafe { PdhCollectQueryData(query) } != 0 || !st.primed {
+        return out;
+    }
+
+    // Engine utilization per LUID (`pid_1234_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D`)
+    for (inst, val_d) in read_pdh_double_array(eng_counter) {
+        let Some(luid_key) = extract_luid_key(&inst) else {
+            continue;
+        };
+        let val = val_d as f32;
+        let eng_type = inst.split("engtype_").nth(1).unwrap_or("");
+        let entry = out.entry(luid_key).or_default();
+        if eng_type.starts_with("3d") {
+            entry.eng_3d = (entry.eng_3d + val).min(100.0);
+        } else if eng_type.contains("copy") {
+            entry.eng_copy = (entry.eng_copy + val).min(100.0);
+        } else if eng_type.contains("video") {
+            entry.eng_video = (entry.eng_video + val).min(100.0);
+        } else if eng_type.contains("compute") || eng_type.contains("cuda") {
+            entry.eng_compute = (entry.eng_compute + val).min(100.0);
+        }
+        entry.max_any = entry
+            .max_any
+            .max(entry.eng_3d)
+            .max(entry.eng_copy)
+            .max(entry.eng_video)
+            .max(entry.eng_compute)
+            .min(100.0);
+    }
+
+    // System-wide dedicated VRAM usage per LUID
+    if let Some(dc) = st.ded_mem_counter {
+        for (inst, val_d) in read_pdh_double_array(PDH_HCOUNTER(dc as *mut _)) {
+            if let Some(luid_key) = extract_luid_key(&inst) {
+                let entry = out.entry(luid_key).or_default();
+                let bytes = val_d as u64;
+                entry.vram_dedicated_used =
+                    Some(entry.vram_dedicated_used.unwrap_or(0).max(bytes));
+            }
+        }
+    }
+
+    // System-wide shared GPU memory usage per LUID
+    if let Some(sc) = st.shr_mem_counter {
+        for (inst, val_d) in read_pdh_double_array(PDH_HCOUNTER(sc as *mut _)) {
+            if let Some(luid_key) = extract_luid_key(&inst) {
+                let entry = out.entry(luid_key).or_default();
+                let bytes = val_d as u64;
+                entry.vram_shared_used = Some(entry.vram_shared_used.unwrap_or(0).max(bytes));
+            }
+        }
+    }
+
+    out
+}
+
+fn pci_vendor_name(vendor_id: u32) -> &'static str {
+    match vendor_id {
+        0x1002 | 0x1022 => "AMD",
+        0x10DE => "NVIDIA",
+        0x8086 => "Intel",
+        0x1414 => "Microsoft",
+        0x5143 => "Qualcomm",
+        _ => "Unknown",
+    }
+}
+
+pub fn sample_gpus() -> Vec<GpuMetric> {
+    let pdh_map = sample_gpu_pdh_utilization();
+    let mut gpus = Vec::new();
+    let mut seen_luids = std::collections::HashSet::new();
+
+    let factory: IDXGIFactory1 = match unsafe { CreateDXGIFactory1() } {
+        Ok(f) => f,
+        Err(_) => return gpus,
+    };
+
+    let mut idx = 0u32;
+    loop {
+        let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(idx) } {
+            Ok(a) => a,
+            Err(_) => break,
+        };
+        idx += 1;
+
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        // Skip Microsoft Basic Render Driver (software adapter)
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        let luid_key = format!(
+            "0x{:08x}_0x{:08x}",
+            desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
+        );
+        if !seen_luids.insert(luid_key.clone()) {
+            continue;
+        }
+
+        let name = wide_slice_to_string(&desc.Description);
+        let vendor = pci_vendor_name(desc.VendorId).to_string();
+        let mut vram_used = 0u64;
+        let mut shared_used = 0u64;
+        let vram_total = desc.DedicatedVideoMemory as u64;
+        let shared_total = desc.SharedSystemMemory as u64;
+
+        if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
+            let mut local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if unsafe {
+                adapter3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local_info)
+            }
+            .is_ok()
+            {
+                vram_used = local_info.CurrentUsage;
+            }
+            let mut shared_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if unsafe {
+                adapter3.QueryVideoMemoryInfo(
+                    0,
+                    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                    &mut shared_info,
+                )
+            }
+            .is_ok()
+            {
+                shared_used = shared_info.CurrentUsage;
+            }
+        }
+
+        let pdh = pdh_map.get(&luid_key);
+        if let Some(ded) = pdh.and_then(|p| p.vram_dedicated_used) {
+            vram_used = ded;
+        }
+        if let Some(shr) = pdh.and_then(|p| p.vram_shared_used) {
+            shared_used = shr;
+        }
+        let gpu_idx = gpus.len();
+        gpus.push(GpuMetric {
+            id: format!("gpu-{gpu_idx}"),
+            index: gpu_idx,
+            name,
+            vendor,
+            vram_used_bytes: vram_used,
+            vram_total_bytes: vram_total,
+            shared_used_bytes: shared_used,
+            shared_total_bytes: shared_total,
+            utilization_pct: pdh.map(|p| p.max_any),
+            engine_3d_pct: pdh.map(|p| p.eng_3d),
+            engine_copy_pct: pdh.map(|p| p.eng_copy),
+            engine_video_pct: pdh.map(|p| p.eng_video),
+            engine_compute_pct: pdh.map(|p| p.eng_compute),
+            temperature_c: None, // Honesty: DXGI/PDH does not expose GPU die temp without vendor SDK
+            luid_key,
+        });
+    }
+
+    gpus
+}
+
+// ── Power Status ────────────────────────────────────────────────────────────
+
+pub fn sample_power_status() -> PowerStatus {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut sps) }.is_err() {
+        return PowerStatus {
+            status_label: "Unavailable".to_string(),
+            ..Default::default()
+        };
+    }
+    let has_battery = (sps.BatteryFlag & 128) == 0 && sps.BatteryFlag != 255;
+    let on_ac = match sps.ACLineStatus {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let pct = if sps.BatteryLifePercent <= 100 {
+        Some(sps.BatteryLifePercent)
+    } else {
+        None
+    };
+    let life = if sps.BatteryLifeTime != u32::MAX {
+        Some(sps.BatteryLifeTime)
+    } else {
+        None
+    };
+    let status_label = match (has_battery, on_ac, pct) {
+        (false, Some(true), _) => "AC Power (Desktop / No Battery)".to_string(),
+        (true, Some(true), Some(p)) if (sps.BatteryFlag & 8) != 0 => format!("Charging ({p}%)"),
+        (true, Some(true), Some(p)) => format!("Plugged In ({p}%)"),
+        (true, Some(false), Some(p)) => format!("On Battery ({p}%)"),
+        _ => "Unknown".to_string(),
+    };
+    PowerStatus {
+        has_battery,
+        on_ac_power: on_ac,
+        battery_percent: pct,
+        battery_life_secs: life,
+        status_label,
+    }
+}
+
+// ── Motherboard & BIOS ──────────────────────────────────────────────────────
+
+pub fn read_board_bios() -> (String, String) {
+    let subkey = r"HARDWARE\DESCRIPTION\System\BIOS";
+    let mfr = read_reg_string(HKEY_LOCAL_MACHINE, subkey, "BaseBoardManufacturer").unwrap_or_default();
+    let prod = read_reg_string(HKEY_LOCAL_MACHINE, subkey, "BaseBoardProduct").unwrap_or_default();
+    let bios_v = read_reg_string(HKEY_LOCAL_MACHINE, subkey, "BIOSVendor").unwrap_or_default();
+    let bios_ver = read_reg_string(HKEY_LOCAL_MACHINE, subkey, "BIOSVersion").unwrap_or_default();
+    let bios_date = read_reg_string(HKEY_LOCAL_MACHINE, subkey, "BIOSReleaseDate").unwrap_or_default();
+
+    let board = format!("{mfr} {prod}").trim().to_string();
+    let bios = format!("{bios_v} {bios_ver} ({bios_date})")
+        .replace(" ()", "")
+        .trim()
+        .to_string();
+    (
+        if board.is_empty() {
+            "Unavailable".to_string()
+        } else {
+            board
+        },
+        if bios.is_empty() {
+            "Unavailable".to_string()
+        } else {
+            bios
+        },
+    )
+}
+
+fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    let sub_w = to_wide_null(subkey);
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hkey) }.is_err()
+    {
+        return None;
+    }
+    let res = read_reg_string_from_key(hkey, value_name);
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    res
+}
+
+fn read_reg_string_from_key(hkey: HKEY, value_name: &str) -> Option<String> {
+    let val_w = to_wide_null(value_name);
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut size = 0u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut size),
+        )
+    };
+    if rc.is_err() || size == 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let wide: Vec<u16> = buf
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let s = wide_slice_to_string(&wide);
+    (!s.is_empty()).then_some(s)
+}
+
+fn read_reg_dword_from_key(hkey: HKEY, value_name: &str) -> Option<u32> {
+    let val_w = to_wide_null(value_name);
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut val = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    if unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+    }
+    .is_ok()
+        && reg_type == REG_DWORD
+    {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+// ── Windows Services (SCM) ──────────────────────────────────────────────────
+
+pub fn list_services() -> Vec<ServiceEntry> {
+    let mut out = Vec::new();
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) }) else {
+        return out;
+    };
+
+    let mut needed = 0u32;
+    let mut count = 0u32;
+    let mut resume = 0u32;
+    let _ = unsafe {
+        EnumServicesStatusExW(
+            scm,
+            SC_ENUM_PROCESS_INFO,
+            SERVICE_WIN32,
+            SERVICE_STATE_ALL,
+            None,
+            &mut needed,
+            &mut count,
+            Some(&mut resume),
+            None,
+        )
+    };
+
+    if needed > 0 {
+        let mut buf = vec![0u8; needed as usize];
+        let mut resume2 = 0u32;
+        let res = unsafe {
+            EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(&mut buf),
+                &mut needed,
+                &mut count,
+                Some(&mut resume2),
+                None,
+            )
+        };
+        if res.is_ok() || res.err().map(|e| e.code() == ERROR_MORE_DATA.to_hresult()).unwrap_or(false) {
+            let entries = unsafe {
+                std::slice::from_raw_parts(
+                    buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                    count as usize,
+                )
+            };
+            for e in entries {
+                let name = if e.lpServiceName.0.is_null() {
+                    String::new()
+                } else {
+                    unsafe { e.lpServiceName.to_string().unwrap_or_default() }
+                };
+                let display_name = if e.lpDisplayName.0.is_null() {
+                    name.clone()
+                } else {
+                    unsafe { e.lpDisplayName.to_string().unwrap_or_default() }
+                };
+                let (status, running) = match e.ServiceStatusProcess.dwCurrentState {
+                    SERVICE_RUNNING => ("Running", true),
+                    SERVICE_STOPPED => ("Stopped", false),
+                    SERVICE_START_PENDING => ("Starting", false),
+                    SERVICE_STOP_PENDING => ("Stopping", false),
+                    SERVICE_PAUSED => ("Paused", false),
+                    SERVICE_PAUSE_PENDING => ("Pausing", false),
+                    SERVICE_CONTINUE_PENDING => ("Resuming", false),
+                    _ => ("Unknown", false),
+                };
+                let pid = if e.ServiceStatusProcess.dwProcessId > 0 {
+                    Some(e.ServiceStatusProcess.dwProcessId)
+                } else {
+                    None
+                };
+                let startup_type = query_service_start_type_from_reg(&name);
+                out.push(ServiceEntry {
+                    name,
+                    display_name,
+                    status: status.to_string(),
+                    running,
+                    startup_type,
+                    pid,
+                    description: String::new(),
+                });
+            }
+        }
+    }
+
+    unsafe {
+        let _ = CloseServiceHandle(scm);
+    }
+    out.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
+    out
+}
+
+fn query_service_start_type_from_reg(service_name: &str) -> String {
+    let subkey = format!(r"SYSTEM\CurrentControlSet\Services\{service_name}");
+    let sub_w = to_wide_null(&subkey);
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hkey) }
+        .is_err()
+    {
+        return "—".to_string();
+    }
+    let start = read_reg_dword_from_key(hkey, "Start");
+    let delayed = read_reg_dword_from_key(hkey, "DelayedAutostart").unwrap_or(0);
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    match start {
+        Some(0) => "Boot".to_string(),
+        Some(1) => "System".to_string(),
+        Some(2) if delayed != 0 => "Auto (Delayed)".to_string(),
+        Some(2) => "Automatic".to_string(),
+        Some(3) => "Manual".to_string(),
+        Some(4) => "Disabled".to_string(),
+        _ => "—".to_string(),
+    }
+}
+
+pub fn control_service(name: &str, action: ServiceAction) -> Result<String, String> {
+    let desired = match action {
+        ServiceAction::Start => SERVICE_START | SERVICE_QUERY_STATUS,
+        ServiceAction::Stop => SERVICE_STOP | SERVICE_QUERY_STATUS,
+        ServiceAction::Restart => SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
+    };
+    let scm = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }
+        .map_err(|e| format!("OpenSCManagerW failed (Admin needed?): {e}"))?;
+    let name_w = to_wide_null(name);
+    let svc = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), desired) } {
+        Ok(s) => s,
+        Err(e) => {
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            return Err(format!("OpenServiceW('{name}') failed: {e}"));
+        }
+    };
+
+    let res = match action {
+        ServiceAction::Start => unsafe { StartServiceW(svc, None) }
+            .map(|_| format!("Started service '{name}'"))
+            .map_err(|e| format!("StartServiceW failed: {e}")),
+        ServiceAction::Stop => {
+            let mut status = SERVICE_STATUS::default();
+            unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) }
+                .map(|_| format!("Stop signal sent to '{name}'"))
+                .map_err(|e| format!("ControlService(STOP) failed: {e}"))
+        }
+        ServiceAction::Restart => {
+            let mut status = SERVICE_STATUS::default();
+            let _ = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) };
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let mut qs = SERVICE_STATUS::default();
+                if unsafe { QueryServiceStatus(svc, &mut qs) }.is_ok()
+                    && qs.dwCurrentState == SERVICE_STOPPED
+                {
+                    break;
+                }
+            }
+            unsafe { StartServiceW(svc, None) }
+                .map(|_| format!("Restarted service '{name}'"))
+                .map_err(|e| format!("Restart failed on StartServiceW: {e}"))
+        }
+    };
+
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    res
+}
+
+// ── Startup Apps (Registry Run + Official StartupApproved) ──────────────────
+
+pub fn list_startup_apps() -> Vec<StartupEntry> {
+    let mut entries = Vec::new();
+    let sources: &[(HKEY, &str, &str, &str)] = &[
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            "User (HKCU)",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            "Machine (HKLM)",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
+            "Machine 32-bit (HKLM)",
+        ),
+    ];
+
+    for &(root, run_key, approved_key, scope) in sources {
+        let sub_w = to_wide_null(run_key);
+        let mut hkey = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hkey) }
+            .is_err()
+        {
+            continue;
+        }
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut val_type = 0u32;
+            let mut data_buf = vec![0u8; 2048];
+            let mut data_len = data_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    Some(PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    Some(&mut val_type),
+                    Some(data_buf.as_mut_ptr()),
+                    Some(&mut data_len),
+                )
+            };
+            if rc.is_err() {
+                break;
+            }
+            index += 1;
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let wide: Vec<u16> = data_buf[..data_len as usize]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let command = wide_slice_to_string(&wide);
+            let enabled = is_startup_approved(root, approved_key, &name);
+            let root_tag = if root == HKEY_CURRENT_USER { "HKCU" } else { "HKLM" };
+            entries.push(StartupEntry {
+                id: format!("{root_tag}|{approved_key}|{name}"),
+                name,
+                command,
+                location: format!("{root_tag}\\{run_key}"),
+                scope: scope.to_string(),
+                enabled,
+                can_toggle: true,
+            });
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    // Startup folders
+    if let Some(appdata) = dirs::data_dir() {
+        let folder = appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup");
+        collect_startup_folder(&folder, "User Startup Folder", &mut entries);
+    }
+    let common_folder = std::path::PathBuf::from(
+        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp",
+    );
+    collect_startup_folder(&common_folder, "All Users Startup Folder", &mut entries);
+
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries
+}
+
+fn collect_startup_folder(dir: &std::path::Path, scope: &str, out: &mut Vec<StartupEntry>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.eq_ignore_ascii_case("desktop.ini") {
+            continue;
+        }
+        out.push(StartupEntry {
+            id: format!("FOLDER|{}", p.display()),
+            name: fname.to_string(),
+            command: p.display().to_string(),
+            location: dir.display().to_string(),
+            scope: scope.to_string(),
+            enabled: true,
+            can_toggle: false,
+        });
+    }
+}
+
+fn is_startup_approved(root: HKEY, approved_key: &str, name: &str) -> bool {
+    let sub_w = to_wide_null(approved_key);
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hkey) }.is_err()
+    {
+        return true;
+    }
+    let val_w = to_wide_null(name);
+    let mut buf = [0u8; 16];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if !ok || len == 0 {
+        return true;
+    }
+    // Windows StartupApproved: even first byte (0x02, 0x06) = enabled; odd (0x03, 0x07) = disabled.
+    (buf[0] & 1) == 0
+}
+
+pub fn toggle_startup_app(entry: &StartupEntry, enable: bool) -> Result<String, String> {
+    let parts: Vec<&str> = entry.id.splitn(3, '|').collect();
+    if parts.len() != 3 || (parts[0] != "HKCU" && parts[0] != "HKLM") {
+        return Err("Only Registry Run entries support non-destructive toggle".to_string());
+    }
+    let root = if parts[0] == "HKCU" {
+        HKEY_CURRENT_USER
+    } else {
+        HKEY_LOCAL_MACHINE
+    };
+    let sub_w = to_wide_null(parts[1]);
+    let mut hkey = HKEY::default();
+    unsafe {
+        RegCreateKeyExW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    }
+    .ok()
+    .map_err(|e| format!("Cannot open StartupApproved key (Admin needed for HKLM?): {e}"))?;
+
+    let mut data = [0u8; 12];
+    data[0] = if enable { 0x02 } else { 0x03 };
+    let val_w = to_wide_null(parts[2]);
+    let res = unsafe { RegSetValueExW(hkey, PCWSTR(val_w.as_ptr()), Some(0), REG_BINARY, Some(&data)) };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    res.ok()
+        .map(|_| {
+            format!(
+                "{} startup item '{}'",
+                if enable { "Enabled" } else { "Disabled" },
+                entry.name
+            )
+        })
+        .map_err(|e| format!("RegSetValueExW failed: {e}"))
+}
+
+// ── Installed Applications ──────────────────────────────────────────────────
+
+pub fn list_installed_apps() -> Vec<InstalledApp> {
+    let mut apps = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let roots: &[(HKEY, &str)] = &[
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+
+    for &(root, base) in roots {
+        let base_w = to_wide_null(base);
+        let mut hbase = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(base_w.as_ptr()), Some(0), KEY_READ, &mut hbase) }
+            .is_err()
+        {
+            continue;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut sub_buf = [0u16; 256];
+            let mut sub_len = sub_buf.len() as u32;
+            if unsafe {
+                RegEnumKeyExW(
+                    hbase,
+                    idx,
+                    Some(PWSTR(sub_buf.as_mut_ptr())),
+                    &mut sub_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .is_err()
+            {
+                break;
+            }
+            idx += 1;
+            let mut hsub = HKEY::default();
+            if unsafe {
+                RegOpenKeyExW(hbase, PCWSTR(sub_buf.as_ptr()), Some(0), KEY_READ, &mut hsub)
+            }
+            .is_err()
+            {
+                continue;
+            }
+            if let Some(name) = read_reg_string_from_key(hsub, "DisplayName") {
+                let sys_comp = read_reg_dword_from_key(hsub, "SystemComponent").unwrap_or(0);
+                if sys_comp == 0 && seen.insert(name.to_lowercase()) {
+                    let version =
+                        read_reg_string_from_key(hsub, "DisplayVersion").unwrap_or_default();
+                    let publisher =
+                        read_reg_string_from_key(hsub, "Publisher").unwrap_or_default();
+                    let install_date =
+                        read_reg_string_from_key(hsub, "InstallDate").unwrap_or_default();
+                    let size_kb = read_reg_dword_from_key(hsub, "EstimatedSize").map(u64::from);
+                    let install_location =
+                        read_reg_string_from_key(hsub, "InstallLocation").unwrap_or_default();
+                    apps.push(InstalledApp {
+                        name,
+                        version,
+                        publisher,
+                        install_date,
+                        size_kb,
+                        install_location,
+                    });
+                }
+            }
+            unsafe {
+                let _ = RegCloseKey(hsub);
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(hbase);
+        }
+    }
+
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
+}
+
+// ── Active User Sessions (WTS) ──────────────────────────────────────────────
+
+pub fn list_user_sessions() -> Vec<UserSession> {
+    let mut out = Vec::new();
+    let mut ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+    let mut count = 0u32;
+    if unsafe { WTSEnumerateSessionsW(None, 0, 1, &mut ptr, &mut count) }.is_err() || ptr.is_null()
+    {
+        return out;
+    }
+
+    let sessions = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+    for s in sessions {
+        let username = wts_query_string(s.SessionId, WTSUserName).unwrap_or_default();
+        if username.is_empty() {
+            continue;
+        }
+        let domain = wts_query_string(s.SessionId, WTSDomainName).unwrap_or_default();
+        let session_name = if s.pWinStationName.0.is_null() {
+            String::new()
+        } else {
+            unsafe { s.pWinStationName.to_string().unwrap_or_default() }
+        };
+        #[allow(non_upper_case_globals)]
+        let state = match s.State {
+            WTSActive => "Active",
+            WTSConnected => "Connected",
+            WTSConnectQuery => "Connect Query",
+            WTSShadow => "Shadow",
+            WTSDisconnected => "Disconnected",
+            WTSIdle => "Idle",
+            WTSListen => "Listening",
+            _ => "Other",
+        };
+        out.push(UserSession {
+            username,
+            domain,
+            session_id: s.SessionId,
+            session_name,
+            state: state.to_string(),
+        });
+    }
+    unsafe {
+        WTSFreeMemory(ptr as *mut _);
+    }
+    out
+}
+
+fn wts_query_string(session_id: u32, info: WTS_INFO_CLASS) -> Option<String> {
+    let mut buf: PWSTR = PWSTR::null();
+    let mut bytes = 0u32;
+    if unsafe { WTSQuerySessionInformationW(None, session_id, info, &mut buf, &mut bytes) }.is_err()
+        || buf.0.is_null()
+    {
+        return None;
+    }
+    let s = unsafe { buf.to_string().ok() };
+    unsafe {
+        WTSFreeMemory(buf.0 as *mut _);
+    }
+    s.filter(|v| !v.is_empty())
+}
+
+// ── Drive SMART / Reliability (on-demand async) ─────────────────────────────
+
+pub fn list_drive_smart() -> Vec<DriveSmartInfo> {
+    let script = r#"
+$disks = Get-PhysicalDisk -ErrorAction SilentlyContinue
+$out = @()
+foreach ($d in $disks) {
+    $rel = $null
+    try { $rel = $d | Get-StorageReliabilityCounter -ErrorAction Stop } catch {}
+    $out += [PSCustomObject]@{
+        DeviceId = "$($d.DeviceId)"
+        Model = "$($d.FriendlyName)"
+        Serial = "$($d.SerialNumber)".Trim()
+        BusType = "$($d.BusType)"
+        MediaType = "$($d.MediaType)"
+        Size = [uint64]($d.Size)
+        Health = "$($d.HealthStatus)"
+        Temp = if ($rel -and $null -ne $rel.Temperature -and $rel.Temperature -gt 0) { [double]$rel.Temperature } else { $null }
+        Wear = if ($rel -and $null -ne $rel.Wear) { [int]$rel.Wear } else { $null }
+        PowerOnHours = if ($rel -and $null -ne $rel.PowerOnHours) { [uint64]$rel.PowerOnHours } else { $null }
+        ReadErrors = if ($rel -and $null -ne $rel.ReadErrorsTotal) { [uint64]$rel.ReadErrorsTotal } else { $null }
+        WriteErrors = if ($rel -and $null -ne $rel.WriteErrorsTotal) { [uint64]$rel.WriteErrorsTotal } else { $null }
+        HasSmart = ($null -ne $rel)
+    }
+}
+$out | ConvertTo-Json -Compress
+"#;
+    let output = match std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return Vec::new(),
+    };
+    if output.is_empty() {
+        return Vec::new();
+    }
+    let val: serde_json::Value = match serde_json::from_str(&output) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let arr = match val {
+        serde_json::Value::Array(a) => a,
+        obj @ serde_json::Value::Object(_) => vec![obj],
+        _ => return Vec::new(),
+    };
+    let elevated = crate::winmanifest::is_elevated();
+    arr.into_iter()
+        .map(|d| {
+            let has_smart = d["HasSmart"].as_bool().unwrap_or(false);
+            let temp = d["Temp"].as_f64().map(|t| t as f32);
+            let note = if has_smart && temp.is_some() {
+                "SMART / NVMe counters active".to_string()
+            } else if !elevated {
+                "Elevate (Admin) for full SMART wear/temp counters".to_string()
+            } else {
+                "Controller does not expose detailed SMART counters".to_string()
+            };
+            DriveSmartInfo {
+                device_id: format!("Disk {}", d["DeviceId"].as_str().unwrap_or("?")),
+                model: d["Model"].as_str().unwrap_or("Unknown Drive").to_string(),
+                serial: d["Serial"].as_str().unwrap_or("—").to_string(),
+                interface_type: d["BusType"].as_str().unwrap_or("—").to_string(),
+                media_type: d["MediaType"].as_str().unwrap_or("—").to_string(),
+                size_bytes: d["Size"].as_u64().unwrap_or(0),
+                health_status: d["Health"].as_str().unwrap_or("Unknown").to_string(),
+                temperature_c: temp,
+                wear_pct: d["Wear"].as_u64().map(|w| w.min(100) as u8),
+                power_on_hours: d["PowerOnHours"].as_u64(),
+                read_errors: d["ReadErrors"].as_u64(),
+                write_errors: d["WriteErrors"].as_u64(),
+                smart_note: note,
+            }
+        })
+        .collect()
+}
+
+// ── Process Control ─────────────────────────────────────────────────────────
+
+pub fn terminate_process(pid: u32, _force: bool) -> Result<(), String> {
+    if pid == 0 || pid == 4 || pid == std::process::id() {
+        return Err("Refusing to terminate System or RustyTrace itself".to_string());
+    }
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }
+        .map_err(|e| format!("OpenProcess({pid}) failed: {e}"))?;
+    let res = unsafe { TerminateProcess(handle, 1) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    res.map_err(|e| format!("TerminateProcess({pid}) failed: {e}"))
+}
+
+pub fn set_process_suspended(pid: u32, suspend: bool) -> Result<(), String> {
+    if pid == 0 || pid == 4 || pid == std::process::id() {
+        return Err("Refusing to suspend System or RustyTrace itself".to_string());
+    }
+    type NtProcFn = unsafe extern "system" fn(HANDLE) -> i32;
+    let ntdll_w = to_wide_null("ntdll.dll");
+    let hmod = unsafe { GetModuleHandleW(PCWSTR(ntdll_w.as_ptr())) }
+        .map_err(|e| format!("GetModuleHandleW(ntdll) failed: {e}"))?;
+    let fn_name = if suspend {
+        b"NtSuspendProcess\0".as_ptr()
+    } else {
+        b"NtResumeProcess\0".as_ptr()
+    };
+    let proc_ptr = unsafe { GetProcAddress(hmod, windows::core::PCSTR(fn_name)) }
+        .ok_or_else(|| "ntdll suspend/resume symbol unavailable".to_string())?;
+    let func: NtProcFn = unsafe { std::mem::transmute(proc_ptr) };
+
+    let handle = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) }
+        .map_err(|e| format!("OpenProcess({pid}) failed: {e}"))?;
+    let status = unsafe { func(handle) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!("NTSTATUS 0x{:08X}", status as u32))
+    }
+}
+
+pub fn set_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), String> {
+    let class = match priority {
+        ProcessPriority::Idle => IDLE_PRIORITY_CLASS,
+        ProcessPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+        ProcessPriority::Normal => NORMAL_PRIORITY_CLASS,
+        ProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+        ProcessPriority::High => HIGH_PRIORITY_CLASS,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
+        .map_err(|e| format!("OpenProcess({pid}) failed: {e}"))?;
+    let res = unsafe { SetPriorityClass(handle, class) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    res.map_err(|e| format!("SetPriorityClass({pid}) failed: {e}"))
+}
+
+pub fn get_process_priority(pid: u32) -> Option<ProcessPriority> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let cls = unsafe { GetPriorityClass(handle) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    match PROCESS_CREATION_FLAGS(cls) {
+        IDLE_PRIORITY_CLASS => Some(ProcessPriority::Idle),
+        BELOW_NORMAL_PRIORITY_CLASS => Some(ProcessPriority::BelowNormal),
+        NORMAL_PRIORITY_CLASS => Some(ProcessPriority::Normal),
+        ABOVE_NORMAL_PRIORITY_CLASS => Some(ProcessPriority::AboveNormal),
+        HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS => Some(ProcessPriority::High),
+        _ => None,
+    }
+}

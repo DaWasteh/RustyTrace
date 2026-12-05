@@ -8,9 +8,11 @@
 ///
 /// Example:
 /// ```
-/// trie.add("example.com");
-/// assert!(trie.contains("www.example.com"));
-/// assert!(!trie.contains("notexample.com"));
+/// use rustytrace::suffix_trie::DomainSuffixTrieSet;
+/// let mut trie = DomainSuffixTrieSet::new();
+/// trie.add_suffix("example.com");
+/// assert!(trie.check_block("www.example.com").is_some());
+/// assert!(trie.check_block("notexample.com").is_none());
 /// ```
 
 use std::collections::HashMap;
@@ -187,20 +189,20 @@ impl RegexIndex {
 
     /// Check if a domain matches any regex rule
     pub fn matches(&self, domain: &str) -> Option<String> {
-        let labels: Vec<&str> = domain.split('.').collect();
-        let tokens: std::collections::HashSet<&str> = labels.iter().copied().collect();
+        // Generate case-folded label and suffix n-gram tokens
+        let lowered = domain.to_lowercase();
+        let labels: Vec<&str> = lowered.split('.').filter(|l| !l.is_empty()).collect();
+        let mut all_tokens: std::collections::HashSet<String> =
+            labels.iter().map(|s| (*s).to_string()).collect();
 
-        // Generate n-gram tokens
-        let mut ngrams: Vec<String> = Vec::new();
         for i in 0..labels.len() {
-            let joined: String = labels[i..].join(".");
-            if joined.len() >= 4 {
-                ngrams.push(joined);
+            for j in (i + 1)..=labels.len() {
+                let joined = labels[i..j].join(".");
+                if joined.len() >= 3 {
+                    all_tokens.insert(joined);
+                }
             }
         }
-
-        let mut all_tokens: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
-        all_tokens.extend(ngrams);
 
         let mut candidates: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
@@ -255,40 +257,54 @@ pub struct RegexStats {
 
 /// Extract required literal substrings from a regex pattern
 fn extract_required_literals(pattern: &str) -> Vec<String> {
-    let p = pattern.to_lowercase();
+    // Normalize escaped dots (`\.` and double-escaped `\\.`) to literal dots before splitting
+    let p = pattern
+        .to_lowercase()
+        .replace("\\\\.", ".")
+        .replace("\\.", ".");
     let mut literals = Vec::new();
 
-    let chunks: Vec<&str> = regex::Regex::new(r"[\\\[\]\(\)\{\}\^\$\*\+\|]")
+    // If pattern uses top-level alternation `|`, literals are not guaranteed required
+    if p.contains('|') {
+        return literals;
+    }
+
+    let chunks: Vec<&str> = regex::Regex::new(r"\\[a-zA-Z]|[\[\]\(\)\{\}\^\$\*\+\?\\]")
         .ok()
-        .and_then(|re| Some(re.split(&p).collect()))
+        .map(|re| re.split(&p).collect())
         .unwrap_or_default();
 
-    let ignored = ["com", "net", "org", "de", "www", "http", "https", "example", "invalid", "local"];
+    let ignored = ["com", "net", "org", "www", "http", "https", "invalid", "local"];
 
     for chunk in chunks {
-        let chunk = chunk.trim().trim_end_matches('.').trim_end_matches('-').trim_end_matches('_');
-        if chunk.len() < 4 {
+        let chunk = chunk
+            .trim()
+            .trim_matches(|c| c == '.' || c == '-' || c == '_');
+        if chunk.len() < 3 {
             continue;
         }
         if ignored.contains(&chunk) {
             continue;
         }
-        if !chunk.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_') {
+        if !chunk
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_')
+        {
             continue;
         }
 
         literals.push(chunk.to_string());
 
         for label in chunk.split('.') {
-            if label.len() >= 4 && !ignored.contains(&label) {
+            if label.len() >= 3 && !ignored.contains(&label) {
                 literals.push(label.to_string());
             }
         }
     }
 
-    literals.sort_by(|a, b| b.len().cmp(&a.len()));
+    literals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     literals.dedup();
-    literals.truncate(3);
+    literals.truncate(6);
 
     literals
 }

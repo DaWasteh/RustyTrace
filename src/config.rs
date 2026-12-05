@@ -1,6 +1,7 @@
 /// Configuration management for RustyTrace
 ///
 /// Handles loading, saving, and accessing application configuration.
+use crate::types::ThemeKind;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -9,51 +10,125 @@ use std::sync::LazyLock;
 /// Application configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// IPC address for ZeroMQ communication
+    /// Legacy IPC address field (kept for config compatibility)
+    #[serde(default = "default_ipc_address")]
     pub ipc_address: String,
-    /// UI refresh interval in milliseconds
+    /// Telemetry sampling interval in milliseconds (250..=5000)
+    #[serde(default = "default_refresh_ms")]
     pub refresh_interval_ms: u64,
-    /// Maximum number of flows to display
+    /// Maximum number of flows to retain in UI history
+    #[serde(default = "default_max_flows")]
     pub max_flows_displayed: usize,
     /// Log level (debug, info, warn, error)
+    #[serde(default = "default_log_level")]
     pub log_level: String,
     /// Default action for unmatched rules
+    #[serde(default = "default_rule_action")]
     pub default_rule_action: String,
-    /// Enable WFP backend
+    /// Enable OS firewall backend (WFP / nftables / pf)
+    #[serde(default = "default_true")]
     pub wfp_enabled: bool,
-    /// Auto-start Windows service
+    /// Auto-start background service
+    #[serde(default)]
     pub auto_start_service: bool,
     /// UI zoom factor (1.0 = native). Applied via egui zoom_factor.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Active visual theme (Obsidian Dark, Phosphor Green, Amber CRT, Blueprint Blue, Daylight)
+    #[serde(default)]
+    pub theme: ThemeKind,
+    /// Target UI animation cadence in Hz (15..=60). Smooth 60Hz oscilloscope by default.
+    #[serde(default = "default_target_fps")]
+    pub target_fps: u32,
+    /// Flight Recorder ring-buffer retention window in seconds (default 900s = 15 min)
+    #[serde(default = "default_flight_recorder_secs")]
+    pub flight_recorder_seconds: usize,
+    /// Enable background reverse DNS (PTR) lookups for remote IPs
+    #[serde(default = "default_true")]
+    pub reverse_dns_enabled: bool,
+    /// Automatically kill existing TCP connections when adding a Block rule
+    #[serde(default = "default_true")]
+    pub kill_existing_on_block: bool,
+    /// Keep floating Mini-Mode window always on top
+    #[serde(default = "default_true")]
+    pub mini_mode_always_on_top: bool,
+    /// Show listening sockets by default in Connections view
+    #[serde(default)]
+    pub show_listening_sockets: bool,
+    /// Show loopback / localhost connections by default
+    #[serde(default)]
+    pub show_loopback: bool,
+    /// CPU spike threshold (%) for Flight Recorder automatic markers
+    #[serde(default = "default_cpu_spike_threshold")]
+    pub cpu_spike_threshold: f32,
 }
 
+fn default_ipc_address() -> String {
+    "tcp://localhost:5555".to_string()
+}
+fn default_refresh_ms() -> u64 {
+    1000
+}
+fn default_max_flows() -> usize {
+    10000
+}
+fn default_log_level() -> String {
+    "info".to_string()
+}
+fn default_rule_action() -> String {
+    "allow".to_string()
+}
+fn default_true() -> bool {
+    true
+}
 fn default_ui_scale() -> f32 {
     1.0
+}
+fn default_target_fps() -> u32 {
+    60
+}
+fn default_flight_recorder_secs() -> usize {
+    900
+}
+fn default_cpu_spike_threshold() -> f32 {
+    80.0
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            ipc_address: "tcp://localhost:5555".to_string(),
-            refresh_interval_ms: 1000,
-            max_flows_displayed: 10000,
-            log_level: "info".to_string(),
-            default_rule_action: "allow".to_string(),
+            ipc_address: default_ipc_address(),
+            refresh_interval_ms: default_refresh_ms(),
+            max_flows_displayed: default_max_flows(),
+            log_level: default_log_level(),
+            default_rule_action: default_rule_action(),
             wfp_enabled: true,
             auto_start_service: false,
             ui_scale: default_ui_scale(),
+            theme: ThemeKind::default(),
+            target_fps: default_target_fps(),
+            flight_recorder_seconds: default_flight_recorder_secs(),
+            reverse_dns_enabled: true,
+            kill_existing_on_block: true,
+            mini_mode_always_on_top: true,
+            show_listening_sockets: false,
+            show_loopback: false,
+            cpu_spike_threshold: default_cpu_spike_threshold(),
         }
     }
 }
 
 impl AppConfig {
-    /// Get the default config file path
-    pub fn config_path() -> PathBuf {
+    /// Get the config directory path (`~/.config/rustytrace` or `%APPDATA%\rustytrace`)
+    pub fn config_dir() -> PathBuf {
         let mut path = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("rustytrace");
-        path.push("config.toml");
         path
+    }
+
+    /// Get the default config file path
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("config.toml")
     }
 
     /// Load configuration from file
@@ -76,7 +151,6 @@ impl AppConfig {
     pub fn save(&self) -> std::io::Result<()> {
         let path = Self::config_path();
 
-        // Create directory if it doesn't exist
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }

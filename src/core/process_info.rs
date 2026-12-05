@@ -1,22 +1,19 @@
-/// Process Info - Process Data Model
-///
-/// Represents process information for network monitoring.
-/// Uses structs with serde for type safety and serialization.
+/// Cross-platform Process Info data model & quick lookup helpers.
 use serde::{Deserialize, Serialize};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-/// Process information for network monitoring
+/// Lightweight process descriptor (kept compatible with existing public API).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessInfo {
     /// Process ID
     pub pid: u32,
     /// Process name (executable filename)
     pub name: String,
-    /// Full process path
+    /// Full process executable path (empty if inaccessible)
     pub path: String,
 }
 
 impl ProcessInfo {
-    /// Create a new ProcessInfo instance
     pub fn new(pid: u32, name: &str, path: &str) -> Self {
         Self {
             pid,
@@ -25,12 +22,10 @@ impl ProcessInfo {
         }
     }
 
-    /// Check if process info is valid
     pub fn is_valid(&self) -> bool {
         self.pid != 0 && !self.name.is_empty()
     }
 
-    /// Convert to dictionary (for JSON serialization)
     pub fn to_dict(&self) -> serde_json::Value {
         serde_json::json!({
             "pid": self.pid,
@@ -40,126 +35,93 @@ impl ProcessInfo {
     }
 }
 
-/// Enumerate running processes on Windows with full path resolution
-#[cfg(windows)]
+/// Enumerate all running processes cross-platform (Windows, Linux, macOS).
 pub fn enumerate_processes() -> Vec<ProcessInfo> {
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-
-    let mut processes = Vec::new();
-
-    unsafe {
-        let snapshot = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("Failed to create process snapshot: {}", e);
-                return processes;
-            }
-        };
-
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                // Extract process name
-                let name_end = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..name_end]);
-
-                // Try to resolve the full process path
-                let path = resolve_process_path(entry.th32ProcessID);
-
-                processes.push(ProcessInfo::new(entry.th32ProcessID, &name, &path));
-
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    let mut out = Vec::with_capacity(sys.processes().len());
+    for (pid, proc_) in sys.processes() {
+        let path = proc_
+            .exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        out.push(ProcessInfo::new(
+            pid.as_u32(),
+            &proc_.name().to_string_lossy(),
+            &path,
+        ));
     }
-
-    processes
+    out
 }
 
-/// Resolve the full path of a process using GetModuleFileNameExW
-#[cfg(windows)]
-fn resolve_process_path(pid: u32) -> String {
-    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-
-    unsafe {
-        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(h) if h != INVALID_HANDLE_VALUE => h,
-            _ => return String::new(),
-        };
-
-        let mut buffer = [0u16; 512];
-
-        let result = GetModuleFileNameExW(Some(handle), None, &mut buffer);
-
-        if result > 0 {
-            String::from_utf16_lossy(&buffer[..result as usize])
-        } else {
-            String::new()
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn enumerate_processes() -> Vec<ProcessInfo> {
-    tracing::warn!("Process enumeration is only available on Windows");
-    Vec::new()
-}
-
-/// Resolve process name (just the executable filename) from PID
-#[cfg(windows)]
+/// Resolve process name for a single PID cross-platform.
 pub fn resolve_process_name(pid: u32) -> String {
     if pid == 0 {
         return "System".to_string();
     }
+    #[cfg(windows)]
+    if pid == 4 {
+        return "System".to_string();
+    }
+    let mut sys = System::new();
+    let spid = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[spid]),
+        false,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(spid)
+        .map(|p| p.name().to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("PID:{pid}"))
+}
 
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
+/// Resolve all distinct running executable paths matching a process name or path pattern.
+pub fn resolve_matching_exe_paths(pattern: &str) -> Vec<String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return Vec::new();
+    }
 
-    unsafe {
-        let snapshot = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            Ok(s) => s,
-            Err(_) => return format!("PID:{}", pid),
-        };
+    let direct = std::path::Path::new(trimmed);
+    if direct.is_absolute() && direct.exists() {
+        return vec![direct.to_string_lossy().into_owned()];
+    }
 
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let pat_lower = trimmed.to_lowercase();
+    let mut paths: Vec<String> = Vec::new();
 
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                if entry.th32ProcessID == pid {
-                    let name_end = entry
-                        .szExeFile
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(entry.szExeFile.len());
-                    return String::from_utf16_lossy(&entry.szExeFile[..name_end]);
-                }
-                if Process32NextW(snapshot, &mut entry).is_err() {
+    for p in enumerate_processes() {
+        if p.path.is_empty() {
+            continue;
+        }
+        let name_l = p.name.to_lowercase();
+        let path_l = p.path.to_lowercase();
+        if name_l == pat_lower || path_l == pat_lower || path_l.ends_with(&format!("\\{pat_lower}")) || path_l.ends_with(&format!("/{pat_lower}")) {
+            if !paths.iter().any(|existing| existing.eq_ignore_ascii_case(&p.path)) {
+                paths.push(p.path);
+            }
+        }
+    }
+
+    // Fallback: search PATH environment variable for exact executable filename
+    if paths.is_empty() {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(trimmed);
+                if candidate.is_file() {
+                    let s = candidate.to_string_lossy().into_owned();
+                    if !paths.iter().any(|e| e.eq_ignore_ascii_case(&s)) {
+                        paths.push(s);
+                    }
                     break;
                 }
             }
         }
     }
 
-    format!("PID:{}", pid)
-}
-
-#[cfg(not(windows))]
-pub fn resolve_process_name(_pid: u32) -> String {
-    format!("PID:{}", _pid)
+    paths
 }

@@ -1,10 +1,10 @@
 /// Common type definitions for RustyTrace
 ///
-/// Shared types used across multiple modules.
+/// Shared types used across monitoring, firewall rules, TMOG telemetry, and UI.
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Get current timestamp in milliseconds
+/// Get current timestamp in milliseconds since Unix epoch.
 #[inline]
 pub fn current_timestamp_ms() -> u64 {
     SystemTime::now()
@@ -14,7 +14,7 @@ pub fn current_timestamp_ms() -> u64 {
 }
 
 /// Network direction
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Direction {
     Outbound,
     Inbound,
@@ -31,11 +31,12 @@ impl std::fmt::Display for Direction {
     }
 }
 
-/// Network direction for rules
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+/// Network direction for firewall rules
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord, Default)]
 pub enum RuleDirection {
     Outbound,
     Inbound,
+    #[default]
     Both,
 }
 
@@ -49,15 +50,10 @@ impl std::fmt::Display for RuleDirection {
     }
 }
 
-impl Default for RuleDirection {
-    fn default() -> Self {
-        RuleDirection::Both
-    }
-}
-
-/// Action taken by rule engine
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+/// Action taken by rule engine & firewall backend
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord, Default)]
 pub enum RuleAction {
+    #[default]
     Allow,
     Block,
 }
@@ -71,14 +67,55 @@ impl std::fmt::Display for RuleAction {
     }
 }
 
-impl Default for RuleAction {
-    fn default() -> Self {
-        RuleAction::Allow
+/// Protocol filter for firewall rules
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord, Default)]
+pub enum RuleProtocol {
+    #[default]
+    Any,
+    Tcp,
+    Udp,
+    Icmp,
+    IcmpV6,
+}
+
+impl RuleProtocol {
+    /// IANA protocol number (`None` means match all protocols).
+    pub fn ip_proto_number(self) -> Option<u8> {
+        match self {
+            RuleProtocol::Any => None,
+            RuleProtocol::Tcp => Some(6),
+            RuleProtocol::Udp => Some(17),
+            RuleProtocol::Icmp => Some(1),
+            RuleProtocol::IcmpV6 => Some(58),
+        }
+    }
+
+    /// Check if this rule protocol matches a flow `ProtocolType`.
+    pub fn matches_protocol(self, proto: ProtocolType) -> bool {
+        match self {
+            RuleProtocol::Any => true,
+            RuleProtocol::Tcp => proto == ProtocolType::Tcp,
+            RuleProtocol::Udp => proto == ProtocolType::Udp,
+            RuleProtocol::Icmp => proto == ProtocolType::Icmp,
+            RuleProtocol::IcmpV6 => proto == ProtocolType::IcmpV6,
+        }
+    }
+}
+
+impl std::fmt::Display for RuleProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RuleProtocol::Any => write!(f, "ANY"),
+            RuleProtocol::Tcp => write!(f, "TCP"),
+            RuleProtocol::Udp => write!(f, "UDP"),
+            RuleProtocol::Icmp => write!(f, "ICMP"),
+            RuleProtocol::IcmpV6 => write!(f, "ICMPv6"),
+        }
     }
 }
 
 /// Protocol type for network flows
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtocolType {
     Tcp,
     Udp,
@@ -104,7 +141,7 @@ impl std::fmt::Display for ProtocolType {
 }
 
 /// Encryption type detected in traffic
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EncryptionType {
     None,
     Tls,
@@ -140,7 +177,7 @@ impl std::fmt::Display for EncryptionType {
 }
 
 /// Web protocol type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WebProtocolType {
     Http,
     Https,
@@ -166,7 +203,7 @@ impl std::fmt::Display for WebProtocolType {
 }
 
 /// Web content type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WebContentType {
     Html,
     Json,
@@ -191,6 +228,37 @@ impl std::fmt::Display for WebContentType {
             WebContentType::Video => write!(f, "video/*"),
             WebContentType::Audio => write!(f, "audio/*"),
             WebContentType::Other => write!(f, "application/octet-stream"),
+        }
+    }
+}
+
+/// Selectable TMOG-inspired visual theme presets
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ThemeKind {
+    #[default]
+    ObsidianDark,
+    PhosphorGreen,
+    AmberCrt,
+    BlueprintBlue,
+    DaylightLight,
+}
+
+impl ThemeKind {
+    pub const ALL: &'static [ThemeKind] = &[
+        ThemeKind::ObsidianDark,
+        ThemeKind::PhosphorGreen,
+        ThemeKind::AmberCrt,
+        ThemeKind::BlueprintBlue,
+        ThemeKind::DaylightLight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeKind::ObsidianDark => "Obsidian Dark",
+            ThemeKind::PhosphorGreen => "Phosphor Green (CRT)",
+            ThemeKind::AmberCrt => "Amber CRT (OG)",
+            ThemeKind::BlueprintBlue => "Blueprint Blue",
+            ThemeKind::DaylightLight => "Daylight Light",
         }
     }
 }

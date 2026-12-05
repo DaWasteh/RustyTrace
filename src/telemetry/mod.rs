@@ -1,0 +1,1673 @@
+/// Central Background Telemetry Hub
+///
+/// Collects all system (TMOG) + network + firewall telemetry on a dedicated background
+/// thread and publishes immutable `Arc<TelemetrySnapshot>` values so the 60Hz egui UI
+/// never stalls on OS APIs, DNS lookups, or WFP/nftables mutations.
+pub mod benchmark;
+pub mod disk_analyzer;
+pub mod flight_recorder;
+pub mod history;
+
+use crate::config::AppConfig;
+use crate::core::app_history::{AppHistoryEntry, AppHistoryTracker};
+use crate::core::firewall::{
+    FirewallBackendSummary, FirewallEvent, FirewallManager, RuleEnforcementState,
+};
+use crate::core::rule_engine::{AccessRule, FlowQuery, RuleEngine};
+use crate::dns_cache::{self, DnsCacheEntry};
+use crate::platform::{
+    self, CoreKind, DriveSmartInfo, GpuMetric, HardwareInfo, InstalledApp, LiveConnection,
+    PowerStatus, ProcessPriority, ServiceAction, ServiceEntry, StartupEntry, ThermalSensor,
+    UserSession,
+};
+use crate::types::{current_timestamp_ms, ProtocolType, RuleAction};
+use flight_recorder::{
+    FlightDestinationEntry, FlightFrame, FlightProcessEntry, FlightRecorder,
+};
+use history::RingSeries;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use sysinfo::{
+    Components, CpuRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
+    ProcessesToUpdate, System, UpdateKind, Users,
+};
+
+const HISTORY_LEN: usize = 120;
+
+/// Persistent process identity surviving OS PID reuse (TMOG signature!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_time: u64,
+}
+
+/// Full TMOG + Network enriched process row.
+#[derive(Debug, Clone)]
+pub struct RichProcess {
+    pub identity: ProcessIdentity,
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    pub exe_path: String,
+    pub cmdline: String,
+    pub user: String,
+    pub status: String,
+    pub cpu_pct: f32,
+    pub memory_bytes: u64,
+    pub virtual_memory_bytes: u64,
+    pub disk_read_bps: f64,
+    pub disk_write_bps: f64,
+    pub disk_read_total: u64,
+    pub disk_write_total: u64,
+    pub net_tx_bps: f64,
+    pub net_rx_bps: f64,
+    pub net_sent_total: u64,
+    pub net_recv_total: u64,
+    pub active_connections: usize,
+    pub unique_remote_ips: usize,
+    pub run_time_secs: u64,
+    pub priority: Option<ProcessPriority>,
+    pub has_block_rule: bool,
+    pub has_allow_rule: bool,
+    pub is_self: bool,
+    pub cpu_history: Vec<f32>,
+    pub net_history: Vec<f32>,
+}
+
+/// Per-application aggregated network traffic summary (Dashboard Top Talkers & Graph).
+#[derive(Debug, Clone)]
+pub struct AppNetSummary {
+    pub app_key: String,
+    pub name: String,
+    pub exe_path: String,
+    pub pids: Vec<u32>,
+    pub active_connections: usize,
+    pub unique_ips: Vec<String>,
+    pub bytes_sent: u64,
+    pub bytes_recv: u64,
+    pub tx_rate_bps: f64,
+    pub rx_rate_bps: f64,
+    pub has_block_rule: bool,
+    pub has_byte_telemetry: bool,
+}
+
+/// Per-remote-IP aggregated destination summary (Dashboard Top Destinations & Graph).
+#[derive(Debug, Clone)]
+pub struct RemoteDestSummary {
+    pub remote_ip: String,
+    pub domain: Option<String>,
+    pub display_label: String,
+    pub provider: String,
+    pub is_local: bool,
+    pub apps: Vec<String>,
+    pub top_app_path: String,
+    pub ports: Vec<u16>,
+    pub active_connections: usize,
+    pub bytes_sent: u64,
+    pub bytes_recv: u64,
+    pub tx_rate_bps: f64,
+    pub rx_rate_bps: f64,
+    pub avg_rtt_ms: Option<f32>,
+    pub is_blocked_any: bool,
+}
+
+/// Network interface (NIC) telemetry row.
+#[derive(Debug, Clone)]
+pub struct NicMetric {
+    pub name: String,
+    pub mac: String,
+    pub ips: Vec<String>,
+    pub rx_rate_bps: f64,
+    pub tx_rate_bps: f64,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+    pub packets_rx: u64,
+    pub packets_tx: u64,
+    pub errors_rx: u64,
+    pub errors_tx: u64,
+    pub rx_history: Vec<f32>,
+    pub tx_history: Vec<f32>,
+}
+
+/// Logical mounted disk/volume telemetry row.
+#[derive(Debug, Clone)]
+pub struct DiskMetric {
+    pub name: String,
+    pub mount_point: String,
+    pub file_system: String,
+    pub kind: String,
+    pub is_removable: bool,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+}
+
+/// RustyTrace's own resource footprint (TMOG self-monitoring badge!).
+#[derive(Debug, Clone, Default)]
+pub struct SelfUsage {
+    pub pid: u32,
+    pub cpu_pct: f32,
+    pub memory_bytes: u64,
+}
+
+/// Immutable snapshot read by the 60Hz egui UI thread with zero lock contention.
+#[derive(Debug, Clone)]
+pub struct TelemetrySnapshot {
+    pub tick: u64,
+    pub timestamp_ms: u64,
+    pub uptime_secs: u64,
+    pub elevated: bool,
+    pub net_mode_label: String,
+    pub etw_events: u64,
+
+    // Hardware & static properties
+    pub hardware: HardwareInfo,
+    pub core_kinds: Vec<CoreKind>,
+
+    // CPU
+    pub cpu_global_pct: f32,
+    pub cpu_freq_mhz: u64,
+    pub per_core_pct: Vec<f32>,
+    pub per_core_freq_mhz: Vec<u64>,
+    pub cpu_history: Vec<f32>,
+    pub per_core_history: Vec<Vec<f32>>,
+
+    // Memory
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub ram_available_bytes: u64,
+    pub ram_pct: f32,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub ram_history: Vec<f32>,
+
+    // GPUs (multi-GPU!)
+    pub gpus: Vec<GpuMetric>,
+    pub gpu_util_history: Vec<Vec<f32>>,
+
+    // Networks (adapters)
+    pub nics: Vec<NicMetric>,
+    pub net_total_rx_bps: f64,
+    pub net_total_tx_bps: f64,
+    pub net_session_rx_bytes: u64,
+    pub net_session_tx_bytes: u64,
+    pub net_rx_history: Vec<f32>,
+    pub net_tx_history: Vec<f32>,
+    pub top_app_timelines: Vec<(String, Vec<f32>)>,
+
+    // Disks
+    pub disks: Vec<DiskMetric>,
+    pub disk_total_read_bps: f64,
+    pub disk_total_write_bps: f64,
+    pub disk_read_history: Vec<f32>,
+    pub disk_write_history: Vec<f32>,
+
+    // Power & Thermals
+    pub power: PowerStatus,
+    pub thermals: Vec<ThermalSensor>,
+
+    // Processes
+    pub processes: Vec<RichProcess>,
+    pub self_usage: SelfUsage,
+
+    // Connections / Network Control
+    pub connections: Vec<LiveConnection>,
+    pub app_summaries: Vec<AppNetSummary>,
+    pub dest_summaries: Vec<RemoteDestSummary>,
+    pub active_tcp_count: usize,
+    pub active_udp_count: usize,
+    pub listening_count: usize,
+    pub established_count: usize,
+
+    // Firewall & Rules
+    pub rules: Vec<AccessRule>,
+    pub rule_states: HashMap<u32, RuleEnforcementState>,
+    pub firewall_summary: FirewallBackendSummary,
+    pub firewall_events: Vec<FirewallEvent>,
+    pub sockets_killed: u64,
+
+    // DNS Cache snapshot
+    pub dns_entries: Vec<DnsCacheEntry>,
+
+    // TMOG Extended Views
+    pub app_history_since_ms: u64,
+    pub app_history: Vec<AppHistoryEntry>,
+    pub flight_frames: Vec<FlightFrame>,
+    pub flight_recording: bool,
+    pub flight_capacity: usize,
+
+    // On-demand slow system lists (cached in background)
+    pub services: Vec<ServiceEntry>,
+    pub services_loaded: bool,
+    pub startup_apps: Vec<StartupEntry>,
+    pub startup_loaded: bool,
+    pub installed_apps: Vec<InstalledApp>,
+    pub installed_loaded: bool,
+    pub user_sessions: Vec<UserSession>,
+    pub drive_smart: Vec<DriveSmartInfo>,
+    pub smart_loading: bool,
+
+    // Feedback toast from last background command
+    pub last_feedback: Option<(u64, bool, String)>,
+}
+
+impl Default for TelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            timestamp_ms: current_timestamp_ms(),
+            uptime_secs: 0,
+            elevated: crate::winmanifest::is_elevated(),
+            net_mode_label: "Initializing...".to_string(),
+            etw_events: 0,
+            hardware: HardwareInfo::default(),
+            core_kinds: Vec::new(),
+            cpu_global_pct: 0.0,
+            cpu_freq_mhz: 0,
+            per_core_pct: Vec::new(),
+            per_core_freq_mhz: Vec::new(),
+            cpu_history: Vec::new(),
+            per_core_history: Vec::new(),
+            ram_used_bytes: 0,
+            ram_total_bytes: 0,
+            ram_available_bytes: 0,
+            ram_pct: 0.0,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+            ram_history: Vec::new(),
+            gpus: Vec::new(),
+            gpu_util_history: Vec::new(),
+            nics: Vec::new(),
+            net_total_rx_bps: 0.0,
+            net_total_tx_bps: 0.0,
+            net_session_rx_bytes: 0,
+            net_session_tx_bytes: 0,
+            net_rx_history: Vec::new(),
+            net_tx_history: Vec::new(),
+            top_app_timelines: Vec::new(),
+            disks: Vec::new(),
+            disk_total_read_bps: 0.0,
+            disk_total_write_bps: 0.0,
+            disk_read_history: Vec::new(),
+            disk_write_history: Vec::new(),
+            power: PowerStatus::default(),
+            thermals: Vec::new(),
+            processes: Vec::new(),
+            self_usage: SelfUsage::default(),
+            connections: Vec::new(),
+            app_summaries: Vec::new(),
+            dest_summaries: Vec::new(),
+            active_tcp_count: 0,
+            active_udp_count: 0,
+            listening_count: 0,
+            established_count: 0,
+            rules: Vec::new(),
+            rule_states: HashMap::new(),
+            firewall_summary: FirewallBackendSummary::default(),
+            firewall_events: Vec::new(),
+            sockets_killed: 0,
+            dns_entries: Vec::new(),
+            app_history_since_ms: current_timestamp_ms(),
+            app_history: Vec::new(),
+            flight_frames: Vec::new(),
+            flight_recording: true,
+            flight_capacity: 900,
+            services: Vec::new(),
+            services_loaded: false,
+            startup_apps: Vec::new(),
+            startup_loaded: false,
+            installed_apps: Vec::new(),
+            installed_loaded: false,
+            user_sessions: Vec::new(),
+            drive_smart: Vec::new(),
+            smart_loading: false,
+            last_feedback: None,
+        }
+    }
+}
+
+/// Commands dispatched from UI to background `TelemetryHub`.
+pub enum HubCommand {
+    UpsertRule {
+        rule: AccessRule,
+        kill_existing: bool,
+    },
+    DeleteRule(u32),
+    ToggleRule {
+        rule_id: u32,
+        kill_existing: bool,
+    },
+    ExtendRule {
+        rule_id: u32,
+        extra_seconds: u64,
+    },
+    MakeRulePermanent(u32),
+    ResyncRules {
+        kill_existing: bool,
+    },
+    PurgeAllRules,
+    KillTcpConnection {
+        local_ip: String,
+        local_port: u16,
+        remote_ip: String,
+        remote_port: u16,
+    },
+    ClearClosedConnections,
+    RefreshServices,
+    ControlService {
+        name: String,
+        action: ServiceAction,
+    },
+    RefreshStartup,
+    ToggleStartup {
+        entry: StartupEntry,
+        enable: bool,
+    },
+    RefreshInstalledApps,
+    RefreshSmart,
+    RefreshUsers,
+    ResetAppHistory,
+    SetFlightRecording(bool),
+    ClearFlightRecorder,
+    ImportFlightFrames(Vec<FlightFrame>),
+    UpdateConfig {
+        refresh_ms: u64,
+        reverse_dns: bool,
+        flight_seconds: usize,
+        cpu_spike_threshold: f32,
+    },
+    ProcessTerminate {
+        pid: u32,
+        force: bool,
+    },
+    ProcessSuspend {
+        pid: u32,
+        suspend: bool,
+    },
+    ProcessSetPriority {
+        pid: u32,
+        priority: ProcessPriority,
+    },
+    ClearDnsCache,
+}
+
+/// Handle held by the UI to read snapshots and send non-blocking commands.
+pub struct TelemetryHub {
+    snapshot: Arc<RwLock<Arc<TelemetrySnapshot>>>,
+    tx: Sender<HubCommand>,
+    stop: Arc<AtomicBool>,
+    pub disk_analyzer: DiskAnalyzerHandle,
+    pub benchmarks: benchmark::BenchmarkRunner,
+}
+
+pub type DiskAnalyzerHandle = disk_analyzer::DiskAnalyzer;
+
+impl TelemetryHub {
+    pub fn start(config: &AppConfig) -> Self {
+        let snapshot = Arc::new(RwLock::new(Arc::new(TelemetrySnapshot::default())));
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let snap_bg = Arc::clone(&snapshot);
+        let stop_bg = Arc::clone(&stop);
+        let cfg_clone = config.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("rt-telemetry-hub".to_string())
+            .spawn(move || {
+                run_hub_loop(cfg_clone, snap_bg, rx, stop_bg);
+            });
+
+        Self {
+            snapshot,
+            tx,
+            stop,
+            disk_analyzer: disk_analyzer::DiskAnalyzer::new(),
+            benchmarks: benchmark::BenchmarkRunner::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<TelemetrySnapshot> {
+        self.snapshot
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| Arc::new(TelemetrySnapshot::default()))
+    }
+
+    pub fn send(&self, cmd: HubCommand) {
+        let _ = self.tx.send(cmd);
+    }
+
+    pub fn next_rule_id(&self) -> u32 {
+        crate::core::rule_engine::get_rule_set().next_id()
+    }
+}
+
+impl Drop for TelemetryHub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+struct PrevConnState {
+    bytes_sent: u64,
+    bytes_recv: u64,
+    first_seen_ms: u64,
+    last_seen_ms: u64,
+    last_conn: LiveConnection,
+}
+
+fn run_hub_loop(
+    mut cfg: AppConfig,
+    shared_snap: Arc<RwLock<Arc<TelemetrySnapshot>>>,
+    rx: Receiver<HubCommand>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut sys = System::new();
+    sys.refresh_cpu_all();
+    sys.refresh_memory_specifics(MemoryRefreshKind::everything());
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::everything(),
+    );
+
+    let mut disks = Disks::new_with_refreshed_list();
+    let mut networks = Networks::new_with_refreshed_list();
+    let mut components = Components::new_with_refreshed_list();
+    let mut users = Users::new_with_refreshed_list();
+
+    let logical_cores = sys.cpus().len().max(1);
+    let physical_cores = sys.physical_core_count().unwrap_or(logical_cores);
+    let core_kinds = platform::detect_core_topology(logical_cores);
+    let p_core_count = core_kinds
+        .iter()
+        .filter(|&&k| k == CoreKind::Performance)
+        .count();
+    let e_core_count = core_kinds
+        .iter()
+        .filter(|&&k| k == CoreKind::Efficiency)
+        .count();
+    let (motherboard, bios) = platform::read_board_bios();
+
+    let mut firewall = FirewallManager::new(RuleEngine::global());
+    let mut net_mon = platform::create_net_monitor();
+    let mut app_history = AppHistoryTracker::load_default();
+    let mut flight_recorder =
+        FlightRecorder::new(cfg.flight_recorder_seconds, cfg.cpu_spike_threshold);
+
+    let cpu_brand = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown CPU".to_string());
+
+    let hostname = System::host_name().unwrap_or_else(|| "localhost".to_string());
+    let hardware = HardwareInfo {
+        os_name: System::name().unwrap_or_else(|| std::env::consts::OS.to_string()),
+        os_version: System::long_os_version()
+            .or_else(System::os_version)
+            .unwrap_or_default(),
+        kernel_version: System::kernel_version().unwrap_or_default(),
+        hostname,
+        architecture: std::env::consts::ARCH.to_string(),
+        cpu_brand,
+        cpu_physical_cores: physical_cores,
+        cpu_logical_cores: logical_cores,
+        p_core_count,
+        e_core_count,
+        total_memory_bytes: sys.total_memory(),
+        total_swap_bytes: sys.total_swap(),
+        motherboard,
+        bios,
+        network_telemetry_mode: net_mon.mode_label(),
+        firewall_backend: firewall.summary().backend_name,
+    };
+
+    // Ring buffers
+    let mut cpu_hist = RingSeries::new(HISTORY_LEN);
+    let mut per_core_hist: Vec<RingSeries> =
+        (0..logical_cores).map(|_| RingSeries::new(60)).collect();
+    let mut ram_hist = RingSeries::new(HISTORY_LEN);
+    let mut net_rx_hist = RingSeries::new(HISTORY_LEN);
+    let mut net_tx_hist = RingSeries::new(HISTORY_LEN);
+    let mut disk_r_hist = RingSeries::new(HISTORY_LEN);
+    let mut disk_w_hist = RingSeries::new(HISTORY_LEN);
+    let mut gpu_hist: Vec<RingSeries> = Vec::new();
+    let mut nic_hist: HashMap<String, (RingSeries, RingSeries)> = HashMap::new();
+    let mut proc_hist: HashMap<ProcessIdentity, (RingSeries, RingSeries)> = HashMap::new();
+    let mut app_rate_hist: HashMap<String, RingSeries> = HashMap::new();
+
+    // Connection state tracker (active + closed history)
+    let mut conn_state: HashMap<String, PrevConnState> = HashMap::new();
+    let mut seen_conn_keys_for_history: HashSet<String> = HashSet::new();
+    let mut net_session_rx: u64 = 0;
+    let mut net_session_tx: u64 = 0;
+
+    // On-demand cached slow OS views
+    let mut services_cache: Vec<ServiceEntry> = Vec::new();
+    let mut services_loaded = false;
+    let mut startup_cache: Vec<StartupEntry> = Vec::new();
+    let mut startup_loaded = false;
+    let mut installed_cache: Vec<InstalledApp> = Vec::new();
+    let mut installed_loaded = false;
+    let mut user_sessions_cache: Vec<UserSession> = platform::list_user_sessions();
+    let smart_shared: Arc<RwLock<(bool, Vec<DriveSmartInfo>)>> =
+        Arc::new(RwLock::new((false, Vec::new())));
+
+    // Initial DNS refresh on warm-up
+    dns_cache::refresh_dns_cache();
+    let self_pid = std::process::id();
+    let mut last_tick_instant = Instant::now();
+    let mut tick: u64 = 0;
+    let mut last_feedback: Option<(u64, bool, String)> = None;
+    let mut force_immediate_sample = true;
+
+    while !stop.load(Ordering::Relaxed) {
+        let interval = Duration::from_millis(cfg.refresh_interval_ms.clamp(250, 5000));
+        let wait_until = last_tick_instant + interval;
+
+        // Drain UI commands responsively (~40ms polling so rule clicks feel instant!)
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                let _ = app_history.save();
+                return;
+            }
+            let remaining = if force_immediate_sample {
+                Duration::ZERO
+            } else {
+                wait_until.saturating_duration_since(Instant::now())
+            };
+            let slice = remaining.min(Duration::from_millis(50));
+            match rx.recv_timeout(slice) {
+                Ok(cmd) => {
+                    let fb = handle_command(
+                        cmd,
+                        &mut cfg,
+                        &mut firewall,
+                        &mut conn_state,
+                        &mut services_cache,
+                        &mut services_loaded,
+                        &mut startup_cache,
+                        &mut startup_loaded,
+                        &mut installed_cache,
+                        &mut installed_loaded,
+                        &mut user_sessions_cache,
+                        &smart_shared,
+                        &mut app_history,
+                        &mut flight_recorder,
+                    );
+                    if let Some((ok, msg)) = fb {
+                        last_feedback = Some((current_timestamp_ms(), ok, msg));
+                    }
+                    force_immediate_sample = true;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if force_immediate_sample || Instant::now() >= wait_until {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = app_history.save();
+                    return;
+                }
+            }
+        }
+        force_immediate_sample = false;
+
+        let now_inst = Instant::now();
+        let dt_secs = now_inst
+            .duration_since(last_tick_instant)
+            .as_secs_f64()
+            .clamp(0.1, 10.0);
+        last_tick_instant = now_inst;
+        tick += 1;
+        let now_ms = current_timestamp_ms();
+
+        // 1. Reap expired temporary firewall rules & refresh pending app/domain filters
+        firewall.tick_maintenance();
+
+        // 2. Refresh DNS cache periodically (internally rate-limited to 4s)
+        dns_cache::refresh_dns_cache();
+
+        // 3. Refresh system telemetry via sysinfo
+        sys.refresh_cpu_specifics(CpuRefreshKind::everything());
+        sys.refresh_memory_specifics(MemoryRefreshKind::everything());
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_disk_usage()
+                .with_exe(UpdateKind::OnlyIfNotSet)
+                .with_cmd(UpdateKind::OnlyIfNotSet)
+                .with_user(UpdateKind::OnlyIfNotSet),
+        );
+        networks.refresh(true);
+        if tick % 5 == 1 {
+            disks.refresh(true);
+            components.refresh(true);
+        }
+        if tick % 15 == 1 {
+            users.refresh();
+        }
+
+        // CPU metrics
+        let cpu_global = sys.global_cpu_usage().clamp(0.0, 100.0);
+        let per_core_pct: Vec<f32> = sys
+            .cpus()
+            .iter()
+            .map(|c| c.cpu_usage().clamp(0.0, 100.0))
+            .collect();
+        let per_core_freq: Vec<u64> = sys.cpus().iter().map(|c| c.frequency()).collect();
+        let cpu_freq_mhz = if !per_core_freq.is_empty() {
+            per_core_freq.iter().sum::<u64>() / per_core_freq.len() as u64
+        } else {
+            0
+        };
+        cpu_hist.push(cpu_global);
+        for (i, &pct) in per_core_pct.iter().enumerate() {
+            if let Some(s) = per_core_hist.get_mut(i) {
+                s.push(pct);
+            }
+        }
+
+        // Memory
+        let ram_total = sys.total_memory();
+        let ram_used = sys.used_memory();
+        let ram_avail = sys.available_memory();
+        let ram_pct = if ram_total > 0 {
+            (ram_used as f64 / ram_total as f64 * 100.0) as f32
+        } else {
+            0.0
+        };
+        ram_hist.push(ram_pct);
+
+        // Multi-GPU
+        let gpus = platform::sample_gpus();
+        while gpu_hist.len() < gpus.len() {
+            gpu_hist.push(RingSeries::new(HISTORY_LEN));
+        }
+        for (i, g) in gpus.iter().enumerate() {
+            if let Some(series) = gpu_hist.get_mut(i) {
+                series.push(g.utilization_pct.unwrap_or(0.0));
+            }
+        }
+
+        // Network interfaces (real adapter throughput!)
+        let mut nics = Vec::new();
+        let mut net_total_rx_bps = 0.0f64;
+        let mut net_total_tx_bps = 0.0f64;
+        for (name, data) in networks.iter() {
+            let rx_d = data.received();
+            let tx_d = data.transmitted();
+            let rx_rate = rx_d as f64 / dt_secs;
+            let tx_rate = tx_d as f64 / dt_secs;
+            let lower = name.to_lowercase();
+            let is_loopback_nic = lower.contains("loopback") || lower == "lo" || lower == "lo0";
+            if !is_loopback_nic {
+                net_total_rx_bps += rx_rate;
+                net_total_tx_bps += tx_rate;
+                net_session_rx = net_session_rx.saturating_add(rx_d);
+                net_session_tx = net_session_tx.saturating_add(tx_d);
+            }
+            let (rh, th) = nic_hist
+                .entry(name.clone())
+                .or_insert_with(|| (RingSeries::new(HISTORY_LEN), RingSeries::new(HISTORY_LEN)));
+            rh.push(rx_rate as f32);
+            th.push(tx_rate as f32);
+            let ips: Vec<String> = data
+                .ip_networks()
+                .iter()
+                .map(|n| format!("{}/{}", n.addr, n.prefix))
+                .collect();
+            nics.push(NicMetric {
+                name: name.clone(),
+                mac: data.mac_address().to_string(),
+                ips,
+                rx_rate_bps: rx_rate,
+                tx_rate_bps: tx_rate,
+                total_rx_bytes: data.total_received(),
+                total_tx_bytes: data.total_transmitted(),
+                packets_rx: data.total_packets_received(),
+                packets_tx: data.total_packets_transmitted(),
+                errors_rx: data.total_errors_on_received(),
+                errors_tx: data.total_errors_on_transmitted(),
+                rx_history: rh.as_vec(),
+                tx_history: th.as_vec(),
+            });
+        }
+        nics.sort_by(|a, b| {
+            (b.rx_rate_bps + b.tx_rate_bps)
+                .partial_cmp(&(a.rx_rate_bps + a.tx_rate_bps))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.total_rx_bytes.cmp(&a.total_rx_bytes))
+        });
+        net_rx_hist.push(net_total_rx_bps as f32);
+        net_tx_hist.push(net_total_tx_bps as f32);
+
+        // Disks
+        let disk_list: Vec<DiskMetric> = disks
+            .iter()
+            .map(|d| {
+                let total = d.total_space();
+                let avail = d.available_space();
+                DiskMetric {
+                    name: d.name().to_string_lossy().into_owned(),
+                    mount_point: d.mount_point().to_string_lossy().into_owned(),
+                    file_system: d.file_system().to_string_lossy().into_owned(),
+                    kind: format!("{:?}", d.kind()),
+                    is_removable: d.is_removable(),
+                    total_bytes: total,
+                    available_bytes: avail,
+                    used_bytes: total.saturating_sub(avail),
+                }
+            })
+            .collect();
+
+        // Build quick PID -> (name, path) map from sysinfo
+        let mut pid_meta: HashMap<u32, (String, String)> = HashMap::with_capacity(sys.processes().len());
+        pid_meta.insert(0, ("System Idle".to_string(), String::new()));
+        #[cfg(windows)]
+        pid_meta.insert(4, ("System".to_string(), String::new()));
+        for (pid, p) in sys.processes() {
+            pid_meta.insert(
+                pid.as_u32(),
+                (
+                    p.name().to_string_lossy().into_owned(),
+                    p.exe()
+                        .map(|e| e.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                ),
+            );
+        }
+
+        // 4. Poll live network connections & enrich with DNS, provider, rates, rule match!
+        let raw_conns = net_mon.poll_connections();
+        let mut current_keys: HashSet<String> = HashSet::with_capacity(raw_conns.len());
+        let mut pid_net_stats: HashMap<u32, (u64, u64, f64, f64, usize, HashSet<String>, u64, u64, u64)> =
+            HashMap::new();
+
+        for rc in raw_conns {
+            current_keys.insert(rc.key.clone());
+            let (pname, ppath) = pid_meta
+                .get(&rc.pid)
+                .cloned()
+                .unwrap_or_else(|| (format!("PID:{}", rc.pid), String::new()));
+
+            let domain = if rc.remote_port != 0 {
+                let d = dns_cache::get_dns_name(&rc.remote_ip);
+                if d.is_none() && cfg.reverse_dns_enabled {
+                    dns_cache::enqueue_reverse_dns(&rc.remote_ip);
+                }
+                d
+            } else {
+                None
+            };
+            let is_local = dns_cache::is_local_or_private_ip(&rc.remote_ip);
+            let provider = dns_cache::infer_provider_from_ip(&rc.remote_ip)
+                .unwrap_or(if is_local { "Local" } else { "External" })
+                .to_string();
+
+            let (tx_delta, rx_delta, first_seen) = if let Some(prev) = conn_state.get(&rc.key) {
+                (
+                    rc.bytes_sent.saturating_sub(prev.bytes_sent),
+                    rc.bytes_recv.saturating_sub(prev.bytes_recv),
+                    prev.first_seen_ms,
+                )
+            } else {
+                (0, 0, now_ms)
+            };
+            let tx_rate = tx_delta as f64 / dt_secs;
+            let rx_rate = rx_delta as f64 / dt_secs;
+
+            let fq = FlowQuery {
+                process_name: &pname,
+                process_path: &ppath,
+                remote_ip: &rc.remote_ip,
+                remote_port: rc.remote_port,
+                remote_domain: domain.as_deref(),
+                protocol: rc.protocol,
+                direction: rc.direction,
+            };
+            let matched = firewall.engine.evaluate_flow(&fq);
+            let is_new_for_hist =
+                !rc.state.is_listening() && seen_conn_keys_for_history.insert(rc.key.clone());
+
+            if !rc.state.is_listening() && rc.remote_port != 0 {
+                let ent = pid_net_stats.entry(rc.pid).or_insert_with(|| {
+                    (0, 0, 0.0, 0.0, 0, HashSet::new(), 0, 0, 0)
+                });
+                ent.0 = ent.0.saturating_add(rc.bytes_sent);
+                ent.1 = ent.1.saturating_add(rc.bytes_recv);
+                ent.2 += tx_rate;
+                ent.3 += rx_rate;
+                if rc.state.is_active() {
+                    ent.4 += 1;
+                }
+                ent.5.insert(rc.remote_ip.clone());
+                ent.6 = ent.6.saturating_add(tx_delta);
+                ent.7 = ent.7.saturating_add(rx_delta);
+                if is_new_for_hist {
+                    ent.8 += 1;
+                }
+            }
+
+            let lc = LiveConnection {
+                key: rc.key.clone(),
+                pid: rc.pid,
+                process_name: pname,
+                process_path: ppath,
+                protocol: rc.protocol,
+                ip_version: rc.ip_version,
+                local_ip: rc.local_ip,
+                local_port: rc.local_port,
+                remote_ip: rc.remote_ip,
+                remote_port: rc.remote_port,
+                remote_domain: domain,
+                provider,
+                is_local,
+                state: rc.state,
+                direction: rc.direction,
+                bytes_sent: rc.bytes_sent,
+                bytes_recv: rc.bytes_recv,
+                tx_rate_bps: tx_rate,
+                rx_rate_bps: rx_rate,
+                rtt_ms: rc.rtt_ms,
+                encryption: platform::infer_encryption_from_port(
+                    rc.remote_port,
+                    rc.local_port,
+                    rc.protocol,
+                ),
+                has_byte_telemetry: rc.has_byte_telemetry,
+                matched_rule_id: matched.as_ref().map(|r| r.rule_id),
+                matched_rule_action: matched.as_ref().map(|r| r.action),
+                first_seen_ms: first_seen,
+                last_seen_ms: now_ms,
+                active: rc.state.is_active(),
+            };
+            conn_state.insert(
+                rc.key,
+                PrevConnState {
+                    bytes_sent: rc.bytes_sent,
+                    bytes_recv: rc.bytes_recv,
+                    first_seen_ms: first_seen,
+                    last_seen_ms: now_ms,
+                    last_conn: lc,
+                },
+            );
+        }
+
+        // Mark vanished connections closed; retain recent closed for 5 minutes (capped at max_flows)
+        let max_keep = cfg.max_flows_displayed.clamp(200, 10_000);
+        for (k, st) in conn_state.iter_mut() {
+            if !current_keys.contains(k) {
+                st.last_conn.active = false;
+                st.last_conn.tx_rate_bps = 0.0;
+                st.last_conn.rx_rate_bps = 0.0;
+                if st.last_conn.state.is_active() {
+                    st.last_conn.state = platform::SocketState::Closed;
+                }
+            }
+        }
+        conn_state.retain(|_, st| {
+            st.last_conn.active || now_ms.saturating_sub(st.last_seen_ms) < 300_000
+        });
+        if conn_state.len() > max_keep {
+            let mut closed_keys: Vec<(String, u64)> = conn_state
+                .iter()
+                .filter(|(_, v)| !v.last_conn.active)
+                .map(|(k, v)| (k.clone(), v.last_seen_ms))
+                .collect();
+            closed_keys.sort_by_key(|(_, ts)| *ts);
+            let to_drop = conn_state.len().saturating_sub(max_keep);
+            for (k, _) in closed_keys.into_iter().take(to_drop) {
+                conn_state.remove(&k);
+            }
+        }
+        if seen_conn_keys_for_history.len() > 50_000 {
+            seen_conn_keys_for_history.clear();
+        }
+
+        let connections: Vec<LiveConnection> =
+            conn_state.values().map(|s| s.last_conn.clone()).collect();
+
+        let mut active_tcp_count = 0usize;
+        let mut active_udp_count = 0usize;
+        let mut listening_count = 0usize;
+        let mut established_count = 0usize;
+        for c in &connections {
+            if !c.active {
+                continue;
+            }
+            if c.state.is_listening() {
+                listening_count += 1;
+            } else {
+                match c.protocol {
+                    ProtocolType::Tcp => active_tcp_count += 1,
+                    ProtocolType::Udp => active_udp_count += 1,
+                    _ => {}
+                }
+                if c.state == platform::SocketState::Established {
+                    established_count += 1;
+                }
+            }
+        }
+
+        // 5. Build AppNetSummary & RemoteDestSummary
+        let mut app_map: HashMap<String, AppNetSummary> = HashMap::new();
+        let mut dest_map: HashMap<String, (RemoteDestSummary, f32, u32, f64)> = HashMap::new();
+
+        for c in &connections {
+            if c.state.is_listening()
+                || c.remote_port == 0
+                || c.state == platform::SocketState::TimeWait
+            {
+                continue;
+            }
+            let akey = if !c.process_path.is_empty() {
+                c.process_path.to_lowercase()
+            } else {
+                c.process_name.to_lowercase()
+            };
+            let aent = app_map.entry(akey.clone()).or_insert_with(|| AppNetSummary {
+                app_key: akey,
+                name: c.process_name.clone(),
+                exe_path: c.process_path.clone(),
+                pids: Vec::new(),
+                active_connections: 0,
+                unique_ips: Vec::new(),
+                bytes_sent: 0,
+                bytes_recv: 0,
+                tx_rate_bps: 0.0,
+                rx_rate_bps: 0.0,
+                has_block_rule: false,
+                has_byte_telemetry: false,
+            });
+            if !aent.pids.contains(&c.pid) {
+                aent.pids.push(c.pid);
+            }
+            if c.active {
+                aent.active_connections += 1;
+            }
+            if !aent.unique_ips.contains(&c.remote_ip) {
+                aent.unique_ips.push(c.remote_ip.clone());
+            }
+            aent.bytes_sent = aent.bytes_sent.saturating_add(c.bytes_sent);
+            aent.bytes_recv = aent.bytes_recv.saturating_add(c.bytes_recv);
+            aent.tx_rate_bps += c.tx_rate_bps;
+            aent.rx_rate_bps += c.rx_rate_bps;
+            aent.has_byte_telemetry |= c.has_byte_telemetry;
+            if c.matched_rule_action == Some(RuleAction::Block) {
+                aent.has_block_rule = true;
+            }
+
+            let display_label = c
+                .remote_domain
+                .clone()
+                .unwrap_or_else(|| c.remote_ip.clone());
+            let (dent, rtt_sum, rtt_cnt, top_score) = dest_map
+                .entry(c.remote_ip.clone())
+                .or_insert_with(|| {
+                    (
+                        RemoteDestSummary {
+                            remote_ip: c.remote_ip.clone(),
+                            domain: c.remote_domain.clone(),
+                            display_label,
+                            provider: c.provider.clone(),
+                            is_local: c.is_local,
+                            apps: Vec::new(),
+                            top_app_path: c.process_path.clone(),
+                            ports: Vec::new(),
+                            active_connections: 0,
+                            bytes_sent: 0,
+                            bytes_recv: 0,
+                            tx_rate_bps: 0.0,
+                            rx_rate_bps: 0.0,
+                            avg_rtt_ms: None,
+                            is_blocked_any: false,
+                        },
+                        0.0,
+                        0,
+                        -1.0,
+                    )
+                });
+            if !dent.apps.contains(&c.process_name) {
+                dent.apps.push(c.process_name.clone());
+            }
+            let score = c.tx_rate_bps + c.rx_rate_bps + (c.bytes_sent + c.bytes_recv) as f64 * 0.001;
+            if score > *top_score && !c.process_path.is_empty() {
+                *top_score = score;
+                dent.top_app_path = c.process_path.clone();
+            }
+            if !dent.ports.contains(&c.remote_port) {
+                dent.ports.push(c.remote_port);
+            }
+            if c.active {
+                dent.active_connections += 1;
+            }
+            dent.bytes_sent = dent.bytes_sent.saturating_add(c.bytes_sent);
+            dent.bytes_recv = dent.bytes_recv.saturating_add(c.bytes_recv);
+            dent.tx_rate_bps += c.tx_rate_bps;
+            dent.rx_rate_bps += c.rx_rate_bps;
+            if let Some(r) = c.rtt_ms {
+                *rtt_sum += r;
+                *rtt_cnt += 1;
+            }
+            if c.matched_rule_action == Some(RuleAction::Block) {
+                dent.is_blocked_any = true;
+            }
+        }
+
+        let mut app_summaries: Vec<AppNetSummary> = app_map.into_values().collect();
+        app_summaries.sort_by(|a, b| {
+            (b.tx_rate_bps + b.rx_rate_bps)
+                .partial_cmp(&(a.tx_rate_bps + a.rx_rate_bps))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| (b.bytes_sent + b.bytes_recv).cmp(&(a.bytes_sent + a.bytes_recv)))
+                .then_with(|| b.active_connections.cmp(&a.active_connections))
+        });
+
+        // Update per-app rate timelines (keep top 6 for Traffic Graph timeline chart)
+        let mut active_app_names: HashSet<String> = HashSet::new();
+        for a in app_summaries.iter().take(12) {
+            active_app_names.insert(a.name.clone());
+            let series = app_rate_hist
+                .entry(a.name.clone())
+                .or_insert_with(|| RingSeries::new(60));
+            series.push((a.tx_rate_bps + a.rx_rate_bps) as f32);
+        }
+        for (name, series) in app_rate_hist.iter_mut() {
+            if !active_app_names.contains(name) {
+                series.push(0.0);
+            }
+        }
+        app_rate_hist.retain(|k, v| active_app_names.contains(k) || v.max() > 0.0);
+        let mut top_app_timelines: Vec<(String, Vec<f32>)> = app_summaries
+            .iter()
+            .take(6)
+            .filter_map(|a| {
+                app_rate_hist
+                    .get(&a.name)
+                    .map(|s| (a.name.clone(), s.as_vec()))
+            })
+            .collect();
+        top_app_timelines.truncate(6);
+
+        let mut dest_summaries: Vec<RemoteDestSummary> = dest_map
+            .into_values()
+            .map(|(mut d, rtt_sum, rtt_cnt, _)| {
+                if rtt_cnt > 0 {
+                    d.avg_rtt_ms = Some(rtt_sum / rtt_cnt as f32);
+                }
+                d.ports.sort_unstable();
+                d
+            })
+            .collect();
+        dest_summaries.sort_by(|a, b| {
+            (b.tx_rate_bps + b.rx_rate_bps)
+                .partial_cmp(&(a.tx_rate_bps + a.rx_rate_bps))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| (b.bytes_sent + b.bytes_recv).cmp(&(a.bytes_sent + a.bytes_recv)))
+                .then_with(|| b.active_connections.cmp(&a.active_connections))
+        });
+
+        // 6. Build RichProcess rows (with persistent ProcessIdentity!) + update AppHistory
+        let rules = firewall.engine.get_rules();
+        let mut disk_total_read_bps = 0.0f64;
+        let mut disk_total_write_bps = 0.0f64;
+        let mut live_identities: HashSet<ProcessIdentity> =
+            HashSet::with_capacity(sys.processes().len());
+        let mut processes = Vec::with_capacity(sys.processes().len());
+        let mut self_usage = SelfUsage {
+            pid: self_pid,
+            ..Default::default()
+        };
+        let norm_div = logical_cores as f32;
+
+        for (pid, p) in sys.processes() {
+            let pid_u = pid.as_u32();
+            let identity = ProcessIdentity {
+                pid: pid_u,
+                start_time: p.start_time(),
+            };
+            live_identities.insert(identity);
+            let name = p.name().to_string_lossy().into_owned();
+            let exe_path = p
+                .exe()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let cmdline = p
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let user_name = p
+                .user_id()
+                .and_then(|uid| users.get_user_by_id(uid))
+                .map(|u| u.name().to_string())
+                .unwrap_or_default();
+
+            // Normalize CPU % to 0..100 overall system scale (matching Windows Task Manager & TMOG)
+            let cpu_pct = (p.cpu_usage() / norm_div).clamp(0.0, 100.0);
+            let mem = p.memory();
+            let du = p.disk_usage();
+            let dr_bps = du.read_bytes as f64 / dt_secs;
+            let dw_bps = du.written_bytes as f64 / dt_secs;
+            disk_total_read_bps += dr_bps;
+            disk_total_write_bps += dw_bps;
+
+            let (ns, nr, ntx, nrx, nconns, nips, ntx_d, nrx_d, nnew_c) =
+                if let Some(st) = pid_net_stats.get(&pid_u) {
+                    (
+                        st.0,
+                        st.1,
+                        st.2,
+                        st.3,
+                        st.4,
+                        st.5.iter().cloned().collect::<Vec<_>>(),
+                        st.6,
+                        st.7,
+                        st.8,
+                    )
+                } else {
+                    (0, 0, 0.0, 0.0, 0, Vec::new(), 0, 0, 0)
+                };
+
+            let (ch, nh) = proc_hist
+                .entry(identity)
+                .or_insert_with(|| (RingSeries::new(30), RingSeries::new(30)));
+            ch.push(cpu_pct);
+            nh.push((ntx + nrx) as f32);
+
+            let mut has_block = false;
+            let mut has_allow = false;
+            let name_l = name.to_lowercase();
+            let path_l = exe_path.to_lowercase();
+            for r in &rules {
+                if !r.enabled || r.is_expired() || r.is_global_app() {
+                    continue;
+                }
+                let rp = r.process_path.to_lowercase();
+                if (!rp.is_empty() && (path_l.contains(&rp) || name_l.contains(&rp)))
+                    || (!r.process_name.is_empty() && r.process_name.to_lowercase() == name_l)
+                {
+                    match r.action {
+                        RuleAction::Block => has_block = true,
+                        RuleAction::Allow => has_allow = true,
+                    }
+                }
+            }
+
+            let is_self = pid_u == self_pid;
+            if is_self {
+                self_usage = SelfUsage {
+                    pid: pid_u,
+                    cpu_pct,
+                    memory_bytes: mem,
+                };
+            }
+
+            // Record into persistent AppHistory
+            app_history.record_sample(
+                &name,
+                &exe_path,
+                (p.cpu_usage() as f64 / 100.0) * dt_secs,
+                mem,
+                du.read_bytes,
+                du.written_bytes,
+                ntx_d,
+                nrx_d,
+                nnew_c,
+                &nips,
+                dt_secs,
+            );
+
+            let sys_up = System::uptime();
+            let raw_rt = p.run_time();
+            let safe_run_time = if p.start_time() == 0 || (sys_up > 0 && raw_rt > sys_up + 86_400) {
+                0
+            } else {
+                raw_rt
+            };
+
+            processes.push(RichProcess {
+                identity,
+                pid: pid_u,
+                parent_pid: p.parent().map(|pp| pp.as_u32()),
+                name,
+                exe_path,
+                cmdline,
+                user: user_name,
+                status: format!("{:?}", p.status()),
+                cpu_pct,
+                memory_bytes: mem,
+                virtual_memory_bytes: p.virtual_memory(),
+                disk_read_bps: dr_bps,
+                disk_write_bps: dw_bps,
+                disk_read_total: du.total_read_bytes,
+                disk_write_total: du.total_written_bytes,
+                net_tx_bps: ntx,
+                net_rx_bps: nrx,
+                net_sent_total: ns,
+                net_recv_total: nr,
+                active_connections: nconns,
+                unique_remote_ips: nips.len(),
+                run_time_secs: safe_run_time,
+                priority: None, // fetched lazily in Process Inspector to save OpenProcess calls
+                has_block_rule: has_block,
+                has_allow_rule: has_allow,
+                is_self,
+                cpu_history: ch.as_vec(),
+                net_history: nh.as_vec(),
+            });
+        }
+        proc_hist.retain(|id, _| live_identities.contains(id));
+        disk_r_hist.push(disk_total_read_bps as f32);
+        disk_w_hist.push(disk_total_write_bps as f32);
+        app_history.maybe_autosave();
+
+        // 7. Record Flight Recorder frame
+        let mut by_cpu = processes.clone();
+        by_cpu.sort_by(|a, b| {
+            b.cpu_pct
+                .partial_cmp(&a.cpu_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let top_proc_cpu: Vec<FlightProcessEntry> = by_cpu
+            .iter()
+            .take(12)
+            .map(|p| FlightProcessEntry {
+                pid: p.pid,
+                name: p.name.clone(),
+                cpu_pct: p.cpu_pct,
+                memory_bytes: p.memory_bytes,
+                net_tx_bps: p.net_tx_bps,
+                net_rx_bps: p.net_rx_bps,
+                disk_rw_bps: p.disk_read_bps + p.disk_write_bps,
+                connections: p.active_connections,
+            })
+            .collect();
+
+        let mut by_net = processes.clone();
+        by_net.sort_by(|a, b| {
+            (b.net_tx_bps + b.net_rx_bps)
+                .partial_cmp(&(a.net_tx_bps + a.net_rx_bps))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.active_connections.cmp(&a.active_connections))
+        });
+        let top_proc_net: Vec<FlightProcessEntry> = by_net
+            .iter()
+            .filter(|p| p.active_connections > 0 || p.net_tx_bps + p.net_rx_bps > 0.0)
+            .take(12)
+            .map(|p| FlightProcessEntry {
+                pid: p.pid,
+                name: p.name.clone(),
+                cpu_pct: p.cpu_pct,
+                memory_bytes: p.memory_bytes,
+                net_tx_bps: p.net_tx_bps,
+                net_rx_bps: p.net_rx_bps,
+                disk_rw_bps: p.disk_read_bps + p.disk_write_bps,
+                connections: p.active_connections,
+            })
+            .collect();
+
+        let top_dest_flight: Vec<FlightDestinationEntry> = dest_summaries
+            .iter()
+            .take(10)
+            .map(|d| FlightDestinationEntry {
+                remote_ip: d.remote_ip.clone(),
+                label: d.display_label.clone(),
+                provider: d.provider.clone(),
+                tx_bps: d.tx_rate_bps,
+                rx_bps: d.rx_rate_bps,
+                connections: d.active_connections,
+                top_app: d.apps.first().cloned().unwrap_or_default(),
+            })
+            .collect();
+
+        let top_gpu_pct = gpus
+            .iter()
+            .filter_map(|g| g.utilization_pct)
+            .reduce(f32::max);
+
+        flight_recorder.push(FlightFrame {
+            seq: 0,
+            timestamp_ms: now_ms,
+            cpu_pct: cpu_global,
+            per_core_pct: per_core_pct.clone(),
+            ram_pct,
+            ram_used_bytes: ram_used,
+            top_gpu_pct,
+            net_rx_bps: net_total_rx_bps,
+            net_tx_bps: net_total_tx_bps,
+            disk_read_bps: disk_total_read_bps,
+            disk_write_bps: disk_total_write_bps,
+            active_connections: active_tcp_count + active_udp_count,
+            process_count: processes.len(),
+            active_rules: rules.iter().filter(|r| r.enabled && !r.is_expired()).count(),
+            spikes: Vec::new(),
+            top_processes_cpu: top_proc_cpu,
+            top_processes_net: top_proc_net,
+            top_destinations: top_dest_flight,
+        });
+
+        // Thermals (honest — never synthesize fake temperatures!)
+        let thermals: Vec<ThermalSensor> = components
+            .iter()
+            .map(|c| ThermalSensor {
+                label: c.label().to_string(),
+                temp_c: c.temperature(),
+                critical_c: c.critical(),
+                source: "OS Hardware Sensor".to_string(),
+            })
+            .collect();
+
+        let (hist_since, hist_entries) = app_history.snapshot();
+        let (smart_loading, smart_list) = smart_shared
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or((false, Vec::new()));
+
+        let fw_summary = firewall.summary();
+        let mut hw = hardware.clone();
+        hw.network_telemetry_mode = net_mon.mode_label();
+        hw.firewall_backend = fw_summary.backend_name.clone();
+
+        let snap = TelemetrySnapshot {
+            tick,
+            timestamp_ms: now_ms,
+            uptime_secs: System::uptime(),
+            elevated: crate::winmanifest::is_elevated(),
+            net_mode_label: net_mon.mode_label(),
+            etw_events: net_mon.etw_events_captured(),
+            hardware: hw,
+            core_kinds: core_kinds.clone(),
+            cpu_global_pct: cpu_global,
+            cpu_freq_mhz,
+            per_core_pct,
+            per_core_freq_mhz: per_core_freq,
+            cpu_history: cpu_hist.as_vec(),
+            per_core_history: per_core_hist.iter().map(RingSeries::as_vec).collect(),
+            ram_used_bytes: ram_used,
+            ram_total_bytes: ram_total,
+            ram_available_bytes: ram_avail,
+            ram_pct,
+            swap_used_bytes: sys.used_swap(),
+            swap_total_bytes: sys.total_swap(),
+            ram_history: ram_hist.as_vec(),
+            gpus,
+            gpu_util_history: gpu_hist.iter().map(RingSeries::as_vec).collect(),
+            nics,
+            net_total_rx_bps,
+            net_total_tx_bps,
+            net_session_rx_bytes: net_session_rx,
+            net_session_tx_bytes: net_session_tx,
+            net_rx_history: net_rx_hist.as_vec(),
+            net_tx_history: net_tx_hist.as_vec(),
+            top_app_timelines,
+            disks: disk_list,
+            disk_total_read_bps,
+            disk_total_write_bps,
+            disk_read_history: disk_r_hist.as_vec(),
+            disk_write_history: disk_w_hist.as_vec(),
+            power: platform::sample_power_status(),
+            thermals,
+            processes,
+            self_usage,
+            connections,
+            app_summaries,
+            dest_summaries,
+            active_tcp_count,
+            active_udp_count,
+            listening_count,
+            established_count,
+            rules,
+            rule_states: firewall.all_states(),
+            firewall_summary: fw_summary,
+            firewall_events: firewall.events(),
+            sockets_killed: firewall.sockets_killed,
+            dns_entries: if tick % 3 == 1 {
+                dns_cache::snapshot_cache_entries()
+            } else {
+                shared_snap
+                    .read()
+                    .map(|s| s.dns_entries.clone())
+                    .unwrap_or_default()
+            },
+            app_history_since_ms: hist_since,
+            app_history: hist_entries,
+            flight_frames: flight_recorder.snapshot_frames(),
+            flight_recording: flight_recorder.recording,
+            flight_capacity: flight_recorder.capacity(),
+            services: services_cache.clone(),
+            services_loaded,
+            startup_apps: startup_cache.clone(),
+            startup_loaded,
+            installed_apps: installed_cache.clone(),
+            installed_loaded,
+            user_sessions: user_sessions_cache.clone(),
+            drive_smart: smart_list,
+            smart_loading,
+            last_feedback: last_feedback.clone(),
+        };
+
+        if let Ok(mut w) = shared_snap.write() {
+            *w = Arc::new(snap);
+        }
+    }
+    let _ = app_history.save();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_command(
+    cmd: HubCommand,
+    cfg: &mut AppConfig,
+    firewall: &mut FirewallManager,
+    conn_state: &mut HashMap<String, PrevConnState>,
+    services_cache: &mut Vec<ServiceEntry>,
+    services_loaded: &mut bool,
+    startup_cache: &mut Vec<StartupEntry>,
+    startup_loaded: &mut bool,
+    installed_cache: &mut Vec<InstalledApp>,
+    installed_loaded: &mut bool,
+    user_sessions_cache: &mut Vec<UserSession>,
+    smart_shared: &Arc<RwLock<(bool, Vec<DriveSmartInfo>)>>,
+    app_history: &mut AppHistoryTracker,
+    flight_recorder: &mut FlightRecorder,
+) -> Option<(bool, String)> {
+    match cmd {
+        HubCommand::UpsertRule {
+            rule,
+            kill_existing,
+        } => match firewall.upsert_rule(rule.clone(), kill_existing) {
+            Ok(st) => Some((
+                true,
+                format!(
+                    "Rule #{}: {} {} -> {} [{}]",
+                    rule.rule_id,
+                    rule.action,
+                    rule.app_display(),
+                    rule.target_summary(),
+                    st.short_badge()
+                ),
+            )),
+            Err(e) => Some((false, format!("Rule error: {e}"))),
+        },
+        HubCommand::DeleteRule(id) => {
+            firewall.delete_rule(id);
+            Some((true, format!("Deleted rule #{id}")))
+        }
+        HubCommand::ToggleRule {
+            rule_id,
+            kill_existing,
+        } => {
+            firewall.toggle_rule(rule_id, kill_existing);
+            Some((true, format!("Toggled rule #{rule_id}")))
+        }
+        HubCommand::ExtendRule {
+            rule_id,
+            extra_seconds,
+        } => {
+            firewall.extend_rule(rule_id, extra_seconds);
+            Some((true, format!("Extended rule #{rule_id} by +{extra_seconds}s")))
+        }
+        HubCommand::MakeRulePermanent(rule_id) => {
+            firewall.make_rule_permanent(rule_id);
+            Some((true, format!("Rule #{rule_id} is now PERMANENT")))
+        }
+        HubCommand::ResyncRules { kill_existing } => {
+            firewall.resync_all(kill_existing);
+            Some((true, "Re-synchronized all firewall rules with OS kernel".to_string()))
+        }
+        HubCommand::PurgeAllRules => match firewall.purge_all() {
+            Ok(n) => Some((true, format!("Purged all rules & {n} OS firewall filters"))),
+            Err(e) => Some((false, format!("Purge failed: {e}"))),
+        },
+        HubCommand::KillTcpConnection {
+            local_ip,
+            local_port,
+            remote_ip,
+            remote_port,
+        } => match firewall.kill_tcp_connection(&local_ip, local_port, &remote_ip, remote_port) {
+            Ok(()) => Some((true, format!("Killed TCP {remote_ip}:{remote_port}"))),
+            Err(e) => Some((false, e)),
+        },
+        HubCommand::ClearClosedConnections => {
+            let before = conn_state.len();
+            conn_state.retain(|_, v| v.last_conn.active);
+            Some((
+                true,
+                format!("Cleared {} closed connection(s)", before - conn_state.len()),
+            ))
+        }
+        HubCommand::RefreshServices => {
+            *services_cache = platform::list_services();
+            *services_loaded = true;
+            None
+        }
+        HubCommand::ControlService { name, action } => {
+            let res = platform::control_service(&name, action);
+            *services_cache = platform::list_services();
+            *services_loaded = true;
+            match res {
+                Ok(m) => Some((true, m)),
+                Err(e) => Some((false, e)),
+            }
+        }
+        HubCommand::RefreshStartup => {
+            *startup_cache = platform::list_startup_apps();
+            *startup_loaded = true;
+            None
+        }
+        HubCommand::ToggleStartup { entry, enable } => {
+            let res = platform::toggle_startup_app(&entry, enable);
+            *startup_cache = platform::list_startup_apps();
+            *startup_loaded = true;
+            match res {
+                Ok(m) => Some((true, m)),
+                Err(e) => Some((false, e)),
+            }
+        }
+        HubCommand::RefreshInstalledApps => {
+            *installed_cache = platform::list_installed_apps();
+            *installed_loaded = true;
+            None
+        }
+        HubCommand::RefreshSmart => {
+            let already = smart_shared.read().map(|g| g.0).unwrap_or(false);
+            if !already {
+                if let Ok(mut w) = smart_shared.write() {
+                    w.0 = true;
+                }
+                let ss = Arc::clone(smart_shared);
+                let _ = std::thread::Builder::new()
+                    .name("rt-smart".to_string())
+                    .spawn(move || {
+                        let list = platform::list_drive_smart();
+                        if let Ok(mut w) = ss.write() {
+                            w.0 = false;
+                            w.1 = list;
+                        }
+                    });
+            }
+            None
+        }
+        HubCommand::RefreshUsers => {
+            *user_sessions_cache = platform::list_user_sessions();
+            None
+        }
+        HubCommand::ResetAppHistory => {
+            app_history.reset();
+            Some((true, "App history cleared".to_string()))
+        }
+        HubCommand::SetFlightRecording(on) => {
+            flight_recorder.recording = on;
+            Some((
+                true,
+                if on {
+                    "Flight Recorder resumed".to_string()
+                } else {
+                    "Flight Recorder paused".to_string()
+                },
+            ))
+        }
+        HubCommand::ClearFlightRecorder => {
+            flight_recorder.clear();
+            Some((true, "Flight Recorder buffer cleared".to_string()))
+        }
+        HubCommand::ImportFlightFrames(frames) => {
+            let count = frames.len();
+            flight_recorder.recording = false;
+            flight_recorder.replace_frames(frames);
+            Some((
+                true,
+                format!("Loaded {count} Flight Recorder frame(s) (paused for replay)"),
+            ))
+        }
+        HubCommand::UpdateConfig {
+            refresh_ms,
+            reverse_dns,
+            flight_seconds,
+            cpu_spike_threshold,
+        } => {
+            cfg.refresh_interval_ms = refresh_ms;
+            cfg.reverse_dns_enabled = reverse_dns;
+            cfg.flight_recorder_seconds = flight_seconds;
+            cfg.cpu_spike_threshold = cpu_spike_threshold;
+            flight_recorder.set_capacity(flight_seconds);
+            flight_recorder.cpu_spike_threshold = cpu_spike_threshold;
+            None
+        }
+        HubCommand::ProcessTerminate { pid, force } => match platform::terminate_process(pid, force) {
+            Ok(()) => Some((true, format!("Terminated PID {pid}"))),
+            Err(e) => Some((false, e)),
+        },
+        HubCommand::ProcessSuspend { pid, suspend } => {
+            match platform::set_process_suspended(pid, suspend) {
+                Ok(()) => Some((
+                    true,
+                    format!("{} PID {pid}", if suspend { "Suspended" } else { "Resumed" }),
+                )),
+                Err(e) => Some((false, e)),
+            }
+        }
+        HubCommand::ProcessSetPriority { pid, priority } => {
+            match platform::set_process_priority(pid, priority) {
+                Ok(()) => Some((true, format!("Set PID {pid} priority -> {}", priority.label()))),
+                Err(e) => Some((false, e)),
+            }
+        }
+        HubCommand::ClearDnsCache => {
+            dns_cache::clear_cache();
+            Some((true, "DNS name cache cleared".to_string()))
+        }
+    }
+}

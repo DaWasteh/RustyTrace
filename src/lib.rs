@@ -1,15 +1,17 @@
-/// RustyTrace - Library Root
+/// RustyTrace OG — Library Root
 ///
-/// This crate provides network traffic monitoring and process filtering
-/// using the Windows Filtering Platform (WFP).
+/// Cross-platform pure Rust network traffic monitor, per-app/per-IP kernel firewall controller
+/// (Windows WFP, Linux nftables + cgroup v2, macOS pf), and TMOG-inspired system monitor.
 pub mod config;
 pub mod core;
 pub mod dns_cache;
 pub mod elevation;
 pub mod error;
 pub mod ipc;
+pub mod platform;
 pub mod service;
 pub mod suffix_trie;
+pub mod telemetry;
 pub mod trace_file;
 pub mod types;
 pub mod ui;

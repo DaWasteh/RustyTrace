@@ -154,6 +154,7 @@ fn test_temporary_rule_expires_after_ttl() {
         temporary: true,
         ttl_seconds: 60,
         created_at: 0, // Old timestamp
+        ..AccessRule::default()
     };
 
     assert!(rule.is_expired(), "Temporary rules should expire after TTL");

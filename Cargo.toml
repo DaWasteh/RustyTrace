@@ -1,50 +1,28 @@
 [package]
 name = "rustytrace"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-description = "Network traffic monitoring and process filtering using WFP - Pure Rust"
-authors = ["NetTrace Development Team"]
+description = "Cross-platform network monitoring, per-app/per-IP firewall control, and TMOG-inspired system monitor in pure Rust"
+authors = ["RustyTrace"]
 license = "MIT"
-repository = "https://github.com/nettrace/rustytrace"
 readme = "README.md"
 
 [dependencies]
-# Async Runtime
-tokio = { version = "1", features = ["full"] }
-
-# GUI
-eframe = { version = "0.30", features = ["default"] }
+# GUI (native GPU-accelerated immediate mode, cross-platform Windows/Linux/macOS)
+eframe = { version = "0.30", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
 egui = { version = "0.30", features = ["default"] }
+
+# Cross-platform system telemetry (CPU, RAM, Processes, Disks, Networks, Sensors, Users)
+sysinfo = "0.33"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-# Windows
-windows = { version = "0.60", features = [
-    "Win32_Networking_WinSock",
-    "Win32_NetworkManagement_WindowsFilteringPlatform",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_System_Threading",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_ProcessStatus",
-    "Win32_System_SystemInformation",
-    "Win32_Security",
-    "Win32_System_WindowsProgramming",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_System_SystemServices",
-    "Win32_System_Diagnostics",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Rpc",
-    "Win32_Foundation",
-    "Win32_System_JobObjects",
-    "Win32_System_LibraryLoader",
-    "Win32_UI_Controls_Dialogs",
-]}
-
-# IPC
-# zeromq = { version = "0.4", features = ["tokio"] }  # Disabled — single-process mode
 
 # Logging
 tracing = "0.1"
@@ -52,25 +30,47 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] 
 
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
 regex = "1"
-
-# Crypto for entropy calculation
-data-encoding = "2"
-
-# Config
 dirs = "5"
 toml = "0.8"
 
-# Windows resource embedding (UAC manifest)
-winres = "0.1"
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Rpc",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
-[build-dependencies]
-winres = "0.1"
-
-[dev-dependencies]
-criterion = "0.5"
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [[bin]]
 name = "rustytrace"

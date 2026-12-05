@@ -1,0 +1,756 @@
+//! TMOG-style Performance Oscilloscope View:
+//! - Left strip with miniature live sparklines for CPU, Memory, Every GPU separately,
+//!   Every Network Adapter, Disk I/O, and Power & Thermals!
+//! - CPU Per-Core Grid with P-Core vs E-Core color coding!
+//! - Honest sensor readouts (never fabricates fake temperatures!).
+use crate::platform::CoreKind;
+use crate::telemetry::TelemetrySnapshot;
+use crate::ui::charts::{
+    badge_pill, core_tile, format_bytes, format_rate, format_rate_compact, format_uptime,
+    oscilloscope_dual, oscilloscope_single, paint_sparkline, segmented_bar,
+};
+use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
+use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PerfTarget {
+    Cpu,
+    Memory,
+    Gpu(usize),
+    Nic(String),
+    DiskIo,
+    PowerThermals,
+}
+
+pub struct PerformanceViewState {
+    pub selected: PerfTarget,
+    pub show_all_cores: bool,
+}
+
+impl Default for PerformanceViewState {
+    fn default() -> Self {
+        Self {
+            selected: PerfTarget::Cpu,
+            show_all_cores: true,
+        }
+    }
+}
+
+pub fn render(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    state: &mut PerformanceViewState,
+) {
+    let strip_w = 248.0;
+    let detail_h = ui.available_height().max(320.0);
+
+    ui.horizontal_top(|ui| {
+        // ── Left Selector Strip (TMOG / Classic NT Task Manager) ────────────
+        ui.vertical(|ui| {
+            ui.set_width(strip_w);
+            egui::ScrollArea::vertical()
+                .id_salt("perf_strip")
+                .max_height(detail_h)
+                .show(ui, |ui| {
+                    if selector_tile(
+                        ui,
+                        p,
+                        strip_w - 6.0,
+                        "CPU",
+                        &format!(
+                            "{:.1}%  {:.2} GHz",
+                            snap.cpu_global_pct,
+                            snap.cpu_freq_mhz as f32 / 1000.0
+                        ),
+                        p.accent,
+                        &snap.cpu_history,
+                        Some(100.0),
+                        state.selected == PerfTarget::Cpu,
+                    ) {
+                        state.selected = PerfTarget::Cpu;
+                    }
+                    ui.add_space(5.0);
+
+                    if selector_tile(
+                        ui,
+                        p,
+                        strip_w - 6.0,
+                        "Memory",
+                        &format!(
+                            "{:.1}/{:.1} GB ({:.0}%)",
+                            snap.ram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            snap.ram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            snap.ram_pct
+                        ),
+                        p.purple,
+                        &snap.ram_history,
+                        Some(100.0),
+                        state.selected == PerfTarget::Memory,
+                    ) {
+                        state.selected = PerfTarget::Memory;
+                    }
+                    ui.add_space(5.0);
+
+                    // Every GPU gets its own live strip item!
+                    for (i, g) in snap.gpus.iter().enumerate() {
+                        let hist = snap
+                            .gpu_util_history
+                            .get(i)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let sub = format!(
+                            "{} · {}",
+                            g.utilization_pct
+                                .map(|u| format!("{u:.0}%"))
+                                .unwrap_or_else(|| "N/A".into()),
+                            g.name.chars().take(18).collect::<String>()
+                        );
+                        if selector_tile(
+                            ui,
+                            p,
+                            strip_w - 6.0,
+                            &format!("GPU {i} ({})", g.vendor),
+                            &sub,
+                            p.cyan,
+                            hist,
+                            Some(100.0),
+                            state.selected == PerfTarget::Gpu(i),
+                        ) {
+                            state.selected = PerfTarget::Gpu(i);
+                        }
+                        ui.add_space(5.0);
+                    }
+
+                    // Disk I/O
+                    if selector_tile(
+                        ui,
+                        p,
+                        strip_w - 6.0,
+                        "Disk I/O",
+                        &format!(
+                            "R {}  W {}",
+                            format_rate_compact(snap.disk_total_read_bps),
+                            format_rate_compact(snap.disk_total_write_bps)
+                        ),
+                        p.amber,
+                        &snap.disk_read_history,
+                        None,
+                        state.selected == PerfTarget::DiskIo,
+                    ) {
+                        state.selected = PerfTarget::DiskIo;
+                    }
+                    ui.add_space(5.0);
+
+                    // Network adapters (top 6 active / non-empty)
+                    for nic in snap.nics.iter().take(6) {
+                        let short: String = nic.name.chars().take(16).collect();
+                        let sub = format!(
+                            "↓{}  ↑{}",
+                            format_rate_compact(nic.rx_rate_bps),
+                            format_rate_compact(nic.tx_rate_bps)
+                        );
+                        if selector_tile(
+                            ui,
+                            p,
+                            strip_w - 6.0,
+                            &short,
+                            &sub,
+                            p.green,
+                            &nic.rx_history,
+                            None,
+                            state.selected == PerfTarget::Nic(nic.name.clone()),
+                        ) {
+                            state.selected = PerfTarget::Nic(nic.name.clone());
+                        }
+                        ui.add_space(5.0);
+                    }
+
+                    // Power & Thermals
+                    if selector_tile(
+                        ui,
+                        p,
+                        strip_w - 6.0,
+                        "Power & Temp",
+                        &snap.power.status_label.chars().take(22).collect::<String>(),
+                        p.orange,
+                        &[],
+                        None,
+                        state.selected == PerfTarget::PowerThermals,
+                    ) {
+                        state.selected = PerfTarget::PowerThermals;
+                    }
+                });
+        });
+
+        ui.add_space(8.0);
+
+        // ── Right Detail Oscilloscope Pane ──────────────────────────────────
+        ui.vertical(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("perf_detail")
+                .max_height(detail_h)
+                .show(ui, |ui| match &state.selected {
+                    PerfTarget::Cpu => render_cpu_detail(ui, p, snap, &mut state.show_all_cores),
+                    PerfTarget::Memory => render_memory_detail(ui, p, snap),
+                    PerfTarget::Gpu(idx) => render_gpu_detail(ui, p, snap, *idx),
+                    PerfTarget::Nic(name) => render_nic_detail(ui, p, snap, name),
+                    PerfTarget::DiskIo => render_disk_detail(ui, p, snap),
+                    PerfTarget::PowerThermals => render_power_thermals(ui, p, snap),
+                });
+        });
+    });
+}
+
+fn render_cpu_detail(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    show_all_cores: &mut bool,
+) {
+    p.card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("CPU").size(18.0).strong());
+            ui.label(
+                egui::RichText::new(&snap.hardware.cpu_brand)
+                    .size(12.5)
+                    .color(p.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(show_all_cores, "Per-Core Grid");
+                if snap.hardware.p_core_count > 0 && snap.hardware.e_core_count > 0 {
+                    badge_pill(
+                        ui,
+                        &format!("E-Cores: {}", snap.hardware.e_core_count),
+                        p.e_core,
+                    );
+                    badge_pill(
+                        ui,
+                        &format!("P-Cores: {}", snap.hardware.p_core_count),
+                        p.p_core,
+                    );
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        oscilloscope_single(
+            ui,
+            p,
+            200.0,
+            &snap.cpu_history,
+            p.accent,
+            Some(100.0),
+            |v| format!("{v:.1}%"),
+            "Overall CPU Utilization (120s window)",
+        );
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            stat_box(ui, p, "Utilization", &format!("{:.1}%", snap.cpu_global_pct), p.heat_color(snap.cpu_global_pct));
+            stat_box(
+                ui,
+                p,
+                "Avg Clock",
+                &format!("{:.2} GHz", snap.cpu_freq_mhz as f32 / 1000.0),
+                p.accent,
+            );
+            stat_box(
+                ui,
+                p,
+                "Cores / Threads",
+                &format!(
+                    "{}P / {}L",
+                    snap.hardware.cpu_physical_cores, snap.hardware.cpu_logical_cores
+                ),
+                p.cyan,
+            );
+            stat_box(ui, p, "Processes", &snap.processes.len().to_string(), p.text);
+            stat_box(ui, p, "Up time", &format_uptime(snap.uptime_secs), p.green);
+        });
+
+        if *show_all_cores && !snap.per_core_pct.is_empty() {
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new("Logical Processor Activity (P = Performance, E = Efficiency, C = Standard)")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+            ui.add_space(6.0);
+            let n = snap.per_core_pct.len();
+            let avail_w = ui.available_width();
+            let cols = if n <= 4 {
+                n
+            } else if n <= 8 {
+                4
+            } else if n <= 16 {
+                ((avail_w / 120.0) as usize).clamp(4, 8)
+            } else {
+                ((avail_w / 95.0) as usize).clamp(4, 8)
+            };
+            let gap = 6.0;
+            let tw = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(70.0);
+            let th = if n > 16 { 54.0 } else { 64.0 };
+
+            let mut i = 0;
+            while i < n {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for c in i..(i + cols).min(n) {
+                        let kind = snap
+                            .core_kinds
+                            .get(c)
+                            .copied()
+                            .unwrap_or(CoreKind::Standard);
+                        let pct = snap.per_core_pct[c];
+                        let freq = snap.per_core_freq_mhz.get(c).copied().unwrap_or(0);
+                        let hist = snap
+                            .per_core_history
+                            .get(c)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        core_tile(ui, p, tw, th, c, kind, pct, freq, hist);
+                    }
+                });
+                ui.add_space(gap);
+                i += cols;
+            }
+        }
+    });
+}
+
+fn render_memory_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot) {
+    p.card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Memory").size(18.0).strong());
+            ui.label(
+                egui::RichText::new(format_bytes(snap.ram_total_bytes))
+                    .font(mono(13.0))
+                    .color(p.text_muted),
+            );
+        });
+        ui.add_space(8.0);
+        oscilloscope_single(
+            ui,
+            p,
+            210.0,
+            &snap.ram_history,
+            p.purple,
+            Some(100.0),
+            |v| format!("{v:.1}%"),
+            "Physical RAM Usage (%)",
+        );
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("Memory Composition").size(11.5).color(p.text_muted));
+        segmented_bar(
+            ui,
+            p,
+            24.0,
+            snap.ram_pct / 100.0,
+            with_alpha(p.purple, 195),
+            &format!("In Use: {} ({:.1}%)", format_bytes(snap.ram_used_bytes), snap.ram_pct),
+            &format!("Available: {}", format_bytes(snap.ram_available_bytes)),
+        );
+        if snap.swap_total_bytes > 0 {
+            ui.add_space(6.0);
+            let sfrac = snap.swap_used_bytes as f32 / snap.swap_total_bytes as f32;
+            segmented_bar(
+                ui,
+                p,
+                20.0,
+                sfrac,
+                with_alpha(p.amber, 175),
+                &format!("Swap / Pagefile: {}", format_bytes(snap.swap_used_bytes)),
+                &format!("Total: {}", format_bytes(snap.swap_total_bytes)),
+            );
+        }
+
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new("Top Memory Consumers").strong().size(12.5));
+        ui.add_space(4.0);
+        let mut by_mem = snap.processes.clone();
+        by_mem.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+        let top_m = by_mem.first().map(|x| x.memory_bytes).unwrap_or(1).max(1) as f32;
+        for pr in by_mem.iter().take(10) {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [180.0, 18.0],
+                    egui::Label::new(
+                        egui::RichText::new(format!("{} ({})", pr.name, pr.pid)).size(11.0),
+                    )
+                    .truncate(),
+                );
+                segmented_bar(
+                    ui,
+                    p,
+                    16.0,
+                    pr.memory_bytes as f32 / top_m,
+                    with_alpha(p.purple, 150),
+                    &format_bytes(pr.memory_bytes),
+                    &format!(
+                        "{:.1}%",
+                        pr.memory_bytes as f64 / snap.ram_total_bytes.max(1) as f64 * 100.0
+                    ),
+                );
+            });
+        }
+    });
+}
+
+fn render_gpu_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot, idx: usize) {
+    let Some(g) = snap.gpus.get(idx) else {
+        ui.label("GPU not found.");
+        return;
+    };
+    let hist = snap
+        .gpu_util_history
+        .get(idx)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    p.card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("GPU {}", g.index)).size(18.0).strong());
+            ui.label(egui::RichText::new(&g.name).size(13.0).color(p.text_muted));
+            badge_pill(ui, &g.vendor, p.cyan);
+        });
+        ui.add_space(8.0);
+        oscilloscope_single(
+            ui,
+            p,
+            200.0,
+            hist,
+            p.cyan,
+            Some(100.0),
+            |v| format!("{v:.1}%"),
+            "Peak Engine Utilization (%)",
+        );
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            stat_box(
+                ui,
+                p,
+                "Overall",
+                &g.utilization_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "N/A".into()),
+                p.cyan,
+            );
+            stat_box(
+                ui,
+                p,
+                "3D Engine",
+                &g.engine_3d_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "N/A".into()),
+                p.accent,
+            );
+            stat_box(
+                ui,
+                p,
+                "Copy",
+                &g.engine_copy_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "N/A".into()),
+                p.green,
+            );
+            stat_box(
+                ui,
+                p,
+                "Video",
+                &g.engine_video_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "N/A".into()),
+                p.purple,
+            );
+            stat_box(
+                ui,
+                p,
+                "Compute",
+                &g.engine_compute_pct
+                    .map(|v| format!("{v:.1}%"))
+                    .unwrap_or_else(|| "N/A".into()),
+                p.amber,
+            );
+            stat_box(
+                ui,
+                p,
+                "Temp",
+                &g.temperature_c
+                    .map(|t| format!("{t:.0} °C"))
+                    .unwrap_or_else(|| "No sensor".into()),
+                p.orange,
+            );
+        });
+        ui.add_space(10.0);
+        if g.vram_total_bytes > 0 {
+            let vf = g.vram_used_bytes as f32 / g.vram_total_bytes as f32;
+            ui.label(egui::RichText::new("Dedicated Video Memory (VRAM)").size(11.5).color(p.text_muted));
+            segmented_bar(
+                ui,
+                p,
+                22.0,
+                vf,
+                with_alpha(p.cyan, 185),
+                &format!("Used: {} ({:.1}%)", format_bytes(g.vram_used_bytes), vf * 100.0),
+                &format!("Total: {}", format_bytes(g.vram_total_bytes)),
+            );
+        }
+        if g.shared_total_bytes > 0 {
+            ui.add_space(6.0);
+            let sf = g.shared_used_bytes as f32 / g.shared_total_bytes as f32;
+            ui.label(egui::RichText::new("Shared GPU Memory").size(11.5).color(p.text_muted));
+            segmented_bar(
+                ui,
+                p,
+                18.0,
+                sf,
+                with_alpha(p.accent, 150),
+                &format!("Used: {}", format_bytes(g.shared_used_bytes)),
+                &format!("Total: {}", format_bytes(g.shared_total_bytes)),
+            );
+        }
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!("Adapter LUID / ID: {}", g.luid_key))
+                .font(mono(9.5))
+                .color(p.text_dim),
+        );
+    });
+}
+
+fn render_nic_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot, name: &str) {
+    let Some(nic) = snap.nics.iter().find(|n| n.name == name) else {
+        ui.label("Adapter no longer present.");
+        return;
+    };
+    p.card_frame().show(ui, |ui| {
+        ui.label(egui::RichText::new(&nic.name).size(17.0).strong());
+        ui.label(
+            egui::RichText::new(format!(
+                "MAC: {}   ·   IPs: {}",
+                nic.mac,
+                if nic.ips.is_empty() {
+                    "—".to_string()
+                } else {
+                    nic.ips.join(", ")
+                }
+            ))
+            .font(mono(10.5))
+            .color(p.text_muted),
+        );
+        ui.add_space(8.0);
+        oscilloscope_dual(
+            ui,
+            p,
+            220.0,
+            "↓ Receive",
+            &nic.rx_history,
+            p.green,
+            "↑ Send",
+            &nic.tx_history,
+            p.cyan,
+            |v| format_rate(v as f64),
+        );
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            stat_box(ui, p, "Receive Rate", &format_rate(nic.rx_rate_bps), p.green);
+            stat_box(ui, p, "Send Rate", &format_rate(nic.tx_rate_bps), p.cyan);
+            stat_box(ui, p, "Total Recv", &format_bytes(nic.total_rx_bytes), p.text);
+            stat_box(ui, p, "Total Sent", &format_bytes(nic.total_tx_bytes), p.text);
+            stat_box(
+                ui,
+                p,
+                "Packets (R/T)",
+                &format!("{} / {}", nic.packets_rx, nic.packets_tx),
+                p.text_muted,
+            );
+            stat_box(
+                ui,
+                p,
+                "Errors (R/T)",
+                &format!("{} / {}", nic.errors_rx, nic.errors_tx),
+                if nic.errors_rx + nic.errors_tx > 0 { p.red } else { p.green },
+            );
+        });
+    });
+}
+
+fn render_disk_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot) {
+    p.card_frame().show(ui, |ui| {
+        ui.label(egui::RichText::new("Aggregate Process Disk I/O").size(17.0).strong());
+        ui.add_space(8.0);
+        oscilloscope_dual(
+            ui,
+            p,
+            210.0,
+            "Read",
+            &snap.disk_read_history,
+            p.amber,
+            "Write",
+            &snap.disk_write_history,
+            p.orange,
+            |v| format_rate(v as f64),
+        );
+        ui.add_space(12.0);
+        ui.label(egui::RichText::new("Mounted Volumes").strong().size(13.0));
+        ui.add_space(4.0);
+        for d in &snap.disks {
+            let frac = if d.total_bytes > 0 {
+                d.used_bytes as f32 / d.total_bytes as f32
+            } else {
+                0.0
+            };
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}  {}  ({} · {})",
+                    d.mount_point, d.name, d.kind, d.file_system
+                ))
+                .font(mono(11.0)),
+            );
+            segmented_bar(
+                ui,
+                p,
+                18.0,
+                frac,
+                with_alpha(if frac > 0.9 { p.red } else { p.amber }, 175),
+                &format!("{} used ({:.1}%)", format_bytes(d.used_bytes), frac * 100.0),
+                &format!("{} / {}", format_bytes(d.available_bytes), format_bytes(d.total_bytes)),
+            );
+            ui.add_space(6.0);
+        }
+    });
+}
+
+fn render_power_thermals(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot) {
+    p.card_frame().show(ui, |ui| {
+        ui.label(egui::RichText::new("Power & Thermal Sensors").size(17.0).strong());
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            stat_box(ui, p, "Power State", &snap.power.status_label, p.green);
+            if let Some(pct) = snap.power.battery_percent {
+                stat_box(ui, p, "Battery", &format!("{pct}%"), p.amber);
+            }
+            if let Some(secs) = snap.power.battery_life_secs {
+                stat_box(ui, p, "Est. Remaining", &format_uptime(secs as u64), p.cyan);
+            }
+        });
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new("Hardware Temperature Sensors (unresponsive sensors are labeled honestly, never guessed)")
+                .size(11.5)
+                .color(p.text_muted),
+        );
+        ui.add_space(6.0);
+        if snap.thermals.is_empty() {
+            egui::Frame::none()
+                .fill(p.card_alt)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .rounding(6.0)
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "No OS thermal zones reported. On Windows, motherboard/CPU die sensors require ACPI thermal zone exposure or a signed Ring-0 driver (Linux exposes lm-sensors / hwmon natively). For NVMe drive temperatures, see Storage & SMART.",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                });
+        } else {
+            for t in &snap.thermals {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [220.0, 20.0],
+                        egui::Label::new(egui::RichText::new(&t.label).size(11.5)).truncate(),
+                    );
+                    if let Some(temp) = t.temp_c {
+                        let col = if temp >= 85.0 {
+                            p.red
+                        } else if temp >= 65.0 {
+                            p.amber
+                        } else {
+                            p.green
+                        };
+                        segmented_bar(
+                            ui,
+                            p,
+                            18.0,
+                            (temp / 110.0).clamp(0.0, 1.0),
+                            with_alpha(col, 175),
+                            &format!("{temp:.1} °C"),
+                            &t.critical_c
+                                .map(|c| format!("crit {c:.0} °C"))
+                                .unwrap_or_default(),
+                        );
+                    } else {
+                        badge_pill(ui, "SENSOR N/A", p.text_dim);
+                    }
+                });
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selector_tile(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    width: f32,
+    title: &str,
+    sub: &str,
+    color: Color32,
+    hist: &[f32],
+    max_v: Option<f32>,
+    selected: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    let bg = if selected {
+        p.row_selected
+    } else if resp.hovered() {
+        p.card_hover
+    } else {
+        p.card
+    };
+    painter.rect_filled(rect, Rounding::same(6.0), bg);
+    painter.rect_stroke(
+        rect,
+        Rounding::same(6.0),
+        Stroke::new(if selected { 1.5 } else { 1.0_f32 }, if selected { color } else { p.border }),
+    );
+
+    let spark_r = Rect::from_min_size(rect.min + Vec2::new(7.0, 8.0), Vec2::new(52.0, 38.0));
+    painter.rect_filled(spark_r, Rounding::same(3.0), p.chart_bg);
+    painter.rect_stroke(spark_r, Rounding::same(3.0), Stroke::new(1.0_f32, with_alpha(color, 120)));
+    paint_sparkline(&painter, spark_r.shrink(2.0), hist, color, max_v, p.crt_glow);
+
+    let tx = spark_r.max.x + 8.0;
+    painter.text(
+        Pos2::new(tx, rect.min.y + 11.0),
+        Align2::LEFT_TOP,
+        title,
+        prop(11.5),
+        p.text,
+    );
+    painter.text(
+        Pos2::new(tx, rect.min.y + 28.0),
+        Align2::LEFT_TOP,
+        sub,
+        mono(9.5),
+        p.text_muted,
+    );
+    resp.clicked()
+}
+
+fn stat_box(ui: &mut egui::Ui, p: &ThemePalette, label: &str, val: &str, color: Color32) {
+    egui::Frame::none()
+        .fill(p.card_alt)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(Rounding::same(5.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(label.to_uppercase()).size(9.5).color(p.text_dim));
+            ui.label(egui::RichText::new(val).font(mono(13.5)).color(color));
+        });
+}

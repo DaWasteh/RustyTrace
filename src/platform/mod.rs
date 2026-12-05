@@ -1,0 +1,858 @@
+/// Cross-platform OS abstraction layer (Windows Prio 0, Linux/Ubuntu Prio 1, macOS Prio 4).
+use crate::core::firewall::{FirewallBackendSummary, InstalledRuleHandle};
+use crate::core::rule_engine::AccessRule;
+use crate::types::{Direction, EncryptionType, ProtocolType};
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+
+#[cfg(windows)]
+pub mod windows;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+/// TCP/UDP socket state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SocketState {
+    Established,
+    Listen,
+    SynSent,
+    SynRecv,
+    FinWait1,
+    FinWait2,
+    TimeWait,
+    Close,
+    CloseWait,
+    LastAck,
+    Closing,
+    DeleteTcb,
+    UdpActive,
+    UdpBound,
+    Closed,
+    Unknown,
+}
+
+impl SocketState {
+    pub fn label(self) -> &'static str {
+        match self {
+            SocketState::Established => "ESTABLISHED",
+            SocketState::Listen => "LISTEN",
+            SocketState::SynSent => "SYN_SENT",
+            SocketState::SynRecv => "SYN_RECV",
+            SocketState::FinWait1 => "FIN_WAIT1",
+            SocketState::FinWait2 => "FIN_WAIT2",
+            SocketState::TimeWait => "TIME_WAIT",
+            SocketState::Close => "CLOSE",
+            SocketState::CloseWait => "CLOSE_WAIT",
+            SocketState::LastAck => "LAST_ACK",
+            SocketState::Closing => "CLOSING",
+            SocketState::DeleteTcb => "DELETE_TCB",
+            SocketState::UdpActive => "UDP ACTIVE",
+            SocketState::UdpBound => "UDP LISTEN",
+            SocketState::Closed => "CLOSED",
+            SocketState::Unknown => "UNKNOWN",
+        }
+    }
+
+    pub fn is_listening(self) -> bool {
+        matches!(self, SocketState::Listen | SocketState::UdpBound)
+    }
+
+    pub fn is_active(self) -> bool {
+        !matches!(self, SocketState::Closed | SocketState::DeleteTcb)
+    }
+}
+
+/// Real-time network socket / flow record sampled by OS backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RawConnection {
+    pub key: String,
+    pub pid: u32,
+    pub protocol: ProtocolType,
+    pub ip_version: u8,
+    pub local_ip: String,
+    pub local_port: u16,
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub state: SocketState,
+    pub direction: Direction,
+    /// Cumulative sent bytes for this connection/tuple (`None` if OS cannot report without elevation)
+    pub bytes_sent: u64,
+    /// Cumulative received bytes for this connection/tuple
+    pub bytes_recv: u64,
+    /// Smoothed round-trip time in milliseconds, when reported by TCP EStats / tcp_info
+    pub rtt_ms: Option<f32>,
+    /// True if byte counters come from kernel telemetry (ETW / EStats / tcp_info / nettop)
+    pub has_byte_telemetry: bool,
+    /// Last activity epoch ms (for ETW/UDP short-lived connections)
+    pub last_seen_ms: u64,
+}
+
+/// Enriched live connection displayed across Dashboard, Graph, Connections, and Process Inspector.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveConnection {
+    pub key: String,
+    pub pid: u32,
+    pub process_name: String,
+    pub process_path: String,
+    pub protocol: ProtocolType,
+    pub ip_version: u8,
+    pub local_ip: String,
+    pub local_port: u16,
+    pub remote_ip: String,
+    pub remote_port: u16,
+    pub remote_domain: Option<String>,
+    pub provider: String,
+    pub is_local: bool,
+    pub state: SocketState,
+    pub direction: Direction,
+    pub bytes_sent: u64,
+    pub bytes_recv: u64,
+    pub tx_rate_bps: f64,
+    pub rx_rate_bps: f64,
+    pub rtt_ms: Option<f32>,
+    pub encryption: EncryptionType,
+    pub has_byte_telemetry: bool,
+    pub matched_rule_id: Option<u32>,
+    pub matched_rule_action: Option<crate::types::RuleAction>,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+    pub active: bool,
+}
+
+/// CPU logical core class (P-Core vs E-Core for hybrid CPUs — TMOG signature!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CoreKind {
+    Performance,
+    Efficiency,
+    Standard,
+}
+
+impl CoreKind {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            CoreKind::Performance => "P",
+            CoreKind::Efficiency => "E",
+            CoreKind::Standard => "C",
+        }
+    }
+}
+
+/// Per-GPU real-time metric (multi-GPU first-class!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuMetric {
+    pub id: String,
+    pub index: usize,
+    pub name: String,
+    pub vendor: String,
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    pub shared_used_bytes: u64,
+    pub shared_total_bytes: u64,
+    /// Utilization percentages (`None` when OS sensor unavailable — never fabricated!)
+    pub utilization_pct: Option<f32>,
+    pub engine_3d_pct: Option<f32>,
+    pub engine_copy_pct: Option<f32>,
+    pub engine_video_pct: Option<f32>,
+    pub engine_compute_pct: Option<f32>,
+    pub temperature_c: Option<f32>,
+    pub luid_key: String,
+}
+
+/// OS background service entry (Windows SCM / Linux systemd / macOS launchctl).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceEntry {
+    pub name: String,
+    pub display_name: String,
+    pub status: String,
+    pub running: bool,
+    pub startup_type: String,
+    pub pid: Option<u32>,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+/// Startup application entry (Registry Run / Startup folder / XDG autostart / LaunchAgents).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartupEntry {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub location: String,
+    pub scope: String,
+    pub enabled: bool,
+    pub can_toggle: bool,
+}
+
+/// Installed application / package entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledApp {
+    pub name: String,
+    pub version: String,
+    pub publisher: String,
+    pub install_date: String,
+    pub size_kb: Option<u64>,
+    pub install_location: String,
+}
+
+/// Active user session entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSession {
+    pub username: String,
+    pub domain: String,
+    pub session_id: u32,
+    pub session_name: String,
+    pub state: String,
+}
+
+/// Physical storage drive & SMART health info.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriveSmartInfo {
+    pub device_id: String,
+    pub model: String,
+    pub serial: String,
+    pub interface_type: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+    pub health_status: String,
+    pub temperature_c: Option<f32>,
+    pub wear_pct: Option<u8>,
+    pub power_on_hours: Option<u64>,
+    pub read_errors: Option<u64>,
+    pub write_errors: Option<u64>,
+    pub smart_note: String,
+}
+
+/// Thermal sensor reading.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermalSensor {
+    pub label: String,
+    pub temp_c: Option<f32>,
+    pub critical_c: Option<f32>,
+    pub source: String,
+}
+
+/// AC / Battery power status.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PowerStatus {
+    pub has_battery: bool,
+    pub on_ac_power: Option<bool>,
+    pub battery_percent: Option<u8>,
+    pub battery_life_secs: Option<u32>,
+    pub status_label: String,
+}
+
+/// Static hardware & OS properties (System Info page).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HardwareInfo {
+    pub os_name: String,
+    pub os_version: String,
+    pub kernel_version: String,
+    pub hostname: String,
+    pub architecture: String,
+    pub cpu_brand: String,
+    pub cpu_physical_cores: usize,
+    pub cpu_logical_cores: usize,
+    pub p_core_count: usize,
+    pub e_core_count: usize,
+    pub total_memory_bytes: u64,
+    pub total_swap_bytes: u64,
+    pub motherboard: String,
+    pub bios: String,
+    pub network_telemetry_mode: String,
+    pub firewall_backend: String,
+}
+
+/// Process priority classes cross-platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessPriority {
+    Idle,
+    BelowNormal,
+    Normal,
+    AboveNormal,
+    High,
+}
+
+impl ProcessPriority {
+    pub const ALL: &'static [ProcessPriority] = &[
+        ProcessPriority::Idle,
+        ProcessPriority::BelowNormal,
+        ProcessPriority::Normal,
+        ProcessPriority::AboveNormal,
+        ProcessPriority::High,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ProcessPriority::Idle => "Idle",
+            ProcessPriority::BelowNormal => "Below Normal",
+            ProcessPriority::Normal => "Normal",
+            ProcessPriority::AboveNormal => "Above Normal",
+            ProcessPriority::High => "High",
+        }
+    }
+}
+
+/// Trait implemented by each OS firewall driver.
+pub trait FirewallDriver: Send {
+    fn initialize(&mut self) -> Result<String, String>;
+    fn summary(&self) -> FirewallBackendSummary;
+    fn apply_rule(
+        &mut self,
+        rule: &AccessRule,
+        extra_domain_ips: &[IpAddr],
+    ) -> Result<InstalledRuleHandle, String>;
+    fn remove_rule(&mut self, rule_id: u32, handle: &InstalledRuleHandle) -> Result<(), String>;
+    fn purge_all_rustytrace_filters(&mut self) -> Result<usize, String>;
+    fn count_installed_filters(&self) -> Result<usize, String>;
+    fn kill_matching_connections(&self, rule: &AccessRule) -> usize;
+    fn kill_single_tcp(
+        &self,
+        local_ip: &str,
+        local_port: u16,
+        remote_ip: &str,
+        remote_port: u16,
+    ) -> Result<(), String>;
+}
+
+/// Trait implemented by each OS network connection monitor.
+pub trait NetMonitorDriver: Send {
+    fn mode_label(&self) -> String;
+    fn poll_connections(&mut self) -> Vec<RawConnection>;
+    fn etw_events_captured(&self) -> u64 {
+        0
+    }
+}
+
+/// Create the platform firewall driver.
+pub fn create_firewall_driver() -> Box<dyn FirewallDriver> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::wfp_firewall::WindowsWfpFirewall::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::firewall::LinuxNftFirewall::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::firewall::MacOsPfFirewall::new())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Box::new(UnsupportedFirewall)
+    }
+}
+
+/// Create the platform network connection monitor driver.
+pub fn create_net_monitor() -> Box<dyn NetMonitorDriver> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::net_monitor::WindowsNetMonitor::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::net_monitor::LinuxNetMonitor::new())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::net_monitor::MacOsNetMonitor::new())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Box::new(UnsupportedNetMonitor)
+    }
+}
+
+/// Detect per-logical-core topology (P-core vs E-core).
+pub fn detect_core_topology(logical_count: usize) -> Vec<CoreKind> {
+    #[cfg(windows)]
+    {
+        windows::system_info::detect_core_topology(logical_count)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::detect_core_topology(logical_count)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::detect_core_topology(logical_count)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        vec![CoreKind::Standard; logical_count]
+    }
+}
+
+/// Sample all GPUs (multi-GPU aware).
+pub fn sample_gpus() -> Vec<GpuMetric> {
+    #[cfg(windows)]
+    {
+        windows::system_info::sample_gpus()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::sample_gpus()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::sample_gpus()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Sample AC / Battery power status.
+pub fn sample_power_status() -> PowerStatus {
+    #[cfg(windows)]
+    {
+        windows::system_info::sample_power_status()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::sample_power_status()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::sample_power_status()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        PowerStatus {
+            status_label: "Unavailable".to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Read motherboard & BIOS strings if available.
+pub fn read_board_bios() -> (String, String) {
+    #[cfg(windows)]
+    {
+        windows::system_info::read_board_bios()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::read_board_bios()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::read_board_bios()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        ("Unavailable".to_string(), "Unavailable".to_string())
+    }
+}
+
+/// Enumerate OS services.
+pub fn list_services() -> Vec<ServiceEntry> {
+    #[cfg(windows)]
+    {
+        windows::system_info::list_services()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::list_services()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::list_services()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Start / Stop / Restart an OS service.
+pub fn control_service(name: &str, action: ServiceAction) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        windows::system_info::control_service(name, action)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::control_service(name, action)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::control_service(name, action)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (name, action);
+        Err("Unsupported OS".to_string())
+    }
+}
+
+/// Enumerate startup applications.
+pub fn list_startup_apps() -> Vec<StartupEntry> {
+    #[cfg(windows)]
+    {
+        windows::system_info::list_startup_apps()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::list_startup_apps()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::list_startup_apps()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Enable / disable a startup entry non-destructively.
+pub fn toggle_startup_app(entry: &StartupEntry, enable: bool) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        windows::system_info::toggle_startup_app(entry, enable)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::toggle_startup_app(entry, enable)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::toggle_startup_app(entry, enable)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (entry, enable);
+        Err("Unsupported OS".to_string())
+    }
+}
+
+/// Enumerate installed applications / packages.
+pub fn list_installed_apps() -> Vec<InstalledApp> {
+    #[cfg(windows)]
+    {
+        windows::system_info::list_installed_apps()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::list_installed_apps()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::list_installed_apps()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Enumerate active user sessions.
+pub fn list_user_sessions() -> Vec<UserSession> {
+    #[cfg(windows)]
+    {
+        windows::system_info::list_user_sessions()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::list_user_sessions()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::list_user_sessions()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Enumerate physical drives & SMART / NVMe health telemetry.
+pub fn list_drive_smart() -> Vec<DriveSmartInfo> {
+    #[cfg(windows)]
+    {
+        windows::system_info::list_drive_smart()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::list_drive_smart()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::list_drive_smart()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Terminate or force-kill a process.
+pub fn terminate_process(pid: u32, force: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::system_info::terminate_process(pid, force)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::terminate_process(pid, force)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::terminate_process(pid, force)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, force);
+        Err("Unsupported OS".to_string())
+    }
+}
+
+/// Suspend or resume a running process.
+pub fn set_process_suspended(pid: u32, suspend: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::system_info::set_process_suspended(pid, suspend)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::set_process_suspended(pid, suspend)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::set_process_suspended(pid, suspend)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, suspend);
+        Err("Unsupported OS".to_string())
+    }
+}
+
+/// Change a process scheduling priority.
+pub fn set_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::system_info::set_process_priority(pid, priority)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::set_process_priority(pid, priority)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::set_process_priority(pid, priority)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, priority);
+        Err("Unsupported OS".to_string())
+    }
+}
+
+/// Read current process priority label if accessible.
+pub fn get_process_priority(pid: u32) -> Option<ProcessPriority> {
+    #[cfg(windows)]
+    {
+        windows::system_info::get_process_priority(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::get_process_priority(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_info::get_process_priority(pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Open the containing folder in the native file manager.
+pub fn open_file_location(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("Empty executable path".to_string());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{path}"))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::path::Path::new(path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(path));
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", path])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Err("Unsupported OS".to_string())
+    }
+}
+
+/// Native file picker for selecting an executable path (returns `None` on cancel).
+pub fn pick_executable_file() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use ::windows::core::{PCWSTR, PWSTR};
+        use ::windows::Win32::UI::Controls::Dialogs::{
+            GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+        let mut buf = [0u16; 1024];
+        let filter: Vec<u16> = "Executables (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title: Vec<u16> = "Select executable\0".encode_utf16().collect();
+        let mut ofn = OPENFILENAMEW::default();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.lpstrFilter = PCWSTR(filter.as_ptr());
+        ofn.lpstrFile = PWSTR(buf.as_mut_ptr());
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = PCWSTR(title.as_ptr());
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        if unsafe { GetOpenFileNameW(&mut ofn).as_bool() } {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
+        } else {
+            None
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("zenity")
+            .args(["--file-selection", "--title=Select executable"])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args(["-e", "POSIX path of (choose file with prompt \"Select executable\")"])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Heuristic port-based encryption inference when payload is unavailable.
+pub fn infer_encryption_from_port(remote_port: u16, local_port: u16, proto: ProtocolType) -> EncryptionType {
+    let p = remote_port.min(local_port);
+    match (proto, p) {
+        (ProtocolType::Tcp, 443 | 8443 | 993 | 995 | 465 | 853 | 636 | 990) => EncryptionType::Tls,
+        (ProtocolType::Tcp, 22) => EncryptionType::Ssh,
+        (ProtocolType::Udp, 443) => EncryptionType::Tls13, // QUIC / HTTP3
+        (ProtocolType::Udp, 51820) => EncryptionType::Wireguard,
+        (ProtocolType::Udp | ProtocolType::Tcp, 1194) => EncryptionType::Openvpn,
+        (ProtocolType::Udp, 500 | 4500) => EncryptionType::Ipsec,
+        (ProtocolType::Tcp, 80 | 8080 | 21 | 23 | 25 | 110 | 143) => EncryptionType::None,
+        (ProtocolType::Udp, 53 | 67 | 68 | 123 | 1900 | 5353) => EncryptionType::None,
+        _ => EncryptionType::Unknown,
+    }
+}
+
+/// Infer connection direction heuristically from local vs remote port.
+pub fn infer_direction(local_port: u16, remote_port: u16) -> Direction {
+    if remote_port == 0 {
+        return Direction::Inbound;
+    }
+    if local_port >= 49152 && remote_port < 49152 {
+        Direction::Outbound
+    } else if local_port < 1024 && remote_port >= 1024 {
+        Direction::Inbound
+    } else if remote_port <= 1024 || matches!(remote_port, 3000..=3999 | 5000..=5999 | 8000..=8999 | 27015..=27050) {
+        Direction::Outbound
+    } else {
+        Direction::Outbound
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+struct UnsupportedFirewall;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+impl FirewallDriver for UnsupportedFirewall {
+    fn initialize(&mut self) -> Result<String, String> {
+        Ok("Firewall backend unsupported on this OS".to_string())
+    }
+    fn summary(&self) -> FirewallBackendSummary {
+        FirewallBackendSummary {
+            backend_name: "Unsupported".to_string(),
+            status_detail: "Unsupported OS".to_string(),
+            ..Default::default()
+        }
+    }
+    fn apply_rule(&mut self, _: &AccessRule, _: &[IpAddr]) -> Result<InstalledRuleHandle, String> {
+        Err("Unsupported OS".to_string())
+    }
+    fn remove_rule(&mut self, _: u32, _: &InstalledRuleHandle) -> Result<(), String> {
+        Ok(())
+    }
+    fn purge_all_rustytrace_filters(&mut self) -> Result<usize, String> {
+        Ok(0)
+    }
+    fn count_installed_filters(&self) -> Result<usize, String> {
+        Ok(0)
+    }
+    fn kill_matching_connections(&self, _: &AccessRule) -> usize {
+        0
+    }
+    fn kill_single_tcp(&self, _: &str, _: u16, _: &str, _: u16) -> Result<(), String> {
+        Err("Unsupported OS".to_string())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+struct UnsupportedNetMonitor;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+impl NetMonitorDriver for UnsupportedNetMonitor {
+    fn mode_label(&self) -> String {
+        "Unsupported".to_string()
+    }
+    fn poll_connections(&mut self) -> Vec<RawConnection> {
+        Vec::new()
+    }
+}

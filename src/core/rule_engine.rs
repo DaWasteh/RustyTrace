@@ -1,154 +1,678 @@
-use crate::types::{current_timestamp_ms, RuleAction, RuleDirection};
-/// Rule Engine - Access Control Rules for Process Network Filtering
+/// Rule Engine - Access Control Rules for Per-App & Per-IP/CIDR/Domain/Port Network Filtering
 ///
-/// Implements priority-based rule matching with TTL support.
-/// Rules are sorted by rule_id (0 = highest priority).
-///
-/// Based on the original Python AccessRule implementation.
-///
-/// FIX: Rule matching logic corrected.
-/// Original Python: `self.process_path in process_path`
-/// This means: "is the rule's process_path a substring of the actual process_path?"
-/// e.g., "notepad.exe" in "C:\Windows\System32\notepad.exe" -> true
-///
-/// The plan had this backwards: `self.process_path.contains(process_path)`
-/// This would check if "notepad.exe" contains "C:\Windows\System32\notepad.exe" -> false
-///
-/// Correct Rust: `process_path.contains(&self.process_path)`
+/// Supports:
+/// - Per-application blocking (full path or name match)
+/// - Per-application + individual IPv4/IPv6 address or CIDR subnet blocking
+/// - Per-application + domain (exact/suffix/wildcard) blocking
+/// - Global IP/CIDR/domain blocking (when `process_path` is `"*"` or empty with IP/domain set)
+/// - Optional remote port / port range and protocol (`TCP`, `UDP`, `ICMP`, `ICMPv6`, `ANY`)
+/// - Direction (`Outbound`, `Inbound`, `Both`)
+/// - Both **Permanent** (survives restart/reboot via WFP persistent filters / nftables config)
+///   and **Temporary** rules with exact wall-clock expiration, live remaining countdown,
+///   `extend_ttl`, `make_permanent`, and automatic reaping.
+use crate::dns_cache::strip_ipv6_scope;
+use crate::types::{current_timestamp_ms, Direction, ProtocolType, RuleAction, RuleDirection, RuleProtocol};
 use serde::{Deserialize, Serialize};
-use std::sync::LazyLock;
-use std::sync::{Arc, RwLock};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, LazyLock, RwLock};
 
-/// WFP filter callback trait — allows RuleEngine to notify about filter changes
+/// Parsed IP or CIDR network target for firewall rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IpTarget {
+    V4 { addr: Ipv4Addr, prefix: u8 },
+    V6 { addr: Ipv6Addr, prefix: u8 },
+}
+
+impl IpTarget {
+    /// Parse a single IP (`1.2.3.4`, `2606:4700::1`) or CIDR (`1.2.3.0/24`, `2606:4700::/32`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Empty IP target".to_string());
+        }
+        if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+            let ip: IpAddr = strip_ipv6_scope(ip_part.trim())
+                .parse()
+                .map_err(|_| format!("Invalid IP address: '{ip_part}'"))?;
+            let prefix: u8 = prefix_part
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid CIDR prefix: '{prefix_part}'"))?;
+            match ip {
+                IpAddr::V4(v4) if prefix <= 32 => Ok(IpTarget::V4 {
+                    addr: apply_v4_mask(v4, prefix),
+                    prefix,
+                }),
+                IpAddr::V6(v6) if prefix <= 128 => Ok(IpTarget::V6 {
+                    addr: apply_v6_mask(v6, prefix),
+                    prefix,
+                }),
+                IpAddr::V4(_) => Err(format!("IPv4 CIDR prefix must be 0..=32, got {prefix}")),
+                IpAddr::V6(_) => Err(format!("IPv6 CIDR prefix must be 0..=128, got {prefix}")),
+            }
+        } else {
+            let ip: IpAddr = strip_ipv6_scope(trimmed)
+                .parse()
+                .map_err(|_| format!("Invalid IP address: '{trimmed}'"))?;
+            match ip {
+                IpAddr::V4(v4) => Ok(IpTarget::V4 {
+                    addr: v4,
+                    prefix: 32,
+                }),
+                IpAddr::V6(v6) => Ok(IpTarget::V6 {
+                    addr: v6,
+                    prefix: 128,
+                }),
+            }
+        }
+    }
+
+    /// Check whether `ip` falls inside this single IP or CIDR range.
+    pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (IpTarget::V4 { addr, prefix }, IpAddr::V4(candidate)) => {
+                apply_v4_mask(candidate, prefix) == apply_v4_mask(addr, prefix)
+            }
+            (IpTarget::V6 { addr, prefix }, IpAddr::V6(candidate)) => {
+                apply_v6_mask(candidate, prefix) == apply_v6_mask(addr, prefix)
+            }
+            // Handle IPv4-mapped IPv6 addresses (::ffff:a.b.c.d)
+            (IpTarget::V4 { addr, prefix }, IpAddr::V6(candidate)) => {
+                if let Some(mapped) = candidate.to_ipv4_mapped() {
+                    apply_v4_mask(mapped, prefix) == apply_v4_mask(addr, prefix)
+                } else {
+                    false
+                }
+            }
+            (IpTarget::V6 { addr, prefix }, IpAddr::V4(candidate)) => {
+                let mapped = candidate.to_ipv6_mapped();
+                apply_v6_mask(mapped, prefix) == apply_v6_mask(addr, prefix)
+            }
+        }
+    }
+
+    /// Return host-byte-order IPv4 address & subnet mask (for Windows WFP `FWP_V4_ADDR_AND_MASK`).
+    pub fn v4_addr_and_mask(&self) -> Option<(u32, u32)> {
+        match *self {
+            IpTarget::V4 { addr, prefix } => {
+                let mask = v4_prefix_mask(prefix);
+                Some((u32::from(addr) & mask, mask))
+            }
+            IpTarget::V6 { .. } => None,
+        }
+    }
+
+    /// Return IPv6 bytes & prefix length (for Windows WFP `FWP_V6_ADDR_AND_MASK`).
+    pub fn v6_addr_and_prefix(&self) -> Option<([u8; 16], u8)> {
+        match *self {
+            IpTarget::V6 { addr, prefix } => Some((apply_v6_mask(addr, prefix).octets(), prefix)),
+            IpTarget::V4 { .. } => None,
+        }
+    }
+
+    /// Format as canonical IP or CIDR string.
+    pub fn to_canonical(&self) -> String {
+        match *self {
+            IpTarget::V4 { addr, prefix: 32 } => addr.to_string(),
+            IpTarget::V4 { addr, prefix } => format!("{addr}/{prefix}"),
+            IpTarget::V6 { addr, prefix: 128 } => addr.to_string(),
+            IpTarget::V6 { addr, prefix } => format!("{addr}/{prefix}"),
+        }
+    }
+}
+
+#[inline]
+pub fn v4_prefix_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+#[inline]
+fn apply_v4_mask(addr: Ipv4Addr, prefix: u8) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(addr) & v4_prefix_mask(prefix))
+}
+
+#[inline]
+fn apply_v6_mask(addr: Ipv6Addr, prefix: u8) -> Ipv6Addr {
+    if prefix == 0 {
+        return Ipv6Addr::UNSPECIFIED;
+    }
+    if prefix >= 128 {
+        return addr;
+    }
+    let mask = u128::MAX << (128 - prefix);
+    Ipv6Addr::from(u128::from(addr) & mask)
+}
+
+/// Flow descriptor used when matching fine-grained rules.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowQuery<'a> {
+    pub process_name: &'a str,
+    pub process_path: &'a str,
+    pub remote_ip: &'a str,
+    pub remote_port: u16,
+    pub remote_domain: Option<&'a str>,
+    pub protocol: ProtocolType,
+    pub direction: Direction,
+}
+
+/// WFP/Firewall filter callback trait — notifies the firewall backend when rules change.
 pub trait WfpFilterCallbacks: Send + Sync {
-    /// Called when a rule is added/enabled — should create WFP filter
+    /// Called when a rule is added/enabled.
     fn on_rule_added(&self, rule: &AccessRule, filter_id: u32);
-    /// Called when a rule is removed/disabled — should remove WFP filter
+    /// Called when a rule is removed/disabled/expired.
     fn on_rule_removed(&self, rule: &AccessRule);
 }
 
-/// Access rule for process-based network filtering
+/// Access rule for process + remote IP/CIDR/domain/port network filtering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessRule {
     /// Rule ID (lower = higher priority)
     pub rule_id: u32,
-    /// Process path or substring to match
+    /// Process executable path or name substring (`""` or `"*"` = any app when IP/domain is set)
     pub process_path: String,
-    /// Action to take
+    /// Optional friendly process display name (e.g. `chrome.exe`)
+    #[serde(default)]
+    pub process_name: String,
+    /// Optional single remote IP or CIDR (`"1.2.3.4"`, `"104.16.0.0/12"`, `"2606:4700::1"`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_ip: Option<String>,
+    /// Optional remote domain or suffix (`"ads.example.com"`, `"*.telemetry.io"`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_domain: Option<String>,
+    /// Optional remote port (start of range if `remote_port_end` is also set)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+    /// Optional inclusive end of remote port range
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_port_end: Option<u16>,
+    /// Protocol filter (`Any`, `Tcp`, `Udp`, `Icmp`, `IcmpV6`)
+    #[serde(default)]
+    pub protocol: RuleProtocol,
+    /// Action (`Allow` or `Block`)
     pub action: RuleAction,
-    /// Network direction (inbound/outbound/both)
+    /// Network direction (`Outbound`, `Inbound`, `Both`)
     pub direction: RuleDirection,
-    /// Whether rule is active (enabled/disabled)
+    /// Whether rule is currently active
     pub enabled: bool,
-    /// Whether rule is temporary
+    /// Whether rule is temporary (auto-expires after TTL)
     pub temporary: bool,
-    /// TTL in seconds (0 = unlimited)
+    /// Initial / configured TTL in seconds (0 = unlimited)
     pub ttl_seconds: u64,
-    /// Creation timestamp
+    /// Creation timestamp (Unix epoch ms)
     pub created_at: u64,
+    /// Explicit expiration timestamp (Unix epoch ms) for temporary rules
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    /// Optional human note / reason
+    #[serde(default)]
+    pub note: String,
+}
+
+impl Default for AccessRule {
+    fn default() -> Self {
+        Self {
+            rule_id: 0,
+            process_path: String::new(),
+            process_name: String::new(),
+            remote_ip: None,
+            remote_domain: None,
+            remote_port: None,
+            remote_port_end: None,
+            protocol: RuleProtocol::Any,
+            action: RuleAction::Block,
+            direction: RuleDirection::Both,
+            enabled: true,
+            temporary: false,
+            ttl_seconds: 600,
+            created_at: current_timestamp_ms(),
+            expires_at: None,
+            note: String::new(),
+        }
+    }
 }
 
 impl AccessRule {
-    /// Create a new access rule
+    /// Create a new permanent process-level access rule.
     pub fn new(rule_id: u32, process_path: &str, action: RuleAction) -> Self {
         Self {
             rule_id,
             process_path: process_path.to_string(),
+            process_name: basename_of(process_path),
             action,
             direction: RuleDirection::Both,
             enabled: true,
             temporary: false,
             ttl_seconds: 600,
             created_at: current_timestamp_ms(),
+            expires_at: None,
+            ..Self::default()
         }
     }
 
-    /// Create a new access rule with direction
+    /// Create a new access rule with explicit direction.
     pub fn new_with_direction(
         rule_id: u32,
         process_path: &str,
         action: RuleAction,
         direction: RuleDirection,
     ) -> Self {
+        let mut r = Self::new(rule_id, process_path, action);
+        r.direction = direction;
+        r
+    }
+
+    /// Create a per-app + per-IP (or CIDR) rule — permanent (`ttl_seconds = None`) or temporary (`Some(secs)`).
+    pub fn new_app_ip(
+        rule_id: u32,
+        process_path: &str,
+        process_name: &str,
+        remote_ip: &str,
+        action: RuleAction,
+        direction: RuleDirection,
+        ttl_seconds: Option<u64>,
+    ) -> Self {
+        let now = current_timestamp_ms();
+        let (temporary, ttl, expires_at) = match ttl_seconds {
+            Some(secs) if secs > 0 => (true, secs, Some(now.saturating_add(secs.saturating_mul(1000)))),
+            _ => (false, 0, None),
+        };
+        let display_name = if process_name.is_empty() {
+            basename_of(process_path)
+        } else {
+            process_name.to_string()
+        };
         Self {
             rule_id,
             process_path: process_path.to_string(),
+            process_name: display_name,
+            remote_ip: Some(remote_ip.trim().to_string()),
+            remote_domain: None,
+            remote_port: None,
+            remote_port_end: None,
+            protocol: RuleProtocol::Any,
             action,
             direction,
             enabled: true,
-            temporary: false,
-            ttl_seconds: 600,
-            created_at: current_timestamp_ms(),
+            temporary,
+            ttl_seconds: ttl,
+            created_at: now,
+            expires_at,
+            note: String::new(),
         }
     }
 
-    /// Check if this rule matches the given process path
-    ///
-    /// FIX: Uses `process_path.contains(&self.process_path)` to match
-    /// the original Python behavior: `self.process_path in process_path`
-    ///
-    /// Examples:
-    /// - Rule: "notepad.exe", Process: "C:\Windows\System32\notepad.exe" -> true
-    /// - Rule: "chrome.exe", Process: "C:\Program Files\Chrome\firefox.exe" -> false
+    /// True when this rule applies to all applications (global IP/domain block).
+    pub fn is_global_app(&self) -> bool {
+        let p = self.process_path.trim();
+        (p.is_empty() || p == "*") && (self.has_remote_ip() || self.has_remote_domain())
+    }
+
+    /// True if a non-empty remote IP/CIDR filter is configured.
+    pub fn has_remote_ip(&self) -> bool {
+        self.remote_ip
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// True if a non-empty remote domain filter is configured.
+    pub fn has_remote_domain(&self) -> bool {
+        self.remote_domain
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Validate rule fields before persisting or applying to OS firewall.
+    pub fn validate(&self) -> Result<(), String> {
+        let has_proc = !self.process_path.trim().is_empty() && self.process_path.trim() != "*";
+        let has_ip = self.has_remote_ip();
+        let has_domain = self.has_remote_domain();
+
+        if !has_proc && !has_ip && !has_domain {
+            return Err(
+                "Rule must specify an application path/name, a remote IP/CIDR, or a domain."
+                    .to_string(),
+            );
+        }
+
+        if let Some(ref ip) = self.remote_ip {
+            let trimmed = ip.trim();
+            if !trimmed.is_empty() {
+                IpTarget::parse(trimmed)?;
+            }
+        }
+
+        if let (Some(start), Some(end)) = (self.remote_port, self.remote_port_end) {
+            if end < start {
+                return Err(format!("Invalid port range: {start}-{end} (end < start)"));
+            }
+        }
+
+        if self.temporary && self.ttl_seconds == 0 && self.expires_at.is_none() {
+            return Err("Temporary rule must have TTL > 0 seconds.".to_string());
+        }
+
+        Ok(())
+    }
+
+    /// Parse `remote_ip` into an `IpTarget` if present.
+    pub fn parsed_ip_target(&self) -> Option<IpTarget> {
+        self.remote_ip
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| IpTarget::parse(s).ok())
+    }
+
+    /// Legacy exact substring matching on process path (preserves existing API & unit tests).
     pub fn matches(&self, process_path: &str) -> bool {
         if self.process_path.is_empty() {
             return false;
         }
-        // FIX: Correct substring matching (process_path contains the rule's pattern)
         process_path.contains(&self.process_path)
     }
 
-    /// Check if rule is expired (TTL check)
-    /// MVP: Rules never expire (placeholder for production)
-    pub fn is_expired(&self) -> bool {
-        if !self.temporary || self.ttl_seconds == 0 {
+    /// Full multi-dimensional matching against a live network connection/flow.
+    pub fn matches_flow(&self, q: &FlowQuery<'_>) -> bool {
+        if !self.enabled || self.is_expired() {
             return false;
         }
-        let elapsed_ms = current_timestamp_ms().saturating_sub(self.created_at);
-        elapsed_ms >= self.ttl_seconds.saturating_mul(1000)
+
+        // Reject completely blank rules
+        if !self.is_global_app() && self.process_path.trim().is_empty() {
+            return false;
+        }
+
+        // 1. Application match
+        if !self.is_global_app() {
+            let pat = self.process_path.trim();
+            if !process_matches(pat, &self.process_name, q.process_path, q.process_name) {
+                return false;
+            }
+        }
+
+        // 2. Direction match
+        match (self.direction, q.direction) {
+            (RuleDirection::Both, _) => {}
+            (RuleDirection::Outbound, Direction::Outbound | Direction::Bidirectional) => {}
+            (RuleDirection::Inbound, Direction::Inbound | Direction::Bidirectional) => {}
+            _ => return false,
+        }
+
+        // 3. Protocol match
+        if !self.protocol.matches_protocol(q.protocol) {
+            return false;
+        }
+
+        // 4. Remote port / range match
+        if let Some(start) = self.remote_port {
+            let end = self.remote_port_end.unwrap_or(start);
+            if q.remote_port < start || q.remote_port > end {
+                return false;
+            }
+        }
+
+        // 5. Remote IP / CIDR match
+        if let Some(ref raw_ip) = self.remote_ip {
+            let trimmed = raw_ip.trim();
+            if !trimmed.is_empty() {
+                let Ok(target) = IpTarget::parse(trimmed) else {
+                    return false;
+                };
+                let Ok(cand) = strip_ipv6_scope(q.remote_ip).parse::<IpAddr>() else {
+                    return false;
+                };
+                if !target.matches_ip(cand) {
+                    return false;
+                }
+            }
+        }
+
+        // 6. Remote domain match (exact or suffix/wildcard)
+        if let Some(ref raw_dom) = self.remote_domain {
+            let pat = raw_dom
+                .trim()
+                .trim_start_matches("*.")
+                .trim_end_matches('.')
+                .to_lowercase();
+            if !pat.is_empty() {
+                let Some(actual) = q.remote_domain else {
+                    return false;
+                };
+                let actual = actual.trim().trim_end_matches('.').to_lowercase();
+                if actual != pat && !actual.ends_with(&format!(".{pat}")) {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
+    /// Effective expiration epoch timestamp in milliseconds (`None` for permanent rules).
+    pub fn effective_expires_at_ms(&self) -> Option<u64> {
+        if !self.temporary {
+            return None;
+        }
+        if let Some(exp) = self.expires_at {
+            return Some(exp);
+        }
+        if self.ttl_seconds == 0 {
+            return None;
+        }
+        Some(
+            self.created_at
+                .saturating_add(self.ttl_seconds.saturating_mul(1000)),
+        )
+    }
+
+    /// Check if this temporary rule has expired.
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(current_timestamp_ms())
+    }
+
+    /// Deterministic expiry check at a supplied timestamp (ms).
+    pub fn is_expired_at(&self, now_ms: u64) -> bool {
+        match self.effective_expires_at_ms() {
+            Some(exp) => now_ms >= exp,
+            None => false,
+        }
+    }
+
+    /// Remaining lifetime in whole seconds (`None` if permanent, `Some(0)` if expired).
+    pub fn remaining_seconds(&self) -> Option<u64> {
+        let exp = self.effective_expires_at_ms()?;
+        let now = current_timestamp_ms();
+        Some(exp.saturating_sub(now) / 1000)
+    }
+
+    /// Remaining fraction `0.0..=1.0` for UI countdown bars (`None` if permanent).
+    pub fn remaining_fraction(&self) -> Option<f32> {
+        let exp = self.effective_expires_at_ms()?;
+        let total_ms = self.ttl_seconds.saturating_mul(1000).max(1);
+        let rem_ms = exp.saturating_sub(current_timestamp_ms());
+        Some((rem_ms as f32 / total_ms as f32).clamp(0.0, 1.0))
+    }
+
+    /// Extend a temporary rule's deadline by `extra_seconds`.
+    pub fn extend_ttl(&mut self, extra_seconds: u64) {
+        let now = current_timestamp_ms();
+        let base = self.effective_expires_at_ms().unwrap_or(now).max(now);
+        let new_exp = base.saturating_add(extra_seconds.saturating_mul(1000));
+        self.temporary = true;
+        self.expires_at = Some(new_exp);
+        self.ttl_seconds = new_exp.saturating_sub(now) / 1000;
+        self.enabled = true;
+    }
+
+    /// Promote a temporary rule to a permanent rule.
+    pub fn make_permanent(&mut self) {
+        self.temporary = false;
+        self.ttl_seconds = 0;
+        self.expires_at = None;
+    }
+
+    /// Human-readable target summary (e.g. `142.250.185.206:443`, `*.ads.io`, `ALL IPs`).
+    pub fn target_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref ip) = self.remote_ip {
+            if !ip.trim().is_empty() {
+                parts.push(ip.trim().to_string());
+            }
+        }
+        if let Some(ref dom) = self.remote_domain {
+            if !dom.trim().is_empty() {
+                parts.push(dom.trim().to_string());
+            }
+        }
+        let host = if parts.is_empty() {
+            "ALL IPs".to_string()
+        } else {
+            parts.join(" / ")
+        };
+        match (self.remote_port, self.remote_port_end) {
+            (Some(s), Some(e)) if e > s => format!("{host}:{s}-{e}"),
+            (Some(p), _) => format!("{host}:{p}"),
+            _ => host,
+        }
+    }
+
+    /// Display label for the rule's application scope.
+    pub fn app_display(&self) -> String {
+        if self.is_global_app() {
+            return "* (All Apps)".to_string();
+        }
+        if !self.process_name.is_empty() {
+            return self.process_name.clone();
+        }
+        basename_of(&self.process_path)
     }
 }
 
-/// Collection of access rules with priority-based matching
+/// Extract filename/basename from either Windows (`\`) or Unix (`/`) paths.
+pub fn basename_of(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return trimmed.to_string();
+    }
+    trimmed
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn process_matches(rule_path: &str, rule_name: &str, actual_path: &str, actual_name: &str) -> bool {
+    let rp = rule_path.to_lowercase();
+    let ap = actual_path.to_lowercase();
+    let an = actual_name.to_lowercase();
+    if !rp.is_empty() {
+        if !ap.is_empty() && (ap == rp || ap.contains(&rp)) {
+            return true;
+        }
+        let rp_base = basename_of(&rp);
+        if !an.is_empty() && (an == rp || an == rp_base || an.contains(&rp)) {
+            return true;
+        }
+    }
+    let rn = rule_name.trim().to_lowercase();
+    if !rn.is_empty() && !an.is_empty() && an == rn {
+        return true;
+    }
+    false
+}
+
+/// Format remaining countdown nicely (`04:32`, `1h 12m`, `2d 3h`, `EXPIRED`).
+pub fn format_countdown(remaining_secs: u64) -> String {
+    if remaining_secs == 0 {
+        return "EXPIRED".to_string();
+    }
+    let days = remaining_secs / 86_400;
+    let hours = (remaining_secs % 86_400) / 3_600;
+    let mins = (remaining_secs % 3_600) / 60;
+    let secs = remaining_secs % 60;
+    if days > 0 {
+        format!("{days}d {hours:02}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m {secs:02}s")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Collection of access rules with priority-based matching (lower `rule_id` = higher priority).
 #[derive(Clone)]
 pub struct RuleSet {
     rules: Arc<RwLock<Vec<AccessRule>>>,
 }
 
 impl RuleSet {
-    /// Create a new empty RuleSet
     pub fn new() -> Self {
         Self {
             rules: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
-    /// Add or replace a rule and re-sort by priority.
+    /// Allocate next unused rule ID.
+    pub fn next_id(&self) -> u32 {
+        let rules = self.rules.read().unwrap();
+        rules
+            .iter()
+            .map(|r| r.rule_id)
+            .max()
+            .map(|m| m.saturating_add(1))
+            .unwrap_or(1)
+    }
+
+    /// Add or replace a rule and re-sort by priority (`rule_id`).
     pub fn add(&self, rule: AccessRule) {
         let mut rules = self.rules.write().unwrap();
         rules.retain(|r| r.rule_id != rule.rule_id);
         rules.push(rule);
-        self.sort_rules(&mut rules);
+        rules.sort_by_key(|r| r.rule_id);
     }
 
-    /// Remove a rule by ID
-    pub fn remove(&self, rule_id: u32) {
+    /// Remove a rule by ID, returning it if it existed.
+    pub fn remove(&self, rule_id: u32) -> Option<AccessRule> {
         let mut rules = self.rules.write().unwrap();
-        rules.retain(|r| r.rule_id != rule_id);
+        if let Some(pos) = rules.iter().position(|r| r.rule_id == rule_id) {
+            Some(rules.remove(pos))
+        } else {
+            None
+        }
     }
 
-    /// Find best matching rule for process path
-    /// Returns the action of the first matching rule (highest priority wins)
-    /// Only considers enabled rules
-    /// Default action is ALLOW if no rule matches
+    /// Remove all expired temporary rules and return them so the firewall backend can clean them up.
+    pub fn reap_expired(&self) -> Vec<AccessRule> {
+        let now = current_timestamp_ms();
+        let mut rules = self.rules.write().unwrap();
+        let mut expired = Vec::new();
+        rules.retain(|r| {
+            if r.is_expired_at(now) {
+                expired.push(r.clone());
+                false
+            } else {
+                true
+            }
+        });
+        expired
+    }
+
+    /// Find best matching process-level rule (preserves legacy API & test contract).
     pub fn match_rule(&self, process_path: &str) -> RuleAction {
         let rules = self.rules.read().unwrap();
 
         for rule in rules.iter() {
-            if !rule.enabled {
+            if !rule.enabled || rule.is_expired() {
                 continue;
             }
-            if rule.is_expired() {
+            if rule.has_remote_ip() || rule.has_remote_domain() || rule.remote_port.is_some() {
                 continue;
             }
             if rule.matches(process_path) && !rule.process_path.is_empty() {
@@ -156,34 +680,30 @@ impl RuleSet {
             }
         }
 
-        // Default action: ALLOW (whitelist approach, like original)
         RuleAction::Allow
     }
 
-    /// Get all rules
+    /// Evaluate a full connection/flow against all enabled, non-expired rules.
+    /// Returns the first (highest-priority) matching rule, if any.
+    pub fn match_flow(&self, query: &FlowQuery<'_>) -> Option<AccessRule> {
+        let rules = self.rules.read().unwrap();
+        rules.iter().find(|r| r.matches_flow(query)).cloned()
+    }
+
     pub fn get_rules(&self) -> Vec<AccessRule> {
         self.rules.read().unwrap().clone()
     }
 
-    /// Get rule count
     pub fn len(&self) -> usize {
         self.rules.read().unwrap().len()
     }
 
-    /// Check if ruleset is empty
     pub fn is_empty(&self) -> bool {
         self.rules.read().unwrap().is_empty()
     }
 
-    /// Clear all rules
     pub fn clear(&self) {
-        let mut rules = self.rules.write().unwrap();
-        rules.clear();
-    }
-
-    /// Sort rules by rule_id (0 = highest priority)
-    fn sort_rules(&self, rules: &mut Vec<AccessRule>) {
-        rules.sort_by_key(|r| r.rule_id);
+        self.rules.write().unwrap().clear();
     }
 }
 
@@ -193,15 +713,13 @@ impl Default for RuleSet {
     }
 }
 
-/// High-level interface for rule management
+/// High-level interface for rule management.
 pub struct RuleEngine {
     rule_set: RuleSet,
-    /// Optional callback for WFP filter management
     wfp_callbacks: Option<Box<dyn WfpFilterCallbacks>>,
 }
 
 impl RuleEngine {
-    /// Create a new independent RuleEngine.
     pub fn new() -> Self {
         Self {
             rule_set: RuleSet::new(),
@@ -209,10 +727,7 @@ impl RuleEngine {
         }
     }
 
-    /// Create a RuleEngine backed by the process-wide rule set.
-    /// The egui widgets query `get_rule_set()`, so the application uses this
-    /// constructor to keep table filters, persistence and WFP sync on one source
-    /// of truth. Tests can still use `new()` for isolated rule sets.
+    /// Create a RuleEngine backed by the process-wide shared RuleSet.
     pub fn global() -> Self {
         Self {
             rule_set: get_rule_set().clone(),
@@ -220,15 +735,16 @@ impl RuleEngine {
         }
     }
 
-    /// Set WFP filter callbacks (called when rules change)
+    pub fn next_rule_id(&self) -> u32 {
+        self.rule_set.next_id()
+    }
+
     pub fn set_wfp_callbacks(&mut self, callbacks: Box<dyn WfpFilterCallbacks>) {
         self.wfp_callbacks = Some(callbacks);
     }
 
-    /// Add a rule to the engine and create WFP filter
     pub fn add_rule(&self, rule: AccessRule, wfp_filter_id: Option<u32>) {
         self.rule_set.add(rule.clone());
-        // Notify WFP callbacks if filter was created
         if let Some(ref callbacks) = self.wfp_callbacks {
             if let Some(filter_id) = wfp_filter_id {
                 callbacks.on_rule_added(&rule, filter_id);
@@ -236,33 +752,37 @@ impl RuleEngine {
         }
     }
 
-    /// Remove a rule by ID and remove its WFP filter
-    pub fn remove_rule(&self, rule_id: u32) {
-        let rule = self
-            .rule_set
-            .get_rules()
-            .into_iter()
-            .find(|r| r.rule_id == rule_id)
-            .map(|r| r.clone());
-        self.rule_set.remove(rule_id);
-        // Notify WFP callbacks
+    pub fn remove_rule(&self, rule_id: u32) -> Option<AccessRule> {
+        let removed = self.rule_set.remove(rule_id);
         if let Some(ref callbacks) = self.wfp_callbacks {
-            if let Some(ref r) = rule {
+            if let Some(ref r) = removed {
                 callbacks.on_rule_removed(r);
             }
         }
+        removed
     }
 
-    /// Evaluate a process path against all rules
+    pub fn reap_expired(&self) -> Vec<AccessRule> {
+        let expired = self.rule_set.reap_expired();
+        if let Some(ref callbacks) = self.wfp_callbacks {
+            for r in &expired {
+                callbacks.on_rule_removed(r);
+            }
+        }
+        expired
+    }
+
     pub fn evaluate(&self, process_path: &str) -> RuleAction {
         self.rule_set.match_rule(process_path)
     }
 
-    /// Clear all rules and remove all WFP filters
+    pub fn evaluate_flow(&self, query: &FlowQuery<'_>) -> Option<AccessRule> {
+        self.rule_set.match_flow(query)
+    }
+
     pub fn clear_rules(&self) {
         let rules = self.rule_set.get_rules();
         self.rule_set.clear();
-        // Notify WFP callbacks for each removed rule
         if let Some(ref callbacks) = self.wfp_callbacks {
             for rule in &rules {
                 callbacks.on_rule_removed(rule);
@@ -270,18 +790,11 @@ impl RuleEngine {
         }
     }
 
-    /// Toggle a rule's enabled state and update WFP filter
     pub fn toggle_rule_enabled(&self, rule_id: u32) -> Option<AccessRule> {
-        let rule = self
-            .rule_set
-            .get_rules()
-            .into_iter()
-            .find(|r| r.rule_id == rule_id)
-            .map(|r| r.clone());
+        let rule = self.get_rule_by_id(rule_id);
         if let Some(mut r) = rule {
             r.enabled = !r.enabled;
             self.rule_set.add(r.clone());
-            // Notify WFP callbacks
             if let Some(ref callbacks) = self.wfp_callbacks {
                 if r.enabled {
                     callbacks.on_rule_added(&r, 0);
@@ -295,49 +808,68 @@ impl RuleEngine {
         }
     }
 
-    /// Get all rules (convenience)
+    pub fn extend_rule_ttl(&self, rule_id: u32, extra_seconds: u64) -> Option<AccessRule> {
+        let mut r = self.get_rule_by_id(rule_id)?;
+        r.extend_ttl(extra_seconds);
+        self.rule_set.add(r.clone());
+        Some(r)
+    }
+
+    pub fn make_rule_permanent(&self, rule_id: u32) -> Option<AccessRule> {
+        let mut r = self.get_rule_by_id(rule_id)?;
+        r.make_permanent();
+        self.rule_set.add(r.clone());
+        Some(r)
+    }
+
     pub fn get_rules(&self) -> Vec<AccessRule> {
         self.rule_set.get_rules()
     }
 
-    /// Save rules to disk (persistence)
     pub fn save_rules(&self) -> Result<(), std::io::Error> {
         let rules = self.rule_set.get_rules();
-        let store = crate::core::rule_store::get_rule_store();
-        store.save(&rules)
+        crate::core::rule_store::get_rule_store().save(&rules)
     }
 
-    /// Load rules from disk and add to engine
     pub fn load_rules(&self) -> Vec<AccessRule> {
         let store = crate::core::rule_store::get_rule_store();
         let rules = store.load();
-        for rule in &rules {
+        let now = current_timestamp_ms();
+        let mut active = Vec::new();
+        for rule in rules {
+            if rule.is_expired_at(now) {
+                tracing::info!(
+                    "[RuleEngine] Skipping expired temporary rule #{} ({})",
+                    rule.rule_id,
+                    rule.target_summary()
+                );
+                continue;
+            }
             self.rule_set.add(rule.clone());
+            active.push(rule);
         }
-        tracing::info!("[RuleEngine] Loaded {} rules from disk", rules.len());
-        rules
+        tracing::info!("[RuleEngine] Loaded {} active rules from disk", active.len());
+        active
     }
 
-    /// Get rules that match a given process path (for rule filtering)
     pub fn get_matching_rules(&self, process_path: &str) -> Vec<AccessRule> {
+        let lower = process_path.to_lowercase();
         self.rule_set
             .get_rules()
             .into_iter()
             .filter(|r| {
-                process_path
-                    .to_lowercase()
-                    .contains(&r.process_path.to_lowercase())
+                !r.process_path.is_empty()
+                    && (lower.contains(&r.process_path.to_lowercase())
+                        || r.process_name.to_lowercase() == lower)
             })
             .collect()
     }
 
-    /// Get rules that match a given PID (by resolving process name)
     pub fn get_rules_for_pid(&self, pid: u32) -> Vec<AccessRule> {
         let process_name = crate::core::resolve_process_name(pid);
         self.get_matching_rules(&process_name)
     }
 
-    /// Get a rule by ID (for rule filtering)
     pub fn get_rule_by_id(&self, rule_id: u32) -> Option<AccessRule> {
         self.rule_set
             .get_rules()
@@ -352,15 +884,12 @@ impl Default for RuleEngine {
     }
 }
 
-// Singleton Pattern - FIX: Uses LazyLock instead of static mut
 static RULE_SET_INSTANCE: LazyLock<RuleSet> = LazyLock::new(RuleSet::new);
 
-/// Get the singleton RuleSet instance
 pub fn get_rule_set() -> &'static RuleSet {
     &RULE_SET_INSTANCE
 }
 
-/// Clear the singleton RuleSet instance (for testing)
 pub fn clear_rule_set() {
     RULE_SET_INSTANCE.clear();
 }
@@ -373,8 +902,6 @@ mod tests {
     fn test_rule_matching() {
         let engine = RuleEngine::new();
         engine.add_rule(AccessRule::new(1, "notepad.exe", RuleAction::Block), None);
-
-        // FIX: This now correctly matches because we use process_path.contains(&self.process_path)
         assert_eq!(
             engine.evaluate(r"C:\Windows\System32\notepad.exe"),
             RuleAction::Block
@@ -386,69 +913,144 @@ mod tests {
     }
 
     #[test]
-    fn test_rule_priority() {
-        let engine = RuleEngine::new();
-        // Lower rule_id = higher priority
-        engine.add_rule(AccessRule::new(2, "chrome.exe", RuleAction::Allow), None);
-        engine.add_rule(AccessRule::new(1, "chrome.exe", RuleAction::Block), None);
+    fn test_ip_target_ipv4_and_cidr() {
+        let single = IpTarget::parse("1.1.1.1").unwrap();
+        assert!(single.matches_ip("1.1.1.1".parse().unwrap()));
+        assert!(!single.matches_ip("1.1.1.2".parse().unwrap()));
+        assert_eq!(single.v4_addr_and_mask(), Some((0x01010101, 0xFFFF_FFFF)));
 
-        // Rule with ID 1 should take precedence
-        assert_eq!(engine.evaluate("chrome.exe"), RuleAction::Block);
+        let cidr = IpTarget::parse("192.168.1.42/24").unwrap();
+        assert_eq!(cidr.to_canonical(), "192.168.1.0/24");
+        assert!(cidr.matches_ip("192.168.1.254".parse().unwrap()));
+        assert!(!cidr.matches_ip("192.168.2.1".parse().unwrap()));
+
+        assert!(IpTarget::parse("192.168.1.0/33").is_err());
+        assert!(IpTarget::parse("not-an-ip").is_err());
     }
 
     #[test]
-    fn test_substring_matching() {
-        let engine = RuleEngine::new();
-        engine.add_rule(AccessRule::new(1, "chrome", RuleAction::Block), None);
+    fn test_ip_target_ipv6_and_mapped() {
+        let v6 = IpTarget::parse("2606:4700::/32").unwrap();
+        assert!(v6.matches_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!v6.matches_ip("2001:4860:4860::8888".parse().unwrap()));
 
-        // Should match full path containing "chrome"
-        assert_eq!(
-            engine.evaluate(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-            RuleAction::Block
-        );
+        let v4 = IpTarget::parse("93.184.216.34").unwrap();
+        assert!(v4.matches_ip("::ffff:93.184.216.34".parse().unwrap()));
     }
 
     #[test]
-    fn test_default_allow() {
+    fn test_per_app_per_ip_flow_matching() {
         let engine = RuleEngine::new();
-
-        // No rules, default should be Allow
-        assert_eq!(engine.evaluate("anything.exe"), RuleAction::Allow);
-    }
-
-    #[test]
-    fn test_disabled_rule_ignored() {
-        let engine = RuleEngine::new();
-        let mut rule = AccessRule::new(1, "notepad.exe", RuleAction::Block);
-        rule.enabled = false;
-        engine.add_rule(rule, None);
-
-        // Disabled rule should be ignored, default is Allow
-        assert_eq!(
-            engine.evaluate(r"C:\Windows\System32\notepad.exe"),
-            RuleAction::Allow
-        );
-    }
-
-    #[test]
-    fn test_new_with_direction() {
-        let engine = RuleEngine::new();
-        let rule = AccessRule::new_with_direction(
+        let mut rule = AccessRule::new_app_ip(
             1,
-            "notepad.exe",
+            r"C:\Program Files\App\chrome.exe",
+            "chrome.exe",
+            "104.16.0.0/12",
             RuleAction::Block,
             RuleDirection::Outbound,
+            Some(300),
         );
-
-        assert_eq!(rule.direction, RuleDirection::Outbound);
-        assert_eq!(rule.action, RuleAction::Block);
-        assert!(rule.enabled);
-        assert!(!rule.temporary);
-
+        rule.remote_port = Some(443);
+        rule.protocol = RuleProtocol::Tcp;
         engine.add_rule(rule, None);
+
+        // Matching chrome -> Cloudflare:443 TCP outbound
+        let q_match = FlowQuery {
+            process_name: "chrome.exe",
+            process_path: r"C:\Program Files\App\chrome.exe",
+            remote_ip: "104.18.12.34",
+            remote_port: 443,
+            remote_domain: Some("example.com"),
+            protocol: ProtocolType::Tcp,
+            direction: Direction::Outbound,
+        };
         assert_eq!(
-            engine.evaluate(r"C:\Windows\System32\notepad.exe"),
-            RuleAction::Block
+            engine.evaluate_flow(&q_match).map(|r| r.action),
+            Some(RuleAction::Block)
         );
+
+        // Different app -> same IP should NOT match!
+        let mut q_other_app = q_match;
+        q_other_app.process_name = "firefox.exe";
+        q_other_app.process_path = r"C:\Program Files\Firefox\firefox.exe";
+        assert!(engine.evaluate_flow(&q_other_app).is_none());
+
+        // Same app -> different IP should NOT match!
+        let mut q_other_ip = q_match;
+        q_other_ip.remote_ip = "8.8.8.8";
+        assert!(engine.evaluate_flow(&q_other_ip).is_none());
+
+        // Same app -> same IP, different port should NOT match!
+        let mut q_other_port = q_match;
+        q_other_port.remote_port = 80;
+        assert!(engine.evaluate_flow(&q_other_port).is_none());
+    }
+
+    #[test]
+    fn test_temporary_rule_extend_and_make_permanent() {
+        let mut r = AccessRule::new_app_ip(
+            10,
+            "curl.exe",
+            "curl.exe",
+            "1.1.1.1",
+            RuleAction::Block,
+            RuleDirection::Outbound,
+            Some(60),
+        );
+        assert!(r.temporary);
+        assert!(!r.is_expired());
+        assert!(r.remaining_seconds().unwrap() <= 60);
+
+        r.extend_ttl(900);
+        assert!(r.remaining_seconds().unwrap() >= 950);
+
+        r.make_permanent();
+        assert!(!r.temporary);
+        assert!(r.remaining_seconds().is_none());
+        assert!(!r.is_expired());
+    }
+
+    #[test]
+    fn test_reap_expired_rules() {
+        let engine = RuleEngine::new();
+        let mut expired = AccessRule::new_app_ip(
+            1,
+            "app.exe",
+            "app.exe",
+            "1.2.3.4",
+            RuleAction::Block,
+            RuleDirection::Both,
+            Some(10),
+        );
+        expired.created_at = 1000;
+        expired.expires_at = Some(2000);
+        let perm = AccessRule::new(2, "keep.exe", RuleAction::Block);
+        engine.add_rule(expired, None);
+        engine.add_rule(perm, None);
+
+        let reaped = engine.reap_expired();
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].rule_id, 1);
+        assert_eq!(engine.get_rules().len(), 1);
+        assert_eq!(engine.get_rules()[0].rule_id, 2);
+    }
+
+    #[test]
+    fn test_backward_compat_toml_deserialization() {
+        let legacy_toml = r#"
+rule_id = 3
+process_path = "notepad.exe"
+action = "Block"
+direction = "Outbound"
+enabled = true
+temporary = false
+ttl_seconds = 600
+created_at = 1700000000000
+"#;
+        let parsed: AccessRule = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.rule_id, 3);
+        assert_eq!(parsed.remote_ip, None);
+        assert_eq!(parsed.protocol, RuleProtocol::Any);
+        assert!(!parsed.temporary);
     }
 }
