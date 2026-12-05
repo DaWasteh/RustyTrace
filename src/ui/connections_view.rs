@@ -317,7 +317,8 @@ fn render_connections_tab(
                 .partial_cmp(&b.rtt_ms.unwrap_or(-1.0))
                 .unwrap_or(std::cmp::Ordering::Equal),
         };
-        if state.sort_asc { ord } else { ord.reverse() }
+        let directed = if state.sort_asc { ord } else { ord.reverse() };
+        directed.then_with(|| a.key.cmp(&b.key))
     });
 
     ui.label(

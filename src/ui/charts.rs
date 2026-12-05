@@ -3001,7 +3001,11 @@ pub fn oscilloscope_multi_log(
                 }
             }
             if !rows.is_empty() {
-                rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                rows.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(b.0))
+                });
                 let summary: Vec<String> = rows
                     .iter()
                     .take(4)

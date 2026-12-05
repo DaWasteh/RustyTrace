@@ -11,6 +11,7 @@ use crate::ui::charts::{
     time_axis_toggle, TMOG_LINEAR_SPAN_SECS, TMOG_LOG_KNEE_SECS, TMOG_MIN_LOG_SPAN_SECS,
 };
 use crate::ui::connections_view::ConnectionsViewState;
+use crate::ui::dashboard::DashboardState;
 use crate::ui::flight_recorder_view::FlightRecorderViewState;
 use crate::ui::performance_view::PerformanceViewState;
 use crate::ui::processes_view::ProcessesViewState;
@@ -131,6 +132,7 @@ pub struct RustyTraceApp {
     started_at: Instant,
 
     // View states
+    dashboard_state: DashboardState,
     graph_state: TrafficGraphState,
     conn_state: ConnectionsViewState,
     rules_state: RulesViewState,
@@ -270,6 +272,7 @@ impl RustyTraceApp {
             active_view: initial_view,
             loaded_trace: trace_file,
             started_at: Instant::now(),
+            dashboard_state: DashboardState::default(),
             graph_state: TrafficGraphState::default(),
             conn_state,
             rules_state: RulesViewState::default(),
@@ -1502,7 +1505,9 @@ impl eframe::App for RustyTraceApp {
                         &p,
                         &snap,
                         &self.hub,
+                        &mut self.dashboard_state,
                         kill_existing,
+                        anim_time,
                         &mut self.config.dashboard_graph_style,
                         &mut self.config.time_axis_mode,
                     );

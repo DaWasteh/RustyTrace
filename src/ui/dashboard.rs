@@ -1,16 +1,43 @@
 //! Unified Summary Dashboard (TMOG System Overview + Network Control Center).
 use crate::core::firewall::EventSeverity;
 use crate::core::rule_engine::format_countdown;
-use crate::telemetry::{TelemetryHub, TelemetrySnapshot};
-use crate::types::{GraphStyle, RuleAction, TimeAxisMode};
+use crate::telemetry::{
+    AppNetSummary, RemoteDestSummary, TelemetryHub, TelemetrySnapshot,
+};
+use crate::types::{GraphStyle, ProtocolType, RuleAction, TimeAxisMode};
 use crate::ui::app::NavView;
 use crate::ui::charts::{
     badge_pill, format_bytes, format_rate, format_time_hms, format_uptime, graph_style_picker,
     kpi_card_log, oscilloscope_dual_log, section_heading, segmented_bar, time_axis_toggle,
 };
 use crate::ui::theme::{mono, with_alpha, ThemePalette};
-use crate::ui::traffic_graph::quick_block_row;
+use crate::ui::traffic_graph::{
+    is_blocked_by_rules, quick_block_row, CalmPolicy, RankSample, StableSlotOrder,
+};
 use eframe::egui;
+
+#[derive(Default)]
+pub struct DashboardState {
+    last_snap_tick: Option<u64>,
+    apps_hovered: bool,
+    apps_dirty: bool,
+    dests_hovered: bool,
+    dests_dirty: bool,
+    app_order: StableSlotOrder<AppNetSummary>,
+    dest_order: StableSlotOrder<RemoteDestSummary>,
+}
+
+fn dashboard_policy(max_slots: usize) -> CalmPolicy {
+    CalmPolicy {
+        max_slots,
+        reorder_interval_secs: 10.0,
+        replace_interval_secs: 5.0,
+        linger_secs: 8.0,
+        hysteresis_ratio: 1.75,
+        min_score_delta: 2048.0,
+        ema_tau_secs: 4.5,
+    }
+}
 
 pub struct DashboardOutcome {
     pub navigate_to: Option<NavView>,
@@ -18,12 +45,15 @@ pub struct DashboardOutcome {
     pub graph_style_changed: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
     hub: &TelemetryHub,
+    state: &mut DashboardState,
     kill_existing: bool,
+    anim_time: f64,
     graph_style: &mut GraphStyle,
     time_axis: &mut TimeAxisMode,
 ) -> DashboardOutcome {
@@ -34,6 +64,95 @@ pub fn render(
     };
     let active_style = *graph_style;
     let active_axis = *time_axis;
+
+    let tick_changed = state.last_snap_tick != Some(snap.tick);
+    if tick_changed || (state.apps_dirty && !state.apps_hovered) {
+        let app_samples: Vec<RankSample<AppNetSummary>> = snap
+            .app_summaries
+            .iter()
+            .cloned()
+            .map(|a| RankSample {
+                key: a.app_key.clone(),
+                rate: a.tx_rate_bps + a.rx_rate_bps,
+                bytes: a.bytes_sent.saturating_add(a.bytes_recv),
+                conns: a.active_connections,
+                data: a,
+            })
+            .collect();
+        state.app_order.update(
+            anim_time,
+            dashboard_policy(8),
+            app_samples,
+            &[],
+            state.apps_hovered,
+            state.apps_hovered,
+        );
+        for entry in state.app_order.iter_entries_mut() {
+            if entry.stale {
+                entry.data.has_block_rule = is_blocked_by_rules(
+                    &snap.rules,
+                    &entry.data.name,
+                    &entry.data.exe_path,
+                    "0.0.0.0",
+                    None,
+                    0,
+                    ProtocolType::Tcp,
+                );
+            }
+        }
+        state.apps_dirty = tick_changed && state.apps_hovered;
+    }
+    if tick_changed || (state.dests_dirty && !state.dests_hovered) {
+        let dest_samples: Vec<RankSample<RemoteDestSummary>> = snap
+            .dest_summaries
+            .iter()
+            .cloned()
+            .map(|d| RankSample {
+                key: d.remote_ip.clone(),
+                rate: d.tx_rate_bps + d.rx_rate_bps,
+                bytes: d.bytes_sent.saturating_add(d.bytes_recv),
+                conns: d.active_connections,
+                data: d,
+            })
+            .collect();
+        state.dest_order.update(
+            anim_time,
+            dashboard_policy(7),
+            dest_samples,
+            &[],
+            state.dests_hovered,
+            state.dests_hovered,
+        );
+        for entry in state.dest_order.iter_entries_mut() {
+            if entry.stale {
+                let app_name = entry
+                    .data
+                    .apps
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("*");
+                let app_path = if entry.data.top_app_path.is_empty() {
+                    app_name
+                } else {
+                    entry.data.top_app_path.as_str()
+                };
+                let port = entry.data.ports.first().copied().unwrap_or(0);
+                entry.data.is_blocked_any = is_blocked_by_rules(
+                    &snap.rules,
+                    app_name,
+                    app_path,
+                    &entry.data.remote_ip,
+                    entry.data.domain.as_deref(),
+                    port,
+                    ProtocolType::Tcp,
+                );
+            }
+        }
+        state.dests_dirty = tick_changed && state.dests_hovered;
+    }
+    if tick_changed {
+        state.last_snap_tick = Some(snap.tick);
+    }
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         // ── Row 1: 6 Precision KPI Hero Cards ───────────────────────────────
@@ -323,9 +442,14 @@ pub fn render(
 
         // ── Row 3: Top Talkers (Apps) + Top Remote Destinations w/ 1-Click Block
         ui.columns(2, |cols| {
-            p.card_frame().show(&mut cols[0], |ui| {
+            let apps_card = p.card_frame().show(&mut cols[0], |ui| {
                 ui.horizontal(|ui| {
-                    section_heading(ui, p, "Top Applications", Some("by live traffic / sockets"));
+                    let sub = if state.apps_hovered {
+                        "order paused on hover"
+                    } else {
+                        "by live traffic / sockets"
+                    };
+                    section_heading(ui, p, "Top Applications", Some(sub));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Graph >").clicked() {
                             out.navigate_to = Some(NavView::TrafficGraph);
@@ -333,88 +457,110 @@ pub fn render(
                     });
                 });
                 ui.add_space(6.0);
-                if snap.app_summaries.is_empty() {
-                    ui.label(egui::RichText::new("No active network applications yet.").color(p.text_muted));
+                if state.app_order.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No active network applications yet.")
+                            .color(p.text_muted),
+                    );
                 } else {
-                    let top_score = snap
-                        .app_summaries
-                        .iter()
-                        .map(|a| {
-                            let r = a.tx_rate_bps + a.rx_rate_bps;
-                            if r > 0.0 {
-                                r
+                    let top_score = state
+                        .app_order
+                        .ordered_entries()
+                        .map(|e| {
+                            if e.ema_rate > 0.0 {
+                                e.ema_rate
                             } else {
-                                (a.bytes_sent + a.bytes_recv) as f64 + a.active_connections as f64 * 100.0
+                                e.bytes as f64 + e.conns as f64 * 100.0
                             }
                         })
                         .fold(1.0f64, f64::max);
 
-                    for app in snap.app_summaries.iter().take(8) {
-                        let score = {
-                            let r = app.tx_rate_bps + app.rx_rate_bps;
-                            if r > 0.0 {
-                                r
-                            } else {
-                                (app.bytes_sent + app.bytes_recv) as f64
-                                    + app.active_connections as f64 * 100.0
-                            }
+                    for entry in state.app_order.ordered_entries() {
+                        let app = &entry.data;
+                        let score = if entry.ema_rate > 0.0 {
+                            entry.ema_rate
+                        } else {
+                            entry.bytes as f64 + entry.conns as f64 * 100.0
                         };
                         let frac = (score / top_score) as f32;
-                        ui.horizontal(|ui| {
-                            let name_resp = ui.add_sized(
-                                [130.0, 20.0],
-                                egui::Button::new(
-                                    egui::RichText::new(&app.name)
-                                        .size(11.5)
-                                        .color(if app.has_block_rule { p.red } else { p.text }),
-                                )
-                                .frame(false),
-                            );
-                            if name_resp
-                                .on_hover_text(format!(
-                                    "{}\nClick to filter Connections by {}",
-                                    app.exe_path, app.name
-                                ))
-                                .clicked()
-                            {
-                                out.filter_connections_by = Some(app.name.clone());
-                                out.navigate_to = Some(NavView::Connections);
-                            }
+                        ui.push_id(&entry.key, |ui| {
+                            ui.horizontal(|ui| {
+                                let name_col = if app.has_block_rule {
+                                    p.red
+                                } else if entry.stale {
+                                    p.text_muted
+                                } else {
+                                    p.text
+                                };
+                                let name_resp = ui.add_sized(
+                                    [130.0, 20.0],
+                                    egui::Button::new(
+                                        egui::RichText::new(&app.name).size(11.5).color(name_col),
+                                    )
+                                    .frame(false),
+                                );
+                                if name_resp
+                                    .on_hover_text(format!(
+                                        "{}\nClick to filter Connections by {}",
+                                        app.exe_path, app.name
+                                    ))
+                                    .clicked()
+                                {
+                                    out.filter_connections_by = Some(app.name.clone());
+                                    out.navigate_to = Some(NavView::Connections);
+                                }
 
-                            let left = if app.tx_rate_bps + app.rx_rate_bps > 0.0 {
-                                format!(
-                                    "↓{} ↑{}",
-                                    format_rate(app.rx_rate_bps),
-                                    format_rate(app.tx_rate_bps)
-                                )
-                            } else if app.bytes_sent + app.bytes_recv > 0 {
-                                format_bytes(app.bytes_sent + app.bytes_recv)
-                            } else {
-                                format!("{} IP(s)", app.unique_ips.len())
-                            };
-                            let right = format!("{} conn", app.active_connections);
-                            segmented_bar(
-                                ui,
-                                p,
-                                18.0,
-                                frac.max(0.08),
-                                with_alpha(if app.has_block_rule { p.red } else { p.accent }, 140),
-                                &left,
-                                &right,
-                            );
+                                let left = if entry.stale {
+                                    if entry.bytes > 0 {
+                                        format_bytes(entry.bytes)
+                                    } else {
+                                        "idle".to_string()
+                                    }
+                                } else if app.tx_rate_bps + app.rx_rate_bps > 0.0 {
+                                    format!(
+                                        "↓{} ↑{}",
+                                        format_rate(app.rx_rate_bps),
+                                        format_rate(app.tx_rate_bps)
+                                    )
+                                } else if entry.bytes > 0 {
+                                    format_bytes(entry.bytes)
+                                } else {
+                                    format!("{} IP(s)", app.unique_ips.len())
+                                };
+                                let right = if entry.stale {
+                                    "idle".to_string()
+                                } else {
+                                    format!("{} conn", entry.conns)
+                                };
+                                let bar_col = if app.has_block_rule {
+                                    p.red
+                                } else {
+                                    p.accent
+                                };
+                                segmented_bar(
+                                    ui,
+                                    p,
+                                    18.0,
+                                    frac.max(0.08),
+                                    with_alpha(bar_col, if entry.stale { 75 } else { 140 }),
+                                    &left,
+                                    &right,
+                                );
+                            });
                         });
                     }
                 }
             });
+            state.apps_hovered = cols[0].rect_contains_pointer(apps_card.response.rect);
 
-            p.card_frame().show(&mut cols[1], |ui| {
+            let dests_card = p.card_frame().show(&mut cols[1], |ui| {
                 ui.horizontal(|ui| {
-                    section_heading(
-                        ui,
-                        p,
-                        "Top Remote Destinations",
-                        Some("1-click block per app + IP"),
-                    );
+                    let sub = if state.dests_hovered {
+                        "order paused on hover"
+                    } else {
+                        "1-click block · hover to pause"
+                    };
+                    section_heading(ui, p, "Top Remote Destinations", Some(sub));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("All >").clicked() {
                             out.navigate_to = Some(NavView::Connections);
@@ -422,69 +568,104 @@ pub fn render(
                     });
                 });
                 ui.add_space(6.0);
-                if snap.dest_summaries.is_empty() {
-                    ui.label(egui::RichText::new("No external connections observed.").color(p.text_muted));
+                if state.dest_order.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No external connections observed.")
+                            .color(p.text_muted),
+                    );
                 } else {
-                    for d in snap.dest_summaries.iter().take(7) {
-                        egui::Frame::none()
-                            .fill(p.card_alt)
-                            .stroke(egui::Stroke::new(1.0_f32, p.border))
-                            .rounding(egui::Rounding::same(5.0))
-                            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        let lbl: String =
-                                            d.display_label.chars().take(32).collect();
-                                        ui.label(
-                                            egui::RichText::new(lbl)
-                                                .font(mono(11.0))
-                                                .strong()
-                                                .color(if d.is_blocked_any { p.red } else { p.text }),
-                                        );
-                                        let app_lbl = d.apps.first().map(String::as_str).unwrap_or("—");
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} · {} · {} ({})",
-                                                d.remote_ip,
-                                                d.provider,
-                                                app_lbl,
-                                                format_bytes(d.bytes_sent + d.bytes_recv)
-                                            ))
-                                            .font(mono(9.5))
-                                            .color(p.text_muted),
+                    for entry in state.dest_order.ordered_entries() {
+                        let d = &entry.data;
+                        ui.push_id(&entry.key, |ui| {
+                            let border_col = if entry.stale {
+                                with_alpha(p.border, 150)
+                            } else {
+                                p.border
+                            };
+                            egui::Frame::none()
+                                .fill(p.card_alt)
+                                .stroke(egui::Stroke::new(1.0_f32, border_col))
+                                .rounding(egui::Rounding::same(5.0))
+                                .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            let lbl: String =
+                                                d.display_label.chars().take(32).collect();
+                                            let title_col = if d.is_blocked_any {
+                                                p.red
+                                            } else if entry.stale {
+                                                p.text_muted
+                                            } else {
+                                                p.text
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(lbl)
+                                                    .font(mono(11.0))
+                                                    .strong()
+                                                    .color(title_col),
+                                            );
+                                            let app_lbl =
+                                                d.apps.first().map(String::as_str).unwrap_or("—");
+                                            let sub_line = if entry.stale {
+                                                format!(
+                                                    "{} · {} · {} ({}) · idle",
+                                                    d.remote_ip,
+                                                    d.provider,
+                                                    app_lbl,
+                                                    format_bytes(entry.bytes)
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} · {} · {} ({})",
+                                                    d.remote_ip,
+                                                    d.provider,
+                                                    app_lbl,
+                                                    format_bytes(entry.bytes)
+                                                )
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(sub_line)
+                                                    .font(mono(9.5))
+                                                    .color(if entry.stale {
+                                                        p.text_dim
+                                                    } else {
+                                                        p.text_muted
+                                                    }),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let app_name = d
+                                                    .apps
+                                                    .first()
+                                                    .map(String::as_str)
+                                                    .unwrap_or("*");
+                                                let app_path = if d.top_app_path.is_empty() {
+                                                    app_name
+                                                } else {
+                                                    d.top_app_path.as_str()
+                                                };
+                                                quick_block_row(
+                                                    ui,
+                                                    p,
+                                                    hub,
+                                                    app_path,
+                                                    app_name,
+                                                    Some(&d.remote_ip),
+                                                    kill_existing,
+                                                );
+                                            },
                                         );
                                     });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let app_name = d
-                                                .apps
-                                                .first()
-                                                .map(String::as_str)
-                                                .unwrap_or("*");
-                                            let app_path = if d.top_app_path.is_empty() {
-                                                app_name
-                                            } else {
-                                                d.top_app_path.as_str()
-                                            };
-                                            quick_block_row(
-                                                ui,
-                                                p,
-                                                hub,
-                                                app_path,
-                                                app_name,
-                                                Some(&d.remote_ip),
-                                                kill_existing,
-                                            );
-                                        },
-                                    );
                                 });
-                            });
-                        ui.add_space(3.0);
+                            ui.add_space(3.0);
+                        });
                     }
                 }
             });
+            state.dests_hovered = cols[1].rect_contains_pointer(dests_card.response.rect);
         });
 
         ui.add_space(10.0);

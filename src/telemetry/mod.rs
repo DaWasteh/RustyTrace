@@ -614,6 +614,7 @@ fn run_hub_loop(
         (RingSeries, RingSeries, LogTimeSeries, LogTimeSeries),
     > = HashMap::new();
     let mut app_rate_hist: HashMap<String, (RingSeries, LogTimeSeries)> = HashMap::new();
+    let mut top_app_slots: Vec<String> = Vec::with_capacity(6);
 
     // Connection state tracker (active + closed history)
     let mut conn_state: HashMap<String, PrevConnState> = HashMap::new();
@@ -1097,8 +1098,9 @@ fn run_hub_loop(
             seen_conn_keys_for_history.clear();
         }
 
-        let connections: Vec<LiveConnection> =
+        let mut connections: Vec<LiveConnection> =
             conn_state.values().map(|s| s.last_conn.clone()).collect();
+        connections.sort_by(|a, b| a.key.cmp(&b.key));
 
         let mut active_tcp_count = 0usize;
         let mut active_udp_count = 0usize;
@@ -1200,13 +1202,26 @@ fn run_hub_loop(
                         -1.0,
                     )
                 });
+            if dent.domain.is_none() {
+                if let Some(ref dom) = c.remote_domain {
+                    dent.domain = Some(dom.clone());
+                    dent.display_label = dom.clone();
+                }
+            }
             if !dent.apps.contains(&c.process_name) {
                 dent.apps.push(c.process_name.clone());
             }
             let score = c.tx_rate_bps + c.rx_rate_bps + (c.bytes_sent + c.bytes_recv) as f64 * 0.001;
-            if score > *top_score && !c.process_path.is_empty() {
+            if score > *top_score {
                 *top_score = score;
-                dent.top_app_path = c.process_path.clone();
+                if !c.process_path.is_empty() {
+                    dent.top_app_path = c.process_path.clone();
+                }
+                if let Some(pos) = dent.apps.iter().position(|n| n == &c.process_name) {
+                    if pos != 0 {
+                        dent.apps.swap(0, pos);
+                    }
+                }
             }
             if !dent.ports.contains(&c.remote_port) {
                 dent.ports.push(c.remote_port);
@@ -1234,46 +1249,105 @@ fn run_hub_loop(
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| (b.bytes_sent + b.bytes_recv).cmp(&(a.bytes_sent + a.bytes_recv)))
                 .then_with(|| b.active_connections.cmp(&a.active_connections))
+                .then_with(|| a.app_key.cmp(&b.app_key))
         });
 
-        // Update per-app rate timelines (keep top 6 for Traffic Graph timeline chart)
-        let mut active_app_names: HashSet<String> = HashSet::new();
-        for a in app_summaries.iter().take(12) {
-            active_app_names.insert(a.name.clone());
+        // Update per-app rate timelines with slot-stable top-6 assignment (so series colors &
+        // legend order don't flicker on transient rate noise or ties).
+        let mut per_name_stats: std::collections::BTreeMap<String, (f64, u64, usize)> =
+            std::collections::BTreeMap::new();
+        for a in app_summaries.iter().take(16) {
+            let entry = per_name_stats.entry(a.name.clone()).or_insert((0.0, 0, 0));
+            entry.0 += a.tx_rate_bps + a.rx_rate_bps;
+            entry.1 = entry.1.saturating_add(a.bytes_sent.saturating_add(a.bytes_recv));
+            entry.2 += a.active_connections;
+        }
+        for (name, (rate_f64, _, _)) in &per_name_stats {
             let (series, lseries) = app_rate_hist
-                .entry(a.name.clone())
+                .entry(name.clone())
                 .or_insert_with(|| (RingSeries::new(HISTORY_LEN), LogTimeSeries::compact()));
-            let rate = (a.tx_rate_bps + a.rx_rate_bps) as f32;
+            let rate = *rate_f64 as f32;
             series.push(rate);
             lseries.push(now_ms, rate);
         }
         for (name, (series, lseries)) in app_rate_hist.iter_mut() {
-            if !active_app_names.contains(name) {
+            if !per_name_stats.contains_key(name) {
                 series.push(0.0);
                 lseries.push(now_ms, 0.0);
             }
         }
-        app_rate_hist.retain(|k, (v, l)| active_app_names.contains(k) || v.max() > 0.0 || l.all_time_peak() > 0.0);
-        let mut top_app_timelines: Vec<(String, Vec<f32>)> = app_summaries
+        app_rate_hist.retain(|k, (v, l)| {
+            per_name_stats.contains_key(k) || v.max() > 0.0 || l.all_time_peak() > 0.0
+        });
+
+        let timeline_score = |name: &str| -> f64 {
+            let avg_rate = app_rate_hist
+                .get(name)
+                .map(|(s, _)| s.avg() as f64)
+                .unwrap_or(0.0);
+            let (_, bytes, conns) = per_name_stats.get(name).copied().unwrap_or((0.0, 0, 0));
+            avg_rate + (bytes as f64) * 0.0005 + (conns as f64) * 5.0
+        };
+        top_app_slots.retain(|n| app_rate_hist.contains_key(n));
+        let mut candidate_names: Vec<String> = per_name_stats
+            .keys()
+            .filter(|n| app_rate_hist.contains_key(*n) && !top_app_slots.contains(*n))
+            .cloned()
+            .collect();
+        candidate_names.sort_by(|a, b| {
+            timeline_score(b)
+                .partial_cmp(&timeline_score(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(b))
+        });
+        while top_app_slots.len() < 6 {
+            if let Some(next) = candidate_names.first().cloned() {
+                candidate_names.remove(0);
+                top_app_slots.push(next);
+            } else {
+                break;
+            }
+        }
+        if top_app_slots.len() == 6 {
+            if let Some(best_new) = candidate_names.first() {
+                let best_score = timeline_score(best_new);
+                if let Some((weak_idx, weak_score)) = top_app_slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (i, timeline_score(n)))
+                    .min_by(|a, b| {
+                        a.1.partial_cmp(&b.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| b.0.cmp(&a.0))
+                    })
+                {
+                    let weak_inactive = !per_name_stats.contains_key(&top_app_slots[weak_idx])
+                        && weak_score < 10.0;
+                    if (weak_inactive && best_score > 0.0)
+                        || best_score > weak_score * 1.5 + 2048.0
+                    {
+                        top_app_slots[weak_idx] = best_new.clone();
+                    }
+                }
+            }
+        }
+
+        let top_app_timelines: Vec<(String, Vec<f32>)> = top_app_slots
             .iter()
-            .take(6)
-            .filter_map(|a| {
+            .filter_map(|name| {
                 app_rate_hist
-                    .get(&a.name)
-                    .map(|(s, _)| (a.name.clone(), s.as_vec()))
+                    .get(name)
+                    .map(|(s, _)| (name.clone(), s.as_vec()))
             })
             .collect();
-        top_app_timelines.truncate(6);
-        let mut top_app_log: Vec<(String, LogSeriesSnapshot)> = app_summaries
+        let top_app_log: Vec<(String, LogSeriesSnapshot)> = top_app_slots
             .iter()
-            .take(6)
-            .filter_map(|a| {
+            .filter_map(|name| {
                 app_rate_hist
-                    .get(&a.name)
-                    .map(|(_, ls)| (a.name.clone(), ls.snapshot()))
+                    .get(name)
+                    .map(|(_, ls)| (name.clone(), ls.snapshot()))
             })
             .collect();
-        top_app_log.truncate(6);
 
         let mut dest_summaries: Vec<RemoteDestSummary> = dest_map
             .into_values()
@@ -1291,6 +1365,7 @@ fn run_hub_loop(
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| (b.bytes_sent + b.bytes_recv).cmp(&(a.bytes_sent + a.bytes_recv)))
                 .then_with(|| b.active_connections.cmp(&a.active_connections))
+                .then_with(|| a.remote_ip.cmp(&b.remote_ip))
         });
 
         // 6. Build RichProcess rows (with persistent ProcessIdentity!) + update AppHistory
