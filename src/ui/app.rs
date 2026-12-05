@@ -2,8 +2,13 @@
 use crate::config::AppConfig;
 use crate::telemetry::{HubCommand, TelemetryHub};
 use crate::trace_file::TraceFile;
-use crate::types::{RuleAction, ThemeKind};
-use crate::ui::charts::{badge_pill, format_bytes, format_rate_compact, paint_sparkline};
+use crate::tricorder::autostart::StartupMode;
+use crate::tricorder::config::{SavedWindowPlacement, TricorderThemeMode};
+use crate::tricorder::tray::{sync_native_titlebar_theme, SystemTrayController, TrayAction};
+use crate::types::{GraphStyle, RuleAction, ThemeKind, TricorderTimeWindow};
+use crate::ui::charts::{
+    badge_pill, format_bytes, format_rate_compact, graph_style_picker, paint_sparkline_styled,
+};
 use crate::ui::connections_view::ConnectionsViewState;
 use crate::ui::flight_recorder_view::FlightRecorderViewState;
 use crate::ui::performance_view::PerformanceViewState;
@@ -12,6 +17,7 @@ use crate::ui::rules_view::{RuleEditorModal, RulesViewState};
 use crate::ui::system_views::SystemViewsState;
 use crate::ui::theme::{apply_palette, mono, prop, with_alpha, ThemePalette};
 use crate::ui::traffic_graph::TrafficGraphState;
+use crate::ui::tricorder_view::TricorderViewState;
 use eframe::egui::{self, Color32, Rounding, Sense, Stroke, Vec2};
 use std::time::{Duration, Instant};
 
@@ -24,6 +30,7 @@ pub enum NavView {
     Connections,
     Rules,
     // SYSTEM (TMOG)
+    Tricorder,
     Processes,
     Performance,
     FlightRecorder,
@@ -44,6 +51,7 @@ impl NavView {
     ];
 
     pub const SYSTEM_GROUP: &'static [NavView] = &[
+        NavView::Tricorder,
         NavView::Processes,
         NavView::Performance,
         NavView::FlightRecorder,
@@ -61,6 +69,7 @@ impl NavView {
             NavView::TrafficGraph => "↔",
             NavView::Connections => "≡",
             NavView::Rules => "■",
+            NavView::Tricorder => "◈",
             NavView::Processes => "▸",
             NavView::Performance => "▲",
             NavView::FlightRecorder => "●",
@@ -79,6 +88,7 @@ impl NavView {
             NavView::TrafficGraph => "Traffic Graph",
             NavView::Connections => "Connections",
             NavView::Rules => "Firewall Rules",
+            NavView::Tricorder => "System Tricorder",
             NavView::Processes => "Processes",
             NavView::Performance => "Performance",
             NavView::FlightRecorder => "Flight Recorder",
@@ -97,6 +107,7 @@ impl NavView {
             NavView::TrafficGraph => "Interactive App ↔ Destination Flow Map & Charts",
             NavView::Connections => "Live Sockets, Per-IP Quick Block, DNS Cache & Trie",
             NavView::Rules => "Permanent & Temporary Kernel Firewall Enforcement",
+            NavView::Tricorder => "30 FPS Customisable Hardware Dashboard (ADLX / NVML / PDH / RAPL)",
             NavView::Processes => "Persistent-Identity Process Manager & Network Inspector",
             NavView::Performance => "CPU (P/E Cores), RAM, Multi-GPU, Adapters & Thermals",
             NavView::FlightRecorder => "Continuous Ring Buffer — Rewind & Inspect Spikes",
@@ -127,6 +138,17 @@ pub struct RustyTraceApp {
     perf_state: PerformanceViewState,
     flight_state: FlightRecorderViewState,
     sys_state: SystemViewsState,
+    tricorder_state: TricorderViewState,
+
+    // System tray & startup placement (System Tricorder options)
+    tray: SystemTrayController,
+    startup_mode: Option<StartupMode>,
+    startup_mode_applied: bool,
+    pre_tray_maximized: bool,
+    force_quit: bool,
+    last_titlebar_dark: Option<bool>,
+    last_window_rect: Option<(Option<f32>, Option<f32>, f32, f32, bool)>,
+    frame_counter: u64,
 
     // Shell modals / mini-mode
     show_settings: bool,
@@ -150,7 +172,7 @@ struct CaptureTourState {
 
 impl RustyTraceApp {
     pub fn new(cc: &eframe::CreationContext<'_>, trace_file: Option<TraceFile>) -> Self {
-        Self::new_with_options(cc, trace_file, None, None, None)
+        Self::new_with_startup(cc, trace_file, None, None, None, None)
     }
 
     pub fn new_with_options(
@@ -159,6 +181,24 @@ impl RustyTraceApp {
         initial_view_override: Option<NavView>,
         theme_override: Option<ThemeKind>,
         capture_tour_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self::new_with_startup(
+            cc,
+            trace_file,
+            initial_view_override,
+            theme_override,
+            capture_tour_dir,
+            None,
+        )
+    }
+
+    pub fn new_with_startup(
+        cc: &eframe::CreationContext<'_>,
+        trace_file: Option<TraceFile>,
+        initial_view_override: Option<NavView>,
+        theme_override: Option<ThemeKind>,
+        capture_tour_dir: Option<std::path::PathBuf>,
+        startup_mode: Option<StartupMode>,
     ) -> Self {
         let mut config = AppConfig::load().unwrap_or_default();
         let orig_theme = config.theme;
@@ -194,6 +234,9 @@ impl RustyTraceApp {
                     ("07_flight_recorder", NavView::FlightRecorder, ThemeKind::ObsidianDark, false),
                     ("08_dashboard_phosphor", NavView::Dashboard, ThemeKind::PhosphorGreen, false),
                     ("09_dashboard_light", NavView::Dashboard, ThemeKind::DaylightLight, false),
+                    ("10_tricorder_dark", NavView::Tricorder, ThemeKind::ObsidianDark, false),
+                    ("11_tricorder_edit", NavView::Tricorder, ThemeKind::ObsidianDark, true),
+                    ("12_tricorder_light", NavView::Tricorder, ThemeKind::DaylightLight, false),
                 ],
                 index: 0,
                 stage: 0,
@@ -201,6 +244,15 @@ impl RustyTraceApp {
                 orig_theme,
             }
         });
+
+        let tricorder_state = TricorderViewState::new();
+        let mut tray = SystemTrayController::new();
+        if tricorder_state.config.minimize_to_tray
+            || tricorder_state.config.close_to_tray
+            || matches!(startup_mode, Some(StartupMode::Tray))
+        {
+            let _ = tray.set_icon_visible(true);
+        }
 
         Self {
             palette,
@@ -218,6 +270,15 @@ impl RustyTraceApp {
             perf_state: PerformanceViewState::default(),
             flight_state: FlightRecorderViewState::default(),
             sys_state: SystemViewsState::default(),
+            tricorder_state,
+            tray,
+            startup_mode,
+            startup_mode_applied: false,
+            pre_tray_maximized: false,
+            force_quit: false,
+            last_titlebar_dark: None,
+            last_window_rect: None,
+            frame_counter: 0,
             show_settings: false,
             mini_mode: false,
             saved_window_size: Vec2::new(1440.0, 900.0),
@@ -244,7 +305,7 @@ impl RustyTraceApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::Normal,
             ));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(920.0, 600.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(640.0, 360.0)));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.saved_window_size));
         }
     }
@@ -263,6 +324,8 @@ impl RustyTraceApp {
                     toggle_mini = true;
                 } else if i.key_pressed(egui::Key::N) {
                     new_rule = true;
+                } else if i.key_pressed(egui::Key::T) {
+                    self.active_view = NavView::Tricorder;
                 } else if i.key_pressed(egui::Key::Num1) {
                     self.active_view = NavView::Dashboard;
                 } else if i.key_pressed(egui::Key::Num2) {
@@ -300,6 +363,175 @@ impl RustyTraceApp {
             self.config.ui_scale = (self.config.ui_scale + zoom_delta).clamp(0.7, 2.2);
             let _ = self.config.save();
         }
+        if self.active_view == NavView::Tricorder
+            && self.tricorder_state.focus_mode()
+            && !self.tricorder_state.edit_mode
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.tricorder_state.set_focus_mode(false);
+        }
+    }
+
+    fn sync_tray_visibility(&mut self) {
+        let want = self.tricorder_state.config.minimize_to_tray
+            || self.tricorder_state.config.close_to_tray
+            || self.tray.is_window_hidden();
+        let _ = self.tray.set_icon_visible(want);
+    }
+
+    fn save_window_placement(&mut self) {
+        let Some((x, y, w, h, maximized)) = self.last_window_rect else {
+            return;
+        };
+        if w < 320.0 || h < 200.0 {
+            return;
+        }
+        self.tricorder_state.config.window = Some(SavedWindowPlacement {
+            x,
+            y,
+            width: w,
+            height: h,
+            placement: if maximized { "maximized" } else { "normal" }.to_string(),
+        });
+        let _ = self.tricorder_state.config.save_default();
+    }
+
+    fn hide_to_tray(&mut self, save_placement: bool) -> bool {
+        if !self.tray.is_available() {
+            return false;
+        }
+        if save_placement {
+            self.pre_tray_maximized = self.tray.is_main_window_maximized();
+            self.save_window_placement();
+        }
+        self.tray.hide_main_window()
+    }
+
+    fn restore_from_tray(&mut self) {
+        let max = self.pre_tray_maximized;
+        self.tray.restore_main_window(max);
+        self.last_titlebar_dark = None;
+        self.sync_tray_visibility();
+    }
+
+    fn handle_tray_and_lifecycle(&mut self, ctx: &egui::Context) {
+        self.tray.capture_main_window();
+
+        if !self.startup_mode_applied && self.frame_counter >= 2 {
+            self.startup_mode_applied = true;
+            if let Some(mode) = self.startup_mode {
+                let tray_on = self.tricorder_state.config.minimize_to_tray
+                    || self.tricorder_state.config.close_to_tray;
+                match mode {
+                    StartupMode::Tray => {
+                        if !self.hide_to_tray(false) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                    }
+                    StartupMode::Minimized => {
+                        if !(tray_on && self.hide_to_tray(false)) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                    }
+                    StartupMode::Maximized => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    }
+                    StartupMode::Normal => {}
+                }
+            }
+        }
+
+        if !self.tray.is_window_hidden() && !self.tray.is_main_window_minimized() && !self.mini_mode
+        {
+            let maximized = self.tray.is_main_window_maximized();
+            ctx.input(|i| {
+                let vp = i.viewport();
+                if let Some(inner) = vp.inner_rect {
+                    if !maximized {
+                        let outer = vp.outer_rect;
+                        self.last_window_rect = Some((
+                            outer.map(|r| r.min.x),
+                            outer.map(|r| r.min.y),
+                            inner.width(),
+                            inner.height(),
+                            false,
+                        ));
+                    } else if let Some((x, y, w, h, _)) = self.last_window_rect {
+                        self.last_window_rect = Some((x, y, w, h, true));
+                    } else {
+                        self.last_window_rect =
+                            Some((None, None, inner.width(), inner.height(), true));
+                    }
+                }
+            });
+        }
+
+        for action in self.tray.drain_actions() {
+            match action {
+                TrayAction::Restore => self.restore_from_tray(),
+                TrayAction::ToggleVisibility => {
+                    if self.tray.is_window_hidden() || self.tray.is_main_window_minimized() {
+                        self.restore_from_tray();
+                    } else {
+                        let _ = self.hide_to_tray(true);
+                    }
+                }
+                TrayAction::OpenTricorder => {
+                    self.restore_from_tray();
+                    self.active_view = NavView::Tricorder;
+                }
+                TrayAction::OpenOptions => {
+                    self.restore_from_tray();
+                    self.tricorder_state.open_options_modal();
+                }
+                TrayAction::Quit => {
+                    self.force_quit = true;
+                    self.save_window_placement();
+                    let _ = self.tray.set_icon_visible(false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if self.tricorder_state.config.minimize_to_tray
+            && !self.tray.is_window_hidden()
+            && self.tray.is_available()
+            && self.tray.is_main_window_minimized()
+        {
+            self.pre_tray_maximized = self.last_window_rect.is_some_and(|(_, _, _, _, m)| m);
+            let _ = self.hide_to_tray(false);
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.tricorder_state.config.close_to_tray
+                && !self.force_quit
+                && !self.tray.is_window_hidden()
+                && self.tray.is_available()
+                && self.capture_tour.is_none()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                let _ = self.hide_to_tray(true);
+            } else {
+                if self.capture_tour.is_none() {
+                    self.save_window_placement();
+                }
+                let _ = self.tray.set_icon_visible(false);
+            }
+        }
+
+        let want_dark = if self.active_view == NavView::Tricorder {
+            match self.tricorder_state.config.theme_mode() {
+                TricorderThemeMode::Dark => true,
+                TricorderThemeMode::Light => false,
+                TricorderThemeMode::Auto => !self.palette.is_light,
+            }
+        } else {
+            !self.palette.is_light
+        };
+        if self.frame_counter >= 1 && self.last_titlebar_dark != Some(want_dark) {
+            sync_native_titlebar_theme(want_dark);
+            self.last_titlebar_dark = Some(want_dark);
+        }
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, kind: ThemeKind) {
@@ -317,6 +549,7 @@ impl RustyTraceApp {
         let p = self.palette;
         let mut open = self.show_settings;
         let mut save_clicked = false;
+        let mut tc_graph_dirty = false;
         let mut new_theme = self.config.theme;
 
         egui::Window::new("Settings — RustyTrace OG")
@@ -324,94 +557,274 @@ impl RustyTraceApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(440.0)
-            .min_width(440.0)
+            .default_width(470.0)
+            .min_width(470.0)
             .show(ctx, |ui| {
-                egui::Grid::new("settings_grid")
-                    .num_columns(2)
-                    .spacing([18.0, 10.0])
+                egui::ScrollArea::vertical()
+                    .max_height(560.0)
                     .show(ui, |ui| {
-                        ui.label("Visual Theme");
-                        egui::ComboBox::from_id_salt("settings_theme_cb")
-                            .selected_text(new_theme.label())
-                            .show_ui(ui, |ui| {
-                                for &t in ThemeKind::ALL {
-                                    ui.selectable_value(&mut new_theme, t, t.label());
-                                }
+                        egui::Grid::new("settings_grid")
+                            .num_columns(2)
+                            .spacing([18.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label("Visual Theme");
+                                egui::ComboBox::from_id_salt("settings_theme_cb")
+                                    .selected_text(new_theme.label())
+                                    .show_ui(ui, |ui| {
+                                        for &t in ThemeKind::ALL {
+                                            ui.selectable_value(&mut new_theme, t, t.label());
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Telemetry Interval (ms)");
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.config.refresh_interval_ms,
+                                        250..=5000,
+                                    )
+                                    .suffix(" ms"),
+                                );
+                                ui.end_row();
+
+                                ui.label("Animation Rate (Hz)");
+                                ui.add(
+                                    egui::Slider::new(&mut self.config.target_fps, 10..=60)
+                                        .suffix(" Hz"),
+                                );
+                                ui.end_row();
+
+                                ui.label("UI Zoom Scale");
+                                ui.add(
+                                    egui::Slider::new(&mut self.config.ui_scale, 0.7..=2.0)
+                                        .step_by(0.05)
+                                        .suffix("×"),
+                                );
+                                ui.end_row();
+
+                                ui.label("Flight Recorder Window");
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.config.flight_recorder_seconds,
+                                        120..=3600,
+                                    )
+                                    .suffix(" s"),
+                                );
+                                ui.end_row();
+
+                                ui.label("CPU Spike Marker (%)");
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.config.cpu_spike_threshold,
+                                        30.0..=98.0,
+                                    )
+                                    .suffix("%"),
+                                );
+                                ui.end_row();
                             });
-                        ui.end_row();
 
-                        ui.label("Telemetry Interval (ms)");
-                        ui.add(
-                            egui::Slider::new(&mut self.config.refresh_interval_ms, 250..=5000)
-                                .suffix(" ms"),
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.config.kill_existing_on_block,
+                            "Kill existing TCP sockets when adding a Block rule",
                         );
-                        ui.end_row();
-
-                        ui.label("Animation Rate (Hz)");
-                        ui.add(
-                            egui::Slider::new(&mut self.config.target_fps, 10..=60).suffix(" Hz"),
+                        ui.checkbox(
+                            &mut self.config.reverse_dns_enabled,
+                            "Background reverse DNS (PTR) lookups for remote IPs",
                         );
-                        ui.end_row();
-
-                        ui.label("UI Zoom Scale");
-                        ui.add(
-                            egui::Slider::new(&mut self.config.ui_scale, 0.7..=2.0)
-                                .step_by(0.05)
-                                .suffix("×"),
+                        ui.checkbox(
+                            &mut self.config.mini_mode_always_on_top,
+                            "Keep Mini-Mode floating widget always on top",
                         );
-                        ui.end_row();
 
-                        ui.label("Flight Recorder Window");
-                        ui.add(
-                            egui::Slider::new(
-                                &mut self.config.flight_recorder_seconds,
-                                120..=3600,
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Graph-Darstellung (pro Ansicht)")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(p.accent),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("↺ Standards")
+                                        .on_hover_text(
+                                            "Alle TMOG-Ansichten auf Oszilloskop, Tricorder auf Tricorder Classic (3s) zurücksetzen",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.config.dashboard_graph_style =
+                                            GraphStyle::TmogOscilloscope;
+                                        self.config.performance_graph_style =
+                                            GraphStyle::TmogOscilloscope;
+                                        self.config.flight_graph_style =
+                                            GraphStyle::TmogOscilloscope;
+                                        self.config.traffic_graph_style =
+                                            GraphStyle::TmogOscilloscope;
+                                        self.config.processes_graph_style =
+                                            GraphStyle::TmogOscilloscope;
+                                        self.config.mini_graph_style =
+                                            GraphStyle::TmogOscilloscope;
+                                        self.config.sidebar_graph_style =
+                                            GraphStyle::TmogOscilloscope;
+                                        self.tricorder_state.config.graph_style =
+                                            GraphStyle::TricorderClassic;
+                                        self.tricorder_state.config.time_window =
+                                            TricorderTimeWindow::Live3s;
+                                        tc_graph_dirty = true;
+                                    }
+                                    ui.menu_button("Auf alle anwenden", |ui| {
+                                        ui.set_min_width(195.0);
+                                        for &st in GraphStyle::ALL {
+                                            if ui
+                                                .button(st.label())
+                                                .on_hover_text(st.description())
+                                                .clicked()
+                                            {
+                                                self.config.dashboard_graph_style = st;
+                                                self.config.performance_graph_style = st;
+                                                self.config.flight_graph_style = st;
+                                                self.config.traffic_graph_style = st;
+                                                self.config.processes_graph_style = st;
+                                                self.config.mini_graph_style = st;
+                                                self.config.sidebar_graph_style = st;
+                                                self.tricorder_state.config.graph_style = st;
+                                                tc_graph_dirty = true;
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        egui::Grid::new("settings_graphs_grid")
+                            .num_columns(2)
+                            .spacing([18.0, 5.0])
+                            .show(ui, |ui| {
+                                ui.label("System Tricorder (Std: Classic)");
+                                ui.horizontal(|ui| {
+                                    if graph_style_picker(
+                                        ui,
+                                        "set_gs_tricorder",
+                                        &mut self.tricorder_state.config.graph_style,
+                                        GraphStyle::TricorderClassic,
+                                        124.0,
+                                    ) {
+                                        tc_graph_dirty = true;
+                                    }
+                                    let prev_w = self.tricorder_state.config.time_window;
+                                    egui::ComboBox::from_id_salt("set_tw_tricorder")
+                                        .selected_text(prev_w.short_label())
+                                        .width(54.0)
+                                        .show_ui(ui, |ui| {
+                                            for &w in TricorderTimeWindow::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.tricorder_state.config.time_window,
+                                                    w,
+                                                    w.label(),
+                                                );
+                                            }
+                                        });
+                                    if self.tricorder_state.config.time_window != prev_w {
+                                        tc_graph_dirty = true;
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label("Dashboard (KPIs & Oszilloskope)");
+                                graph_style_picker(
+                                    ui,
+                                    "set_gs_dashboard",
+                                    &mut self.config.dashboard_graph_style,
+                                    GraphStyle::TmogOscilloscope,
+                                    184.0,
+                                );
+                                ui.end_row();
+
+                                ui.label("Performance (TMOG)");
+                                graph_style_picker(
+                                    ui,
+                                    "set_gs_perf",
+                                    &mut self.config.performance_graph_style,
+                                    GraphStyle::TmogOscilloscope,
+                                    184.0,
+                                );
+                                ui.end_row();
+
+                                ui.label("Flight Recorder Timeline");
+                                graph_style_picker(
+                                    ui,
+                                    "set_gs_flight",
+                                    &mut self.config.flight_graph_style,
+                                    GraphStyle::TmogOscilloscope,
+                                    184.0,
+                                );
+                                ui.end_row();
+
+                                ui.label("Traffic Graph (Bandwidth Charts)");
+                                graph_style_picker(
+                                    ui,
+                                    "set_gs_traffic",
+                                    &mut self.config.traffic_graph_style,
+                                    GraphStyle::TmogOscilloscope,
+                                    184.0,
+                                );
+                                ui.end_row();
+
+                                ui.label("Processes (Inspector Sparklines)");
+                                graph_style_picker(
+                                    ui,
+                                    "set_gs_proc",
+                                    &mut self.config.processes_graph_style,
+                                    GraphStyle::TmogOscilloscope,
+                                    184.0,
+                                );
+                                ui.end_row();
+
+                                ui.label("Mini-Mode Widget");
+                                graph_style_picker(
+                                    ui,
+                                    "set_gs_mini",
+                                    &mut self.config.mini_graph_style,
+                                    GraphStyle::TmogOscilloscope,
+                                    184.0,
+                                );
+                                ui.end_row();
+
+                                ui.label("Sidebar CPU Sparkline");
+                                graph_style_picker(
+                                    ui,
+                                    "set_gs_sidebar",
+                                    &mut self.config.sidebar_graph_style,
+                                    GraphStyle::TmogOscilloscope,
+                                    184.0,
+                                );
+                                ui.end_row();
+                            });
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Config: {}\nRules:  {}",
+                                AppConfig::config_path().display(),
+                                crate::core::rule_store::rules_path().display()
+                            ))
+                            .font(mono(9.5))
+                            .color(p.text_dim),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Shortcuts: Ctrl+1..9 switch views · Ctrl+T Tricorder · Ctrl+N new rule · Ctrl+M mini-mode · Ctrl+/- zoom",
                             )
-                            .suffix(" s"),
+                            .size(10.0)
+                            .color(p.text_muted),
                         );
-                        ui.end_row();
-
-                        ui.label("CPU Spike Marker (%)");
-                        ui.add(
-                            egui::Slider::new(&mut self.config.cpu_spike_threshold, 30.0..=98.0)
-                                .suffix("%"),
-                        );
-                        ui.end_row();
                     });
-
-                ui.add_space(6.0);
-                ui.checkbox(
-                    &mut self.config.kill_existing_on_block,
-                    "Kill existing TCP sockets when adding a Block rule",
-                );
-                ui.checkbox(
-                    &mut self.config.reverse_dns_enabled,
-                    "Background reverse DNS (PTR) lookups for remote IPs",
-                );
-                ui.checkbox(
-                    &mut self.config.mini_mode_always_on_top,
-                    "Keep Mini-Mode floating widget always on top",
-                );
-
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Config: {}\nRules:  {}",
-                        AppConfig::config_path().display(),
-                        crate::core::rule_store::rules_path().display()
-                    ))
-                    .font(mono(9.5))
-                    .color(p.text_dim),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Shortcuts: Ctrl+1..9 switch views · Ctrl+N new rule · Ctrl+M mini-mode · Ctrl+/- zoom",
-                    )
-                    .size(10.0)
-                    .color(p.text_muted),
-                );
 
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -424,7 +837,12 @@ impl RustyTraceApp {
         if new_theme != self.config.theme {
             self.set_theme(ctx, new_theme);
         }
+        if tc_graph_dirty {
+            let _ = self.tricorder_state.config.save_default();
+            let _ = self.config.save();
+        }
         if save_clicked {
+            let _ = self.tricorder_state.config.save_default();
             let _ = self.config.save();
             self.hub.send(HubCommand::UpdateConfig {
                 refresh_ms: self.config.refresh_interval_ms,
@@ -445,24 +863,74 @@ impl eframe::App for RustyTraceApp {
             self.set_theme(ctx, self.config.theme);
         }
         ctx.set_zoom_factor(self.config.ui_scale.clamp(0.7, 2.2));
+        self.frame_counter += 1;
+        self.handle_tray_and_lifecycle(ctx);
         self.handle_shortcuts(ctx);
+
+        let is_tricorder = self.active_view == NavView::Tricorder;
+        let hidden_in_tray = self.tray.is_window_hidden();
+        self.tricorder_state
+            .set_active_and_paused(is_tricorder && !self.mini_mode, hidden_in_tray);
+
+        if hidden_in_tray {
+            ctx.request_repaint_after(Duration::from_millis(180));
+            return;
+        }
 
         let snap = self.hub.snapshot();
         let p = self.palette;
 
-        // Smooth 60Hz repaint on Traffic Graph (animated flow pulses); efficient adaptive cadence elsewhere!
-        let fps = if self.active_view == NavView::TrafficGraph {
-            self.config.target_fps.clamp(15, 60)
+        // Smooth 60Hz repaint on Traffic Graph, crisp 30 FPS on System Tricorder, adaptive elsewhere!
+        if is_tricorder && !self.mini_mode {
+            ctx.request_repaint_after(Duration::from_millis(33));
         } else {
-            self.config.target_fps.clamp(4, 30)
-        };
-        ctx.request_repaint_after(Duration::from_millis((1000 / fps.max(1)) as u64));
+            let fps = if self.active_view == NavView::TrafficGraph {
+                self.config.target_fps.clamp(15, 60)
+            } else {
+                self.config.target_fps.clamp(4, 30)
+            };
+            ctx.request_repaint_after(Duration::from_millis((1000 / fps.max(1)) as u64));
+        }
 
         // ── Floating Compact Mini-Mode ──────────────────────────────────────
         if self.mini_mode {
-            if crate::ui::mini_mode::render(ctx, &p, &snap) {
+            let (exit_mini, style_changed) = crate::ui::mini_mode::render(
+                ctx,
+                &p,
+                &snap,
+                &mut self.config.mini_graph_style,
+            );
+            if style_changed {
+                let _ = self.config.save();
+            }
+            if exit_mini {
                 self.toggle_mini_mode(ctx);
             }
+            return;
+        }
+
+        // ── Full-Window Tricorder Focus Mode (hide sidebar / bars) ──────────
+        if is_tricorder && self.tricorder_state.focus_mode() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(p.bg).inner_margin(egui::Margin::ZERO))
+                .show(ctx, |ui| {
+                    let ev = self.tricorder_state.render(ctx, ui, &p);
+                    if ev.tray_config_changed {
+                        self.sync_tray_visibility();
+                    }
+                    if let Some((ok, msg)) = ev.toast {
+                        self.local_toast = Some((Instant::now(), ok, msg));
+                    }
+                    if let Some(dark) = ev.titlebar_dark_override {
+                        sync_native_titlebar_theme(dark);
+                        self.last_titlebar_dark = Some(dark);
+                    }
+                    if let Some(next) = ev.navigate_to {
+                        self.tricorder_state.set_focus_mode(false);
+                        self.active_view = next;
+                    }
+                });
+            self.step_capture_tour(ctx, snap.tick);
             return;
         }
 
@@ -695,23 +1163,60 @@ impl eframe::App for RustyTraceApp {
 
                 ui.add_space(10.0);
 
-                // Micro live CPU / RAM / NET vitals card in sidebar
+                // Micro live CPU / RAM / NET vitals card in sidebar (right-click changes graph style)
+                let mut sidebar_style_changed = false;
                 egui::Frame::none()
                     .fill(p.card)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .rounding(Rounding::same(6.0))
                     .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                     .show(ui, |ui| {
-                        let (sr, _) =
-                            ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
-                        paint_sparkline(
+                        let (sr, sresp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 22.0),
+                            Sense::click(),
+                        );
+                        paint_sparkline_styled(
                             ui.painter(),
                             sr,
                             &snap.cpu_history,
                             p.accent,
                             Some(100.0),
                             p.crt_glow,
+                            p.is_light,
+                            self.config.sidebar_graph_style,
                         );
+                        sresp
+                            .on_hover_text(format!(
+                                "CPU-Sparkline ({})\nRechtsklick: Graph-Stil ändern",
+                                self.config.sidebar_graph_style.label()
+                            ))
+                            .context_menu(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Sidebar Graph-Stil")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(p.text_muted),
+                                );
+                                ui.separator();
+                                for &st in GraphStyle::ALL {
+                                    let lbl = if st == GraphStyle::TmogOscilloscope {
+                                        format!("{}  (Std)", st.label())
+                                    } else {
+                                        st.label().to_string()
+                                    };
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.sidebar_graph_style,
+                                            st,
+                                            lbl,
+                                        )
+                                        .clicked()
+                                    {
+                                        sidebar_style_changed = true;
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(format!("CPU {:.0}%", snap.cpu_global_pct))
@@ -727,6 +1232,9 @@ impl eframe::App for RustyTraceApp {
                             });
                         });
                     });
+                if sidebar_style_changed {
+                    let _ = self.config.save();
+                }
 
                 ui.add_space(10.0);
 
@@ -766,6 +1274,7 @@ impl eframe::App for RustyTraceApp {
                     ui.add_space(3.0);
                     for &view in NavView::SYSTEM_GROUP {
                         let badge = match view {
+                            NavView::Tricorder => Some(("30Hz".to_string(), p.green)),
                             NavView::Processes => {
                                 Some((snap.processes.len().to_string(), p.text_muted))
                             }
@@ -794,7 +1303,17 @@ impl eframe::App for RustyTraceApp {
             )
             .show(ctx, |ui| match self.active_view {
                 NavView::Dashboard => {
-                    let res = crate::ui::dashboard::render(ui, &p, &snap, &self.hub, kill_existing);
+                    let res = crate::ui::dashboard::render(
+                        ui,
+                        &p,
+                        &snap,
+                        &self.hub,
+                        kill_existing,
+                        &mut self.config.dashboard_graph_style,
+                    );
+                    if res.graph_style_changed {
+                        let _ = self.config.save();
+                    }
                     if let Some(filter) = res.filter_connections_by {
                         self.conn_state.search = filter;
                     }
@@ -803,7 +1322,7 @@ impl eframe::App for RustyTraceApp {
                     }
                 }
                 NavView::TrafficGraph => {
-                    if let Some(req) = crate::ui::traffic_graph::render(
+                    let (req, style_changed) = crate::ui::traffic_graph::render(
                         ui,
                         &p,
                         &snap,
@@ -811,7 +1330,12 @@ impl eframe::App for RustyTraceApp {
                         &mut self.graph_state,
                         kill_existing,
                         anim_time,
-                    ) {
+                        &mut self.config.traffic_graph_style,
+                    );
+                    if style_changed {
+                        let _ = self.config.save();
+                    }
+                    if let Some(req) = req {
                         self.rule_modal.open_from_request(req, kill_existing);
                     }
                 }
@@ -839,29 +1363,65 @@ impl eframe::App for RustyTraceApp {
                         kill_existing,
                     );
                 }
+                NavView::Tricorder => {
+                    let ev = self.tricorder_state.render(ctx, ui, &p);
+                    if ev.tray_config_changed {
+                        self.sync_tray_visibility();
+                    }
+                    if let Some((ok, msg)) = ev.toast {
+                        self.local_toast = Some((Instant::now(), ok, msg));
+                    }
+                    if let Some(dark) = ev.titlebar_dark_override {
+                        sync_native_titlebar_theme(dark);
+                        self.last_titlebar_dark = Some(dark);
+                    }
+                    if let Some(next) = ev.navigate_to {
+                        self.active_view = next;
+                    }
+                }
                 NavView::Processes => {
-                    if let Some(req) = crate::ui::processes_view::render(
+                    let (req, style_changed) = crate::ui::processes_view::render(
                         ui,
                         &p,
                         &snap,
                         &self.hub,
                         &mut self.proc_state,
                         kill_existing,
-                    ) {
+                        &mut self.config.processes_graph_style,
+                    );
+                    if style_changed {
+                        let _ = self.config.save();
+                    }
+                    if let Some(req) = req {
                         self.rule_modal.open_from_request(req, kill_existing);
                     }
                 }
                 NavView::Performance => {
-                    crate::ui::performance_view::render(ui, &p, &snap, &mut self.perf_state);
+                    let res = crate::ui::performance_view::render(
+                        ui,
+                        &p,
+                        &snap,
+                        &mut self.perf_state,
+                        &mut self.config.performance_graph_style,
+                    );
+                    if res.graph_style_changed {
+                        let _ = self.config.save();
+                    }
+                    if let Some(next) = res.navigate_to {
+                        self.active_view = next;
+                    }
                 }
                 NavView::FlightRecorder => {
-                    crate::ui::flight_recorder_view::render(
+                    if crate::ui::flight_recorder_view::render(
                         ui,
                         &p,
                         &snap,
                         &self.hub,
                         &mut self.flight_state,
-                    );
+                        &mut self.config.flight_graph_style,
+                    ) {
+                        let _ = self.config.save();
+                    }
                 }
                 NavView::AppHistory => {
                     crate::ui::system_views::render_app_history(
@@ -922,6 +1482,15 @@ impl eframe::App for RustyTraceApp {
         // ── Modals ──────────────────────────────────────────────────────────
         crate::ui::rules_view::draw_modal(ctx, &p, &snap, &self.hub, &mut self.rule_modal);
         self.draw_settings_modal(ctx);
+        if self.active_view != NavView::Tricorder {
+            let ev = self.tricorder_state.render_detached_modals(ctx, &p);
+            if ev.tray_config_changed {
+                self.sync_tray_visibility();
+            }
+            if let Some((ok, msg)) = ev.toast {
+                self.local_toast = Some((Instant::now(), ok, msg));
+            }
+        }
 
         // ── Optional GPU Framebuffer Capture Tour (`--capture-tour <dir>`) ─
         self.step_capture_tour(ctx, snap.tick);
@@ -959,6 +1528,7 @@ impl RustyTraceApp {
                 apply_palette(ctx, &self.palette);
                 self.last_applied_theme = Some(tour.orig_theme);
                 self.capture_tour = None;
+                self.force_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
@@ -976,10 +1546,23 @@ impl RustyTraceApp {
             apply_palette(ctx, &self.palette);
             self.last_applied_theme = Some(theme_kind);
         }
-        self.rule_modal.open = open_modal;
+        if view == NavView::Tricorder {
+            self.tricorder_state.edit_mode = open_modal;
+            self.rule_modal.open = false;
+            self.tricorder_state.config.set_theme_mode(if theme_kind == ThemeKind::DaylightLight {
+                TricorderThemeMode::Light
+            } else {
+                TricorderThemeMode::Dark
+            });
+        } else {
+            self.tricorder_state.edit_mode = false;
+            self.rule_modal.open = open_modal;
+        }
 
         let wait_needed = if tour.index == 0 {
             Duration::from_millis(3200)
+        } else if view == NavView::Tricorder && !open_modal {
+            Duration::from_millis(1200)
         } else {
             Duration::from_millis(350)
         };
@@ -994,6 +1577,7 @@ impl RustyTraceApp {
             tour.stage_since = Instant::now();
             if tour.index >= tour.steps.len() {
                 self.capture_tour = None;
+                self.force_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }

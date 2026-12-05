@@ -2,6 +2,7 @@
 use crate::platform::CoreKind;
 use crate::telemetry::disk_analyzer::DiskItem;
 use crate::telemetry::flight_recorder::{FlightFrame, SpikeKind};
+use crate::types::GraphStyle;
 use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
 
@@ -127,6 +128,608 @@ pub fn section_heading(ui: &mut egui::Ui, p: &ThemePalette, title: &str, subtitl
     });
 }
 
+// ── Graph Style Picker Widget & Shared Multi-Style Vector Engine ────────────
+
+/// Compact dropdown allowing the user to switch between all 10 `GraphStyle` modes.
+/// Marks `default_style` with `· Standard` and returns `true` when the selection changed.
+pub fn graph_style_picker(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    style: &mut GraphStyle,
+    default_style: GraphStyle,
+    width: f32,
+) -> bool {
+    let before = *style;
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(egui::RichText::new(style.short_label()).size(10.5))
+        .width(width)
+        .show_ui(ui, |ui| {
+            ui.set_min_width(210.0);
+            for &candidate in GraphStyle::ALL {
+                let text = if candidate == default_style {
+                    format!("{}  (Std)", candidate.label())
+                } else {
+                    candidate.label().to_string()
+                };
+                ui.selectable_value(style, candidate, text)
+                    .on_hover_text(candidate.description());
+            }
+        })
+        .response
+        .on_hover_text(format!(
+            "Graph-Darstellung: {}\n{}",
+            style.label(),
+            style.description()
+        ));
+    *style != before
+}
+
+/// Parameters controlling a single rendered data series inside `paint_series_styled`.
+#[derive(Clone, Copy)]
+pub struct SeriesOpts {
+    pub is_light: bool,
+    pub crt_glow: bool,
+    pub stroke_width: f32,
+    pub fill_alpha: u8,
+    pub show_endpoint_dot: bool,
+    /// `(series_index, total_series)` — used for side-by-side dual bars and multi-series opacity.
+    pub series_slot: (usize, usize),
+}
+
+impl Default for SeriesOpts {
+    fn default() -> Self {
+        Self {
+            is_light: false,
+            crt_glow: false,
+            stroke_width: 1.8,
+            fill_alpha: 68,
+            show_endpoint_dot: true,
+            series_slot: (0, 1),
+        }
+    }
+}
+
+/// Paint the background grid matching `style` inside `plot`.
+pub fn paint_plot_grid(
+    painter: &egui::Painter,
+    plot: Rect,
+    grid_color: Color32,
+    style: GraphStyle,
+    large: bool,
+) {
+    if plot.width() < 4.0 || plot.height() < 3.0 {
+        return;
+    }
+    match style {
+        GraphStyle::TricorderClassic => {
+            // Fixed 25 px horizontal pitch + 25/50/75 % value lines (exact Tricorder v2.7.9 look)
+            let pitch = 25.0_f32;
+            let mut x = plot.min.x + pitch;
+            while x < plot.max.x {
+                painter.line_segment(
+                    [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+                    Stroke::new(0.8_f32, grid_color),
+                );
+                x += pitch;
+            }
+            for q in 1..=3 {
+                let y = plot.min.y + plot.height() * (q as f32 / 4.0);
+                painter.line_segment(
+                    [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
+                    Stroke::new(0.8_f32, grid_color),
+                );
+            }
+        }
+        GraphStyle::HeatmapRibbon => {
+            for q in 1..=3 {
+                let y = plot.min.y + plot.height() * (q as f32 / 4.0);
+                painter.line_segment(
+                    [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
+                    Stroke::new(0.6_f32, with_alpha(grid_color, 110)),
+                );
+            }
+        }
+        GraphStyle::LedSegments => {
+            for q in 1..=3 {
+                let y = plot.min.y + plot.height() * (q as f32 / 4.0);
+                painter.line_segment(
+                    [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
+                    Stroke::new(0.6_f32, with_alpha(grid_color, 95)),
+                );
+            }
+        }
+        _ => {
+            // Precision oscilloscope grid (4 horizontal intervals + 8 vertical intervals)
+            let h_range = if large { 0..=4 } else { 1..=3 };
+            for i in h_range {
+                let y = plot.min.y + plot.height() * (i as f32 / 4.0);
+                painter.line_segment(
+                    [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
+                    Stroke::new(if large { 1.0_f32 } else { 0.75_f32 }, grid_color),
+                );
+            }
+            let v_divs = if large { 8 } else if plot.width() > 160.0 { 8 } else { 4 };
+            for i in 1..v_divs {
+                let x = plot.min.x + plot.width() * (i as f32 / v_divs as f32);
+                painter.line_segment(
+                    [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+                    Stroke::new(0.7_f32, with_alpha(grid_color, 165)),
+                );
+            }
+        }
+    }
+}
+
+/// Paint a flat uniform-alpha area under `pts` (authentic System Tricorder look).
+pub fn paint_flat_area_under_curve(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    bottom_y: f32,
+    fill_color: Color32,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.vertices.reserve(pts.len() * 2);
+    mesh.indices.reserve((pts.len() - 1) * 6);
+    for &pt in pts {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: pt,
+            uv: egui::epaint::WHITE_UV,
+            color: fill_color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(pt.x, bottom_y),
+            uv: egui::epaint::WHITE_UV,
+            color: fill_color,
+        });
+    }
+    for i in 0..(pts.len() - 1) as u32 {
+        let a = i * 2;
+        mesh.indices
+            .extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Downsample `data` into `bins` buckets preserving peaks (max per bucket) so spikes stay visible.
+fn bin_series_max(data: &[f32], bins: usize) -> Vec<f32> {
+    if data.is_empty() || bins == 0 {
+        return Vec::new();
+    }
+    if data.len() <= bins {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(bins);
+    let n = data.len();
+    for b in 0..bins {
+        let lo = b * n / bins;
+        let hi = ((b + 1) * n / bins).max(lo + 1).min(n);
+        let m = data[lo..hi]
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0_f32, f32::max);
+        out.push(m);
+    }
+    out
+}
+
+/// Subdivide `pts` using a clamped Catmull-Rom cubic spline (zero overshoot outside `[min_y, max_y]`).
+fn catmull_rom_subdivide(pts: &[Pos2], min_y: f32, max_y: f32, steps: usize) -> Vec<Pos2> {
+    let n = pts.len();
+    if n < 3 || steps <= 1 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity((n - 1) * steps + 1);
+    for i in 0..(n - 1) {
+        let p0 = pts[i.saturating_sub(1)];
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = pts[(i + 2).min(n - 1)];
+        for s in 0..steps {
+            let t = s as f32 / steps as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * ((2.0 * p1.x)
+                    + (-p0.x + p2.x) * t
+                    + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+                    + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+            let y = 0.5
+                * ((2.0 * p1.y)
+                    + (-p0.y + p2.y) * t
+                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            out.push(Pos2::new(x, y.clamp(min_y, max_y)));
+        }
+    }
+    out.push(pts[n - 1]);
+    out
+}
+
+fn build_stepped_pts(pts: &[Pos2]) -> Vec<Pos2> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(pts.len() * 2);
+    out.push(pts[0]);
+    for i in 1..pts.len() {
+        out.push(Pos2::new(pts[i].x, pts[i - 1].y));
+        out.push(pts[i]);
+    }
+    out
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let r = (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8;
+    let g = (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8;
+    let bl = (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8;
+    Color32::from_rgb(r, g, bl)
+}
+
+fn thermal_color(norm: f32, accent: Color32, is_light: bool) -> Color32 {
+    let n = norm.clamp(0.0, 1.0);
+    let cool = if is_light {
+        Color32::from_rgb(42, 130, 178)
+    } else {
+        Color32::from_rgb(20, 120, 170)
+    };
+    let amber = if is_light {
+        Color32::from_rgb(212, 130, 12)
+    } else {
+        Color32::from_rgb(255, 190, 56)
+    };
+    let hot = if is_light {
+        Color32::from_rgb(210, 38, 56)
+    } else {
+        Color32::from_rgb(255, 68, 92)
+    };
+    if n < 0.35 {
+        lerp_color(cool, accent, n / 0.35)
+    } else if n < 0.72 {
+        lerp_color(accent, amber, (n - 0.35) / 0.37)
+    } else {
+        lerp_color(amber, hot, (n - 0.72) / 0.28)
+    }
+}
+
+/// Core 10-style pure-vector series painter shared across all RustyTrace & Tricorder charts.
+pub fn paint_series_styled(
+    painter: &egui::Painter,
+    plot: Rect,
+    data: &[f32],
+    max_v: f32,
+    color: Color32,
+    style: GraphStyle,
+    opts: SeriesOpts,
+) {
+    if data.len() < 2 || plot.width() < 4.0 || plot.height() < 3.0 {
+        return;
+    }
+    let max_v = max_v.max(0.0001);
+    let (slot_idx, slot_total) = (opts.series_slot.0, opts.series_slot.1.max(1));
+    let is_multi = slot_total > 1;
+    let cp = painter.with_clip_rect(plot);
+
+    match style {
+        GraphStyle::TmogOscilloscope => {
+            let pts = map_series_to_rect(data, plot, max_v);
+            if opts.fill_alpha > 0 {
+                paint_area_under_curve(&cp, &pts, plot.max.y, with_alpha(color, opts.fill_alpha));
+            }
+            if opts.crt_glow {
+                cp.add(Shape::line(
+                    pts.clone(),
+                    Stroke::new(opts.stroke_width + 2.4, with_alpha(color, 58)),
+                ));
+            }
+            cp.add(Shape::line(pts.clone(), Stroke::new(opts.stroke_width, color)));
+            if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                if let Some(&last) = pts.last() {
+                    cp.circle_filled(last, 2.7, color);
+                }
+            }
+        }
+        GraphStyle::TricorderClassic => {
+            let pts = map_series_to_rect(data, plot, max_v);
+            let alpha = if is_multi {
+                (opts.fill_alpha / 2).clamp(18, 36)
+            } else if opts.is_light {
+                46
+            } else {
+                36
+            };
+            paint_flat_area_under_curve(&cp, &pts, plot.max.y, with_alpha(color, alpha));
+            if opts.crt_glow {
+                cp.add(Shape::line(
+                    pts.clone(),
+                    Stroke::new(opts.stroke_width + 1.8, with_alpha(color, 52)),
+                ));
+            }
+            cp.add(Shape::line(pts, Stroke::new(opts.stroke_width.max(1.6), color)));
+        }
+        GraphStyle::SmoothSpline => {
+            let raw = map_series_to_rect(data, plot, max_v);
+            let steps = if raw.len() > 140 { 2 } else { 4 };
+            let pts = catmull_rom_subdivide(&raw, plot.min.y, plot.max.y, steps);
+            if opts.fill_alpha > 0 {
+                paint_area_under_curve(&cp, &pts, plot.max.y, with_alpha(color, opts.fill_alpha));
+            }
+            if opts.crt_glow {
+                cp.add(Shape::line(
+                    pts.clone(),
+                    Stroke::new(opts.stroke_width + 2.2, with_alpha(color, 52)),
+                ));
+            }
+            cp.add(Shape::line(pts.clone(), Stroke::new(opts.stroke_width, color)));
+            if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                if let Some(&last) = pts.last() {
+                    cp.circle_filled(last, 2.8, color);
+                }
+            }
+        }
+        GraphStyle::Stepped => {
+            let raw = map_series_to_rect(data, plot, max_v);
+            let pts = build_stepped_pts(&raw);
+            if opts.fill_alpha > 0 {
+                paint_area_under_curve(
+                    &cp,
+                    &pts,
+                    plot.max.y,
+                    with_alpha(color, (opts.fill_alpha as f32 * 0.78) as u8),
+                );
+            }
+            cp.add(Shape::line(pts, Stroke::new(opts.stroke_width, color)));
+        }
+        GraphStyle::LineOnly => {
+            let pts = map_series_to_rect(data, plot, max_v);
+            cp.add(Shape::line(pts.clone(), Stroke::new(opts.stroke_width + 0.2, color)));
+            if opts.show_endpoint_dot && plot.height() >= 16.0 {
+                if let Some(&last) = pts.last() {
+                    cp.circle_filled(last, 2.6, color);
+                }
+            }
+        }
+        GraphStyle::NeonGlow => {
+            let raw = map_series_to_rect(data, plot, max_v);
+            let pts = if raw.len() <= 160 {
+                catmull_rom_subdivide(&raw, plot.min.y, plot.max.y, 2)
+            } else {
+                raw
+            };
+            let glow_alpha = if opts.is_light { 34 } else { 42 };
+            paint_area_under_curve(
+                &cp,
+                &pts,
+                plot.max.y,
+                with_alpha(color, (opts.fill_alpha as f32 * 0.65) as u8),
+            );
+            cp.add(Shape::line(
+                pts.clone(),
+                Stroke::new(opts.stroke_width + 6.5, with_alpha(color, glow_alpha / 2)),
+            ));
+            cp.add(Shape::line(
+                pts.clone(),
+                Stroke::new(opts.stroke_width + 3.2, with_alpha(color, glow_alpha + 28)),
+            ));
+            cp.add(Shape::line(pts.clone(), Stroke::new(opts.stroke_width + 0.3, color)));
+            if !opts.is_light && plot.height() >= 14.0 {
+                let core = lerp_color(color, Color32::WHITE, 0.55);
+                cp.add(Shape::line(pts.clone(), Stroke::new(0.85_f32, core)));
+            }
+            if opts.show_endpoint_dot && plot.height() >= 14.0 {
+                if let Some(&last) = pts.last() {
+                    cp.circle_filled(last, 5.5, with_alpha(color, 75));
+                    cp.circle_filled(last, 2.5, if opts.is_light { color } else { Color32::WHITE });
+                }
+            }
+        }
+        GraphStyle::Bars => {
+            let min_pitch = if slot_total == 2 { 7.0 } else { 4.2 };
+            let max_bins = (plot.width() / min_pitch).floor().max(4.0) as usize;
+            let vals = bin_series_max(data, max_bins);
+            let count = vals.len().max(1);
+            let cell_w = plot.width() / count as f32;
+            let bar_alpha = if is_multi { 155 } else if opts.is_light { 185 } else { 170 };
+            let gap = if cell_w >= 6.0 { 1.2 } else { 0.4 };
+
+            for (i, &v) in vals.iter().enumerate() {
+                let norm = (v / max_v).clamp(0.0, 1.0);
+                let bh = norm * plot.height();
+                if bh < 0.6 {
+                    continue;
+                }
+                let (x0, bw) = if slot_total == 2 {
+                    let sub_w = ((cell_w - gap) * 0.5).max(1.0);
+                    (plot.min.x + i as f32 * cell_w + slot_idx as f32 * sub_w, (sub_w - 0.5).max(1.0))
+                } else {
+                    (plot.min.x + i as f32 * cell_w, (cell_w - gap).max(1.0))
+                };
+                let br = Rect::from_min_max(
+                    Pos2::new(x0, plot.max.y - bh),
+                    Pos2::new(x0 + bw, plot.max.y),
+                );
+                cp.rect_filled(br, Rounding::ZERO, with_alpha(color, bar_alpha));
+                if bh >= 2.0 {
+                    cp.line_segment(
+                        [Pos2::new(br.min.x, br.min.y), Pos2::new(br.max.x, br.min.y)],
+                        Stroke::new(1.2_f32, color),
+                    );
+                }
+            }
+        }
+        GraphStyle::LedSegments => {
+            let min_pitch = if plot.width() > 260.0 { 7.5 } else { 5.5 };
+            let max_bins = (plot.width() / min_pitch).floor().max(4.0) as usize;
+            let vals = bin_series_max(data, max_bins);
+            let count = vals.len().max(1);
+            let col_w = plot.width() / count as f32;
+            let seg_step = if plot.height() >= 90.0 {
+                6.0_f32
+            } else if plot.height() >= 36.0 {
+                4.5_f32
+            } else {
+                3.2_f32
+            };
+            let n_segs = (plot.height() / seg_step).floor().clamp(3.0, 28.0) as usize;
+            let seg_h = (plot.height() / n_segs as f32 - 1.1).max(1.2);
+            let col_gap = if col_w >= 6.0 { 1.4 } else { 0.7 };
+            let lit_alpha = if is_multi { 150 } else { 230 };
+            let unlit = with_alpha(color, if opts.is_light { 18 } else { 14 });
+
+            for (i, &v) in vals.iter().enumerate() {
+                let norm = (v / max_v).clamp(0.0, 1.0);
+                let lit_count = (norm * n_segs as f32).ceil() as usize;
+                let (x0, bw) = if slot_total == 2 {
+                    let sw = ((col_w - col_gap) * 0.5).max(1.2);
+                    (plot.min.x + i as f32 * col_w + slot_idx as f32 * sw, (sw - 0.5).max(1.0))
+                } else {
+                    (plot.min.x + i as f32 * col_w, (col_w - col_gap).max(1.2))
+                };
+                for s in 0..n_segs {
+                    let y_bot = plot.max.y - s as f32 * (plot.height() / n_segs as f32);
+                    let y_top = (y_bot - seg_h).max(plot.min.y);
+                    let sr = Rect::from_min_max(Pos2::new(x0, y_top), Pos2::new(x0 + bw, y_bot));
+                    if s < lit_count && norm > 0.002 {
+                        let seg_frac = (s + 1) as f32 / n_segs as f32;
+                        let sc = if is_multi {
+                            color
+                        } else if seg_frac > 0.84 {
+                            Color32::from_rgb(255, 78, 92)
+                        } else if seg_frac > 0.64 {
+                            Color32::from_rgb(255, 192, 64)
+                        } else {
+                            color
+                        };
+                        cp.rect_filled(sr, Rounding::same(0.8), with_alpha(sc, lit_alpha));
+                    } else if slot_idx == 0 && plot.height() >= 22.0 && count <= 64 {
+                        cp.rect_filled(sr, Rounding::same(0.6), unlit);
+                    }
+                }
+            }
+        }
+        GraphStyle::HeatmapRibbon => {
+            let max_bins = (plot.width() / 2.5).floor().max(6.0) as usize;
+            let vals = bin_series_max(data, max_bins);
+            let count = vals.len().max(1);
+            let cell_w = plot.width() / count as f32;
+            for (i, &v) in vals.iter().enumerate() {
+                let norm = (v / max_v).clamp(0.0, 1.0);
+                let x0 = plot.min.x + i as f32 * cell_w;
+                let x1 = (x0 + cell_w + 0.4).min(plot.max.x);
+                if is_multi {
+                    let bh = norm * plot.height();
+                    if bh > 0.5 {
+                        let a = (35.0 + norm * 145.0) as u8;
+                        cp.rect_filled(
+                            Rect::from_min_max(Pos2::new(x0, plot.max.y - bh), Pos2::new(x1, plot.max.y)),
+                            Rounding::ZERO,
+                            with_alpha(color, a),
+                        );
+                    }
+                } else {
+                    let hc = thermal_color(norm, color, opts.is_light);
+                    let bg_alpha = (22.0 + norm * 155.0) as u8;
+                    cp.rect_filled(
+                        Rect::from_min_max(Pos2::new(x0, plot.min.y), Pos2::new(x1, plot.max.y)),
+                        Rounding::ZERO,
+                        with_alpha(hc, bg_alpha / 3),
+                    );
+                    let bh = norm * plot.height();
+                    if bh > 0.5 {
+                        cp.rect_filled(
+                            Rect::from_min_max(Pos2::new(x0, plot.max.y - bh), Pos2::new(x1, plot.max.y)),
+                            Rounding::ZERO,
+                            with_alpha(hc, (90.0 + norm * 145.0) as u8),
+                        );
+                    }
+                }
+            }
+            let pts = map_series_to_rect(data, plot, max_v);
+            let trace_col = if is_multi {
+                color
+            } else if opts.is_light {
+                Color32::from_rgb(30, 38, 52)
+            } else {
+                with_alpha(Color32::WHITE, 210)
+            };
+            cp.add(Shape::line(pts, Stroke::new(1.25_f32, trace_col)));
+        }
+        GraphStyle::DotsStem => {
+            let min_pitch = if plot.width() > 260.0 { 6.5 } else { 5.0 };
+            let max_bins = (plot.width() / min_pitch).floor().max(4.0) as usize;
+            let vals = bin_series_max(data, max_bins);
+            let n = vals.len();
+            let step_x = plot.width() / (n.saturating_sub(1)).max(1) as f32;
+            let dot_r = if plot.height() < 20.0 { 1.6 } else { 2.4 };
+            let stem_col = with_alpha(color, if is_multi { 110 } else { 150 });
+            for (i, &v) in vals.iter().enumerate() {
+                let norm = (v / max_v).clamp(0.0, 1.0);
+                let x = plot.min.x + i as f32 * step_x;
+                let y = plot.max.y - norm * plot.height();
+                if norm > 0.002 {
+                    cp.line_segment(
+                        [Pos2::new(x, plot.max.y), Pos2::new(x, y)],
+                        Stroke::new(1.1_f32, stem_col),
+                    );
+                }
+                cp.circle_filled(Pos2::new(x, y), dot_r, color);
+            }
+        }
+    }
+}
+
+/// Reusable vertical hover crosshair + floating pill tooltip inside `plot`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_hover_crosshair(
+    painter: &egui::Painter,
+    plot: Rect,
+    hover: Pos2,
+    data: &[f32],
+    max_v: f32,
+    color: Color32,
+    label: &str,
+    bg: Color32,
+    text_col: Color32,
+    guide_col: Color32,
+) {
+    if data.len() < 2 || !plot.contains(hover) {
+        return;
+    }
+    let frac = ((hover.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+    let idx = ((frac * (data.len() - 1) as f32).round() as usize).min(data.len() - 1);
+    let x = plot.min.x + (idx as f32 / (data.len() - 1) as f32) * plot.width();
+    let norm = (data[idx] / max_v.max(0.0001)).clamp(0.0, 1.0);
+    let y = plot.max.y - norm * plot.height();
+    let pt = Pos2::new(x, y);
+
+    painter.line_segment(
+        [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+        Stroke::new(1.0_f32, with_alpha(guide_col, 165)),
+    );
+    painter.circle_filled(pt, 3.2, color);
+    painter.circle_stroke(pt, 4.6, Stroke::new(1.1_f32, text_col));
+
+    if plot.height() >= 18.0 && plot.width() >= 70.0 {
+        let galley = painter.layout_no_wrap(label.to_string(), mono(9.5), text_col);
+        let pad = Vec2::new(5.0, 2.0);
+        let size = galley.size() + pad * 2.0;
+        let mut tx = pt.x + 7.0;
+        if tx + size.x > plot.max.x {
+            tx = pt.x - size.x - 7.0;
+        }
+        let ty = (pt.y - size.y * 0.5)
+            .clamp(plot.min.y, (plot.max.y - size.y).max(plot.min.y));
+        let r = Rect::from_min_size(Pos2::new(tx.max(plot.min.x), ty), size);
+        painter.rect_filled(r, Rounding::same(3.5), with_alpha(bg, 238));
+        painter.rect_stroke(r, Rounding::same(3.5), Stroke::new(1.0_f32, color));
+        painter.galley(r.min + pad, galley, text_col);
+    }
+}
+
 // ── KPI Hero Card ───────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
@@ -141,6 +744,35 @@ pub fn kpi_card(
     accent: Color32,
     spark: Option<&[f32]>,
     spark_max: Option<f32>,
+) -> egui::Response {
+    kpi_card_styled(
+        ui,
+        p,
+        width,
+        height,
+        label,
+        value,
+        sub,
+        accent,
+        spark,
+        spark_max,
+        GraphStyle::TmogOscilloscope,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kpi_card_styled(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    width: f32,
+    height: f32,
+    label: &str,
+    value: &str,
+    sub: &str,
+    accent: Color32,
+    spark: Option<&[f32]>,
+    spark_max: Option<f32>,
+    style: GraphStyle,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let painter = ui.painter();
@@ -187,7 +819,7 @@ pub fn kpi_card(
                 Pos2::new(rect.max.x - 62.0, rect.min.y + 18.0),
                 Pos2::new(rect.max.x - 10.0, rect.max.y - 14.0),
             );
-            paint_sparkline(painter, sr, series, accent, spark_max, p.crt_glow);
+            paint_sparkline_styled(painter, sr, series, accent, spark_max, p.crt_glow, p.is_light, style);
         }
     }
     resp
@@ -203,31 +835,55 @@ pub fn paint_sparkline(
     fixed_max: Option<f32>,
     glow: bool,
 ) {
+    paint_sparkline_styled(
+        painter,
+        rect,
+        data,
+        color,
+        fixed_max,
+        glow,
+        false,
+        GraphStyle::TmogOscilloscope,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_sparkline_styled(
+    painter: &egui::Painter,
+    rect: Rect,
+    data: &[f32],
+    color: Color32,
+    fixed_max: Option<f32>,
+    glow: bool,
+    is_light: bool,
+    style: GraphStyle,
+) {
     if data.len() < 2 || rect.width() < 4.0 || rect.height() < 4.0 {
         return;
     }
     let max_v = fixed_max
         .unwrap_or_else(|| data.iter().copied().fold(0.0f32, f32::max).max(1.0))
         .max(0.0001);
-    let n = data.len();
-    let step_x = rect.width() / (n - 1) as f32;
-
-    let mut pts = Vec::with_capacity(n);
-    for (i, &v) in data.iter().enumerate() {
-        let norm = (v / max_v).clamp(0.0, 1.0);
-        pts.push(Pos2::new(
-            rect.min.x + i as f32 * step_x,
-            rect.max.y - norm * rect.height(),
-        ));
+    if style == GraphStyle::TricorderClassic && rect.height() >= 18.0 {
+        let gcol = with_alpha(if is_light { Color32::from_rgb(160, 172, 188) } else { Color32::from_rgb(64, 68, 86) }, 110);
+        paint_plot_grid(painter, rect, gcol, style, false);
     }
-
-    // Translucent area fill using triangle strip mesh
-    paint_area_under_curve(painter, &pts, rect.max.y, with_alpha(color, 44));
-
-    if glow {
-        painter.add(Shape::line(pts.clone(), Stroke::new(3.5_f32, with_alpha(color, 55))));
-    }
-    painter.add(Shape::line(pts, Stroke::new(1.5_f32, color)));
+    paint_series_styled(
+        painter,
+        rect,
+        data,
+        max_v,
+        color,
+        style,
+        SeriesOpts {
+            is_light,
+            crt_glow: glow,
+            stroke_width: 1.5,
+            fill_alpha: 44,
+            show_endpoint_dot: false,
+            series_slot: (0, 1),
+        },
+    );
 }
 
 pub fn paint_area_under_curve(
@@ -278,6 +934,31 @@ pub fn oscilloscope_single(
     format_val: impl Fn(f32) -> String,
     label: &str,
 ) {
+    oscilloscope_single_styled(
+        ui,
+        p,
+        height,
+        data,
+        color,
+        fixed_max,
+        format_val,
+        label,
+        GraphStyle::TmogOscilloscope,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn oscilloscope_single_styled(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    height: f32,
+    data: &[f32],
+    color: Color32,
+    fixed_max: Option<f32>,
+    format_val: impl Fn(f32) -> String,
+    label: &str,
+    style: GraphStyle,
+) {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -294,21 +975,7 @@ pub fn oscilloscope_single(
         Pos2::new(rect.max.x - pad_r, rect.max.y - pad_b),
     );
 
-    // Precision grid (4 horizontal, 8 vertical)
-    for i in 0..=4 {
-        let y = plot.min.y + plot.height() * (i as f32 / 4.0);
-        painter.line_segment(
-            [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
-            Stroke::new(1.0_f32, p.grid),
-        );
-    }
-    for i in 1..8 {
-        let x = plot.min.x + plot.width() * (i as f32 / 8.0);
-        painter.line_segment(
-            [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
-            Stroke::new(0.75_f32, with_alpha(p.grid, 170)),
-        );
-    }
+    paint_plot_grid(&painter, plot, p.grid, style, true);
 
     let peak = data.iter().copied().fold(0.0f32, f32::max);
     let max_v = fixed_max
@@ -332,31 +999,42 @@ pub fn oscilloscope_single(
     );
 
     if data.len() >= 2 {
-        let pts = map_series_to_rect(data, plot, max_v);
-        paint_area_under_curve(&painter, &pts, plot.max.y, with_alpha(color, 72));
-        if p.crt_glow {
-            painter.add(Shape::line(pts.clone(), Stroke::new(4.5_f32, with_alpha(color, 65))));
-        }
-        painter.add(Shape::line(pts.clone(), Stroke::new(1.85_f32, color)));
-        if let Some(&last) = pts.last() {
-            painter.circle_filled(last, 3.0, color);
-        }
+        paint_series_styled(
+            &painter,
+            plot,
+            data,
+            max_v,
+            color,
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.85,
+                fill_alpha: 72,
+                show_endpoint_dot: true,
+                series_slot: (0, 1),
+            },
+        );
 
         // Hover crosshair readout
         if let Some(hover) = resp.hover_pos() {
             if plot.contains(hover) {
                 let frac = ((hover.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
                 let idx = ((frac * (data.len() - 1) as f32).round() as usize).min(data.len() - 1);
-                let pt = pts[idx];
-                painter.line_segment(
-                    [Pos2::new(pt.x, plot.min.y), Pos2::new(pt.x, plot.max.y)],
-                    Stroke::new(1.0_f32, with_alpha(p.text_muted, 150)),
-                );
-                painter.circle_filled(pt, 4.0, color);
-                painter.circle_stroke(pt, 5.5, Stroke::new(1.2_f32, p.text));
                 let ago = data.len() - 1 - idx;
                 let tip = format!("{}  (-{}s)", format_val(data[idx]), ago);
-                paint_inline_tooltip(&painter, plot, pt, &tip, p);
+                paint_hover_crosshair(
+                    &painter,
+                    plot,
+                    hover,
+                    data,
+                    max_v,
+                    color,
+                    &tip,
+                    p.sidebar,
+                    p.text,
+                    p.text_muted,
+                );
             }
         }
     }
@@ -377,6 +1055,35 @@ pub fn oscilloscope_dual(
     b_color: Color32,
     format_val: impl Fn(f32) -> String,
 ) {
+    oscilloscope_dual_styled(
+        ui,
+        p,
+        height,
+        a_label,
+        a_data,
+        a_color,
+        b_label,
+        b_data,
+        b_color,
+        format_val,
+        GraphStyle::TmogOscilloscope,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn oscilloscope_dual_styled(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    height: f32,
+    a_label: &str,
+    a_data: &[f32],
+    a_color: Color32,
+    b_label: &str,
+    b_data: &[f32],
+    b_color: Color32,
+    format_val: impl Fn(f32) -> String,
+    style: GraphStyle,
+) {
     let width = ui.available_width().max(140.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -389,20 +1096,7 @@ pub fn oscilloscope_dual(
         Pos2::new(rect.max.x - 8.0, rect.max.y - 10.0),
     );
 
-    for i in 0..=4 {
-        let y = plot.min.y + plot.height() * (i as f32 / 4.0);
-        painter.line_segment(
-            [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
-            Stroke::new(1.0_f32, p.grid),
-        );
-    }
-    for i in 1..10 {
-        let x = plot.min.x + plot.width() * (i as f32 / 10.0);
-        painter.line_segment(
-            [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
-            Stroke::new(0.7_f32, with_alpha(p.grid, 160)),
-        );
-    }
+    paint_plot_grid(&painter, plot, p.grid, style, true);
 
     let peak_a = a_data.iter().copied().fold(0.0f32, f32::max);
     let peak_b = b_data.iter().copied().fold(0.0f32, f32::max);
@@ -440,20 +1134,40 @@ pub fn oscilloscope_dual(
     );
 
     if a_data.len() >= 2 {
-        let pts_a = map_series_to_rect(a_data, plot, max_v);
-        paint_area_under_curve(&painter, &pts_a, plot.max.y, with_alpha(a_color, 64));
-        if p.crt_glow {
-            painter.add(Shape::line(pts_a.clone(), Stroke::new(4.0_f32, with_alpha(a_color, 55))));
-        }
-        painter.add(Shape::line(pts_a, Stroke::new(1.8_f32, a_color)));
+        paint_series_styled(
+            &painter,
+            plot,
+            a_data,
+            max_v,
+            a_color,
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.8,
+                fill_alpha: 64,
+                show_endpoint_dot: false,
+                series_slot: (0, 2),
+            },
+        );
     }
     if b_data.len() >= 2 {
-        let pts_b = map_series_to_rect(b_data, plot, max_v);
-        paint_area_under_curve(&painter, &pts_b, plot.max.y, with_alpha(b_color, 42));
-        if p.crt_glow {
-            painter.add(Shape::line(pts_b.clone(), Stroke::new(4.0_f32, with_alpha(b_color, 55))));
-        }
-        painter.add(Shape::line(pts_b, Stroke::new(1.6_f32, b_color)));
+        paint_series_styled(
+            &painter,
+            plot,
+            b_data,
+            max_v,
+            b_color,
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.6,
+                fill_alpha: 42,
+                show_endpoint_dot: false,
+                series_slot: (1, 2),
+            },
+        );
     }
 
     let n = a_data.len().max(b_data.len());
@@ -490,6 +1204,17 @@ pub fn oscilloscope_multi(
     series: &[(String, Vec<f32>)],
     format_val: impl Fn(f32) -> String,
 ) {
+    oscilloscope_multi_styled(ui, p, height, series, format_val, GraphStyle::TmogOscilloscope);
+}
+
+pub fn oscilloscope_multi_styled(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    height: f32,
+    series: &[(String, Vec<f32>)],
+    format_val: impl Fn(f32) -> String,
+    style: GraphStyle,
+) {
     let width = ui.available_width().max(140.0);
     let (rect, _resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -501,13 +1226,7 @@ pub fn oscilloscope_multi(
         Pos2::new(rect.min.x + 8.0, rect.min.y + 24.0),
         Pos2::new(rect.max.x - 8.0, rect.max.y - 10.0),
     );
-    for i in 0..=4 {
-        let y = plot.min.y + plot.height() * (i as f32 / 4.0);
-        painter.line_segment(
-            [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
-            Stroke::new(1.0_f32, p.grid),
-        );
-    }
+    paint_plot_grid(&painter, plot, p.grid, style, true);
 
     let peak = series
         .iter()
@@ -515,22 +1234,36 @@ pub fn oscilloscope_multi(
         .fold(0.0f32, f32::max);
     let max_v = nice_upper_bound(peak).max(1024.0);
 
+    let total = series.len().max(1);
     let mut lx = rect.min.x + 10.0;
     for (i, (name, vals)) in series.iter().enumerate() {
         let col = p.series_color(i);
         if lx < rect.max.x - 130.0 {
             painter.circle_filled(Pos2::new(lx + 3.0, rect.min.y + 11.0), 3.5, col);
             lx += 10.0;
-            let short = if name.len() > 15 { &name[..15] } else { name.as_str() };
-            let g = painter.layout_no_wrap(short.to_string(), prop(10.5), p.text);
+            let short: String = name.chars().take(15).collect();
+            let g = painter.layout_no_wrap(short, prop(10.5), p.text);
             let gw = g.size().x;
             painter.galley(Pos2::new(lx, rect.min.y + 5.0), g, p.text);
             lx += gw + 12.0;
         }
         if vals.len() >= 2 {
-            let pts = map_series_to_rect(vals, plot, max_v);
-            paint_area_under_curve(&painter, &pts, plot.max.y, with_alpha(col, 24));
-            painter.add(Shape::line(pts, Stroke::new(1.65_f32, col)));
+            paint_series_styled(
+                &painter,
+                plot,
+                vals,
+                max_v,
+                col,
+                style,
+                SeriesOpts {
+                    is_light: p.is_light,
+                    crt_glow: p.crt_glow,
+                    stroke_width: 1.65,
+                    fill_alpha: 26,
+                    show_endpoint_dot: false,
+                    series_slot: (i, total.max(2)),
+                },
+            );
         }
     }
 
@@ -556,6 +1289,33 @@ pub fn core_tile(
     pct: f32,
     freq_mhz: u64,
     history: &[f32],
+) {
+    core_tile_styled(
+        ui,
+        p,
+        width,
+        height,
+        core_idx,
+        kind,
+        pct,
+        freq_mhz,
+        history,
+        GraphStyle::TmogOscilloscope,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn core_tile_styled(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    width: f32,
+    height: f32,
+    core_idx: usize,
+    kind: CoreKind,
+    pct: f32,
+    freq_mhz: u64,
+    history: &[f32],
+    style: GraphStyle,
 ) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -584,7 +1344,16 @@ pub fn core_tile(
         Pos2::new(rect.min.x + 2.0, rect.min.y + 18.0),
         Pos2::new(rect.max.x - 2.0, rect.max.y - 2.0),
     );
-    paint_sparkline(&painter, spark_rect, history, color, Some(100.0), p.crt_glow);
+    paint_sparkline_styled(
+        &painter,
+        spark_rect,
+        history,
+        color,
+        Some(100.0),
+        p.crt_glow,
+        p.is_light,
+        style,
+    );
 
     painter.text(
         Pos2::new(rect.min.x + 6.0, rect.min.y + 4.0),
@@ -820,6 +1589,17 @@ pub fn draw_flight_timeline(
     selected_idx: &mut usize,
     height: f32,
 ) -> bool {
+    draw_flight_timeline_styled(ui, p, frames, selected_idx, height, GraphStyle::TmogOscilloscope)
+}
+
+pub fn draw_flight_timeline_styled(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    frames: &[FlightFrame],
+    selected_idx: &mut usize,
+    height: f32,
+    style: GraphStyle,
+) -> bool {
     let w = ui.available_width().max(200.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
@@ -842,13 +1622,7 @@ pub fn draw_flight_timeline(
         Pos2::new(rect.min.x + 8.0, rect.min.y + 24.0),
         Pos2::new(rect.max.x - 8.0, rect.max.y - 18.0),
     );
-    for i in 0..=4 {
-        let y = plot.min.y + plot.height() * (i as f32 / 4.0);
-        painter.line_segment(
-            [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
-            Stroke::new(1.0_f32, p.grid),
-        );
-    }
+    paint_plot_grid(&painter, plot, p.grid, style, true);
 
     let cpu_vals: Vec<f32> = frames.iter().map(|f| f.cpu_pct).collect();
     let ram_vals: Vec<f32> = frames.iter().map(|f| f.ram_pct).collect();
@@ -859,16 +1633,54 @@ pub fn draw_flight_timeline(
     let net_max = net_vals.iter().copied().fold(0.0f32, f32::max).max(1024.0);
 
     if frames.len() >= 2 {
-        let net_pts = map_series_to_rect(&net_vals, plot, net_max);
-        paint_area_under_curve(&painter, &net_pts, plot.max.y, with_alpha(p.green, 38));
-        painter.add(Shape::line(net_pts, Stroke::new(1.2_f32, with_alpha(p.green, 190))));
-
-        let ram_pts = map_series_to_rect(&ram_vals, plot, 100.0);
-        painter.add(Shape::line(ram_pts, Stroke::new(1.3_f32, with_alpha(p.purple, 200))));
-
-        let cpu_pts = map_series_to_rect(&cpu_vals, plot, 100.0);
-        paint_area_under_curve(&painter, &cpu_pts, plot.max.y, with_alpha(p.accent, 60));
-        painter.add(Shape::line(cpu_pts, Stroke::new(1.85_f32, p.accent)));
+        paint_series_styled(
+            &painter,
+            plot,
+            &net_vals,
+            net_max,
+            with_alpha(p.green, 200),
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.25,
+                fill_alpha: 38,
+                show_endpoint_dot: false,
+                series_slot: (0, 3),
+            },
+        );
+        paint_series_styled(
+            &painter,
+            plot,
+            &ram_vals,
+            100.0,
+            with_alpha(p.purple, 210),
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.35,
+                fill_alpha: 0,
+                show_endpoint_dot: false,
+                series_slot: (1, 3),
+            },
+        );
+        paint_series_styled(
+            &painter,
+            plot,
+            &cpu_vals,
+            100.0,
+            p.accent,
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.85,
+                fill_alpha: 60,
+                show_endpoint_dot: false,
+                series_slot: (2, 3),
+            },
+        );
     }
 
     // Spike markers along top edge

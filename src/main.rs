@@ -72,47 +72,14 @@ fn main() -> error::Result<()> {
                     rustytrace::elevation::elevate(&forward).map_err(error::AppError::IoError)?;
                     return Ok(());
                 }
-                if let Some(p) = args.get(2) {
-                    return open_trace_file(&PathBuf::from(p));
-                }
-                return run_gui(None, None, None, None);
+                return dispatch_gui_flags(&args[2..]);
             }
             "--elevated" => {
-                if let Some(p) = args.get(2) {
-                    return open_trace_file(&PathBuf::from(p));
-                }
-                return run_gui(None, None, None, None);
+                return dispatch_gui_flags(&args[2..]);
             }
-            "--view" | "--theme" | "--capture-tour" => {
-                let mut view = None;
-                let mut theme = None;
-                let mut tour = None;
-                let mut i = 1;
-                while i < args.len() {
-                    match args[i].as_str() {
-                        "--view" => {
-                            if let Some(v) = args.get(i + 1) {
-                                view = parse_nav_view(v);
-                                i += 1;
-                            }
-                        }
-                        "--theme" => {
-                            if let Some(t) = args.get(i + 1) {
-                                theme = parse_theme_kind(t);
-                                i += 1;
-                            }
-                        }
-                        "--capture-tour" => {
-                            if let Some(d) = args.get(i + 1) {
-                                tour = Some(PathBuf::from(d));
-                                i += 1;
-                            }
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                return run_gui(None, view, theme, tour);
+            "--view" | "--theme" | "--capture-tour" | "--start-normal" | "--start-maximized"
+            | "--maximized" | "--start-minimized" | "--minimized" | "--start-tray" => {
+                return dispatch_gui_flags(&args[1..]);
             }
             other => {
                 let path = PathBuf::from(other);
@@ -126,7 +93,58 @@ fn main() -> error::Result<()> {
         }
     }
 
-    run_gui(None, None, None, None)
+    run_gui(None, None, None, None, None)
+}
+
+fn dispatch_gui_flags(rest: &[String]) -> error::Result<()> {
+    let mut view = None;
+    let mut theme = None;
+    let mut tour = None;
+    let mut trace_path: Option<PathBuf> = None;
+    let startup_mode = rustytrace::tricorder::autostart::parse_startup_mode_arg(rest);
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--view" => {
+                if let Some(v) = rest.get(i + 1) {
+                    view = parse_nav_view(v);
+                    i += 1;
+                }
+            }
+            "--theme" => {
+                if let Some(t) = rest.get(i + 1) {
+                    theme = parse_theme_kind(t);
+                    i += 1;
+                }
+            }
+            "--capture-tour" => {
+                if let Some(d) = rest.get(i + 1) {
+                    tour = Some(PathBuf::from(d));
+                    i += 1;
+                }
+            }
+            "--start-normal" | "--start-maximized" | "--maximized" | "--start-minimized"
+            | "--minimized" | "--start-tray" => {}
+            other => {
+                let p = PathBuf::from(other);
+                if p.exists() || trace_file::TraceFile::is_rtrace_file(&p) {
+                    trace_path = Some(p);
+                }
+            }
+        }
+        i += 1;
+    }
+    if let Some(p) = trace_path {
+        let trace = trace_file::TraceFile::load(&p).map_err(|e| {
+            error!("Failed to load trace file '{}': {}", p.display(), e);
+            error::AppError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Invalid trace file: {e}"),
+            ))
+        })?;
+        return run_gui(Some(trace), view, theme, tour, startup_mode);
+    }
+    run_gui(None, view, theme, tour, startup_mode)
 }
 
 fn parse_nav_view(s: &str) -> Option<ui::app::NavView> {
@@ -137,6 +155,7 @@ fn parse_nav_view(s: &str) -> Option<ui::app::NavView> {
         "connections" | "flows" => Some(NavView::Connections),
         "rules" | "firewall" => Some(NavView::Rules),
         "processes" | "procs" => Some(NavView::Processes),
+        "tricorder" | "system-tricorder" | "systricorder" => Some(NavView::Tricorder),
         "performance" | "perf" => Some(NavView::Performance),
         "flight" | "recorder" => Some(NavView::FlightRecorder),
         "history" => Some(NavView::AppHistory),
@@ -166,6 +185,11 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  rustytrace                    Run GUI application");
+    println!("  rustytrace --view tricorder   Open directly in the System Tricorder tab");
+    println!("  rustytrace --start-normal     Start with last saved window placement");
+    println!("  rustytrace --start-maximized  Start maximized (--maximized)");
+    println!("  rustytrace --start-minimized  Start minimized or in system tray (--minimized)");
+    println!("  rustytrace --start-tray       Start hidden directly in the system tray");
     println!("  rustytrace --elevate          Relaunch with Administrator / root privileges");
     println!("  rustytrace --snapshot         Print live telemetry JSON summary & exit");
     println!("  rustytrace --verify-firewall  Live elevated end-to-end firewall blocking test");
@@ -464,7 +488,7 @@ fn open_trace_file(path: &PathBuf) -> error::Result<()> {
         path.display(),
         trace.metadata.flow_count
     );
-    run_gui(Some(trace), None, None, None)
+    run_gui(Some(trace), None, None, None, None)
 }
 
 fn run_gui(
@@ -472,20 +496,44 @@ fn run_gui(
     initial_view: Option<ui::app::NavView>,
     theme_override: Option<rustytrace::ThemeKind>,
     capture_tour: Option<PathBuf>,
+    startup_mode: Option<rustytrace::tricorder::autostart::StartupMode>,
 ) -> error::Result<()> {
     let title = if trace_file.is_some() {
         "RustyTrace OG — Trace Viewer"
     } else if rustytrace::winmanifest::is_elevated() {
-        "RustyTrace OG — Network Control & Task Manager [ADMIN]"
+        "RustyTrace OG — Network Control, Task Manager & Tricorder [ADMIN]"
     } else {
-        "RustyTrace OG — Network Control & Task Manager"
+        "RustyTrace OG — Network Control, Task Manager & Tricorder"
     };
 
+    let tc_cfg = rustytrace::tricorder::config::TricorderConfig::load_default();
+    let mut vp = egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([640.0, 360.0])
+        .with_title(title);
+
+    if capture_tour.is_none() {
+        if let Some(ref w) = tc_cfg.window {
+            vp = vp.with_inner_size([w.width.clamp(640.0, 7680.0), w.height.clamp(360.0, 4320.0)]);
+            if let (Some(x), Some(y)) = (w.x, w.y) {
+                if x.is_finite() && y.is_finite() && x > -4000.0 && y > -4000.0 {
+                    vp = vp.with_position([x, y]);
+                }
+            }
+            if startup_mode.is_none() && w.placement == "maximized" {
+                vp = vp.with_maximized(true);
+            }
+        }
+        if matches!(
+            startup_mode,
+            Some(rustytrace::tricorder::autostart::StartupMode::Maximized)
+        ) {
+            vp = vp.with_maximized(true);
+        }
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([920.0, 600.0])
-            .with_title(title),
+        viewport: vp,
         ..Default::default()
     };
 
@@ -493,12 +541,13 @@ fn run_gui(
         "RustyTrace OG",
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(ui::app::RustyTraceApp::new_with_options(
+            Ok(Box::new(ui::app::RustyTraceApp::new_with_startup(
                 cc,
                 trace_file,
                 initial_view,
                 theme_override,
                 capture_tour,
+                startup_mode,
             )))
         }),
     )

@@ -1,7 +1,7 @@
 /// Configuration management for RustyTrace
 ///
 /// Handles loading, saving, and accessing application configuration.
-use crate::types::ThemeKind;
+use crate::types::{GraphStyle, ThemeKind};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -61,6 +61,21 @@ pub struct AppConfig {
     /// CPU spike threshold (%) for Flight Recorder automatic markers
     #[serde(default = "default_cpu_spike_threshold")]
     pub cpu_spike_threshold: f32,
+    /// Per-view graph display style overrides (all default to `TmogOscilloscope`)
+    #[serde(default)]
+    pub dashboard_graph_style: GraphStyle,
+    #[serde(default)]
+    pub performance_graph_style: GraphStyle,
+    #[serde(default)]
+    pub flight_graph_style: GraphStyle,
+    #[serde(default)]
+    pub traffic_graph_style: GraphStyle,
+    #[serde(default)]
+    pub processes_graph_style: GraphStyle,
+    #[serde(default)]
+    pub mini_graph_style: GraphStyle,
+    #[serde(default)]
+    pub sidebar_graph_style: GraphStyle,
 }
 
 fn default_ipc_address() -> String {
@@ -114,6 +129,13 @@ impl Default for AppConfig {
             show_listening_sockets: false,
             show_loopback: false,
             cpu_spike_threshold: default_cpu_spike_threshold(),
+            dashboard_graph_style: GraphStyle::TmogOscilloscope,
+            performance_graph_style: GraphStyle::TmogOscilloscope,
+            flight_graph_style: GraphStyle::TmogOscilloscope,
+            traffic_graph_style: GraphStyle::TmogOscilloscope,
+            processes_graph_style: GraphStyle::TmogOscilloscope,
+            mini_graph_style: GraphStyle::TmogOscilloscope,
+            sidebar_graph_style: GraphStyle::TmogOscilloscope,
         }
     }
 }

@@ -1,13 +1,21 @@
 //! TMOG-inspired Winamp-style floating always-on-top compact Mini-Mode telemetry strip!
 use crate::telemetry::TelemetrySnapshot;
-use crate::types::RuleAction;
-use crate::ui::charts::{format_bytes, format_rate_compact, paint_sparkline};
+use crate::types::{GraphStyle, RuleAction};
+use crate::ui::charts::{
+    format_bytes, format_rate_compact, graph_style_picker, paint_sparkline_styled,
+};
 use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 
-/// Renders the compact Mini-Mode window. Returns `true` when user clicks to expand back.
-pub fn render(ctx: &egui::Context, p: &ThemePalette, snap: &TelemetrySnapshot) -> bool {
+/// Renders the compact Mini-Mode window. Returns `(exit_mini, graph_style_changed)`.
+pub fn render(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    graph_style: &mut GraphStyle,
+) -> (bool, bool) {
     let mut exit_mini = false;
+    let mut style_changed = false;
     let blocks = snap
         .rules
         .iter()
@@ -43,6 +51,15 @@ pub fn render(ctx: &egui::Context, p: &ThemePalette, snap: &TelemetrySnapshot) -
                     {
                         exit_mini = true;
                     }
+                    if graph_style_picker(
+                        ui,
+                        "mini_graph_style_cb",
+                        graph_style,
+                        GraphStyle::TmogOscilloscope,
+                        76.0,
+                    ) {
+                        style_changed = true;
+                    }
                 });
             });
 
@@ -51,6 +68,7 @@ pub fn render(ctx: &egui::Context, p: &ThemePalette, snap: &TelemetrySnapshot) -
             let col_w = ((ui.available_width() - 12.0) / 3.0).max(90.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
+                let style = *graph_style;
                 mini_tile(
                     ui,
                     p,
@@ -61,6 +79,7 @@ pub fn render(ctx: &egui::Context, p: &ThemePalette, snap: &TelemetrySnapshot) -
                     p.heat_color(snap.cpu_global_pct),
                     &snap.cpu_history,
                     Some(100.0),
+                    style,
                 );
                 mini_tile(
                     ui,
@@ -72,6 +91,7 @@ pub fn render(ctx: &egui::Context, p: &ThemePalette, snap: &TelemetrySnapshot) -
                     p.purple,
                     &snap.ram_history,
                     Some(100.0),
+                    style,
                 );
                 let g_pct = snap
                     .gpus
@@ -97,6 +117,7 @@ pub fn render(ctx: &egui::Context, p: &ThemePalette, snap: &TelemetrySnapshot) -
                     p.cyan,
                     g_hist,
                     Some(100.0),
+                    style,
                 );
             });
 
@@ -151,7 +172,7 @@ pub fn render(ctx: &egui::Context, p: &ThemePalette, snap: &TelemetrySnapshot) -
                 });
         });
 
-    exit_mini
+    (exit_mini, style_changed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,6 +186,7 @@ fn mini_tile(
     color: egui::Color32,
     hist: &[f32],
     max_v: Option<f32>,
+    style: GraphStyle,
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let painter = ui.painter_at(rect);
@@ -175,7 +197,7 @@ fn mini_tile(
         Pos2::new(rect.min.x + 2.0, rect.min.y + 22.0),
         Pos2::new(rect.max.x - 2.0, rect.max.y - 2.0),
     );
-    paint_sparkline(&painter, sr, hist, color, max_v, p.crt_glow);
+    paint_sparkline_styled(&painter, sr, hist, color, max_v, p.crt_glow, p.is_light, style);
 
     painter.text(
         Pos2::new(rect.min.x + 6.0, rect.min.y + 4.0),

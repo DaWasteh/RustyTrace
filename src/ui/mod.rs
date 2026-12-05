@@ -12,3 +12,4 @@ pub mod rules_view;
 pub mod system_views;
 pub mod theme;
 pub mod traffic_graph;
+pub mod tricorder_view;

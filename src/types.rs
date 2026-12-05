@@ -262,3 +262,196 @@ impl ThemeKind {
         }
     }
 }
+
+/// Selectable visual rendering styles for all live sparklines, oscilloscopes & timelines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphStyle {
+    /// Classic TMOG oscilloscope: vertical gradient fill, 4×8 precision grid, live endpoint dot & crosshair.
+    #[default]
+    TmogOscilloscope,
+    /// Authentic System Tricorder style: flat uniform fill, fixed 25 px time pitch & 25/50/75 % grid.
+    TricorderClassic,
+    /// Clamped Catmull-Rom cubic spline curve with soft vertical gradient fill.
+    SmoothSpline,
+    /// Digital logic-analyzer / sample-and-hold staircase waveform.
+    Stepped,
+    /// Clean wireframe vector line with no area fill.
+    LineOnly,
+    /// Multi-pass phosphor / neon bloom with bright inner core.
+    NeonGlow,
+    /// Vertical histogram bars with crisp top caps (side-by-side in dual charts).
+    Bars,
+    /// Segmented retro LED-matrix equalizer columns.
+    LedSegments,
+    /// Intensity-mapped thermal colour ribbon (cool -> accent -> amber -> red) with thin top trace.
+    HeatmapRibbon,
+    /// Discrete DSP impulse stems with glowing sample dots (lollipop plot).
+    DotsStem,
+}
+
+impl GraphStyle {
+    pub const ALL: &'static [GraphStyle] = &[
+        GraphStyle::TmogOscilloscope,
+        GraphStyle::TricorderClassic,
+        GraphStyle::SmoothSpline,
+        GraphStyle::Stepped,
+        GraphStyle::LineOnly,
+        GraphStyle::NeonGlow,
+        GraphStyle::Bars,
+        GraphStyle::LedSegments,
+        GraphStyle::HeatmapRibbon,
+        GraphStyle::DotsStem,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GraphStyle::TmogOscilloscope => "tmog_oscilloscope",
+            GraphStyle::TricorderClassic => "tricorder_classic",
+            GraphStyle::SmoothSpline => "smooth_spline",
+            GraphStyle::Stepped => "stepped",
+            GraphStyle::LineOnly => "line_only",
+            GraphStyle::NeonGlow => "neon_glow",
+            GraphStyle::Bars => "bars",
+            GraphStyle::LedSegments => "led_segments",
+            GraphStyle::HeatmapRibbon => "heatmap_ribbon",
+            GraphStyle::DotsStem => "dots_stem",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str, default: GraphStyle) -> GraphStyle {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tmog" | "oscilloscope" | "tmog_oscilloscope" => GraphStyle::TmogOscilloscope,
+            "tricorder" | "classic" | "tricorder_classic" => GraphStyle::TricorderClassic,
+            "smooth" | "spline" | "smooth_spline" => GraphStyle::SmoothSpline,
+            "stepped" | "step" | "digital" => GraphStyle::Stepped,
+            "line" | "line_only" | "wireframe" => GraphStyle::LineOnly,
+            "neon" | "glow" | "neon_glow" => GraphStyle::NeonGlow,
+            "bars" | "bar" | "histogram" => GraphStyle::Bars,
+            "led" | "led_segments" | "segments" => GraphStyle::LedSegments,
+            "heatmap" | "heatmap_ribbon" | "thermal" => GraphStyle::HeatmapRibbon,
+            "dots" | "stem" | "dots_stem" | "impulse" => GraphStyle::DotsStem,
+            _ => default,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GraphStyle::TmogOscilloscope => "Oszilloskop (TMOG)",
+            GraphStyle::TricorderClassic => "Tricorder Classic",
+            GraphStyle::SmoothSpline => "Smooth (Kurve)",
+            GraphStyle::Stepped => "Stufen (Digital)",
+            GraphStyle::LineOnly => "Linie (Pur)",
+            GraphStyle::NeonGlow => "Neon Glow",
+            GraphStyle::Bars => "Balken (Histogramm)",
+            GraphStyle::LedSegments => "LED-Meter",
+            GraphStyle::HeatmapRibbon => "Heatmap",
+            GraphStyle::DotsStem => "Impulse / Dots",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            GraphStyle::TmogOscilloscope => "Oszilloskop",
+            GraphStyle::TricorderClassic => "Tricorder",
+            GraphStyle::SmoothSpline => "Smooth",
+            GraphStyle::Stepped => "Stufen",
+            GraphStyle::LineOnly => "Linie",
+            GraphStyle::NeonGlow => "Neon Glow",
+            GraphStyle::Bars => "Balken",
+            GraphStyle::LedSegments => "LED-Meter",
+            GraphStyle::HeatmapRibbon => "Heatmap",
+            GraphStyle::DotsStem => "Impulse",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            GraphStyle::TmogOscilloscope => "Verlaufsfüllung, 4×8-Raster, Endpunkt-Marker & Hover-Fadenkreuz",
+            GraphStyle::TricorderClassic => "Flache Flächenfüllung, fixes 25-px-Zeitraster (Tricorder-Standard)",
+            GraphStyle::SmoothSpline => "Geklemmte Catmull-Rom-Kurve mit weichem Verlauf",
+            GraphStyle::Stepped => "Treppen-/Rechteckkurve im Logic-Analyzer-Stil",
+            GraphStyle::LineOnly => "Reine Vektorlinie ohne Flächenfüllung",
+            GraphStyle::NeonGlow => "Mehrschichtiger Phosphor-/Neon-Glow mit hellem Kern",
+            GraphStyle::Bars => "Vertikale Histogramm-Balken mit Top-Cap",
+            GraphStyle::LedSegments => "Segmentierte Retro-LED-Matrix-Säulen",
+            GraphStyle::HeatmapRibbon => "Thermisches Intensitätsband mit dünner Oberkante",
+            GraphStyle::DotsStem => "Diskrete Impuls-Stämme mit Messpunkten",
+        }
+    }
+
+    pub fn next(self) -> GraphStyle {
+        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+}
+
+/// Time-window options for the integrated System Tricorder sparklines.
+/// All four ring buffers record simultaneously so switching windows preserves history instantly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TricorderTimeWindow {
+    /// Default 30 FPS Tricorder history: 90 samples ≈ 3 seconds.
+    #[default]
+    Live3s,
+    /// Medium 6 FPS history: 180 samples ≈ 30 seconds.
+    Medium30s,
+    /// Long 1 Hz history (matches TMOG Performance window): 120 samples = 120 seconds.
+    Long120s,
+    /// Extended 0.5 Hz history: 150 samples = 5 minutes.
+    Extended5m,
+}
+
+impl TricorderTimeWindow {
+    pub const ALL: &'static [TricorderTimeWindow] = &[
+        TricorderTimeWindow::Live3s,
+        TricorderTimeWindow::Medium30s,
+        TricorderTimeWindow::Long120s,
+        TricorderTimeWindow::Extended5m,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TricorderTimeWindow::Live3s => "3s",
+            TricorderTimeWindow::Medium30s => "30s",
+            TricorderTimeWindow::Long120s => "120s",
+            TricorderTimeWindow::Extended5m => "5m",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "30s" | "medium30s" | "medium" => TricorderTimeWindow::Medium30s,
+            "120s" | "2m" | "long120s" | "long" => TricorderTimeWindow::Long120s,
+            "5m" | "300s" | "extended5m" | "extended" => TricorderTimeWindow::Extended5m,
+            _ => TricorderTimeWindow::Live3s,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TricorderTimeWindow::Live3s => "3s (30 FPS)",
+            TricorderTimeWindow::Medium30s => "30s (6 FPS)",
+            TricorderTimeWindow::Long120s => "120s (TMOG 1 Hz)",
+            TricorderTimeWindow::Extended5m => "5m (0.5 Hz)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            TricorderTimeWindow::Live3s => "3s",
+            TricorderTimeWindow::Medium30s => "30s",
+            TricorderTimeWindow::Long120s => "120s",
+            TricorderTimeWindow::Extended5m => "5m",
+        }
+    }
+
+    pub fn total_seconds(self) -> f32 {
+        match self {
+            TricorderTimeWindow::Live3s => 3.0,
+            TricorderTimeWindow::Medium30s => 30.0,
+            TricorderTimeWindow::Long120s => 120.0,
+            TricorderTimeWindow::Extended5m => 300.0,
+        }
+    }
+}

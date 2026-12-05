@@ -13,6 +13,7 @@ pub mod service;
 pub mod suffix_trie;
 pub mod telemetry;
 pub mod trace_file;
+pub mod tricorder;
 pub mod types;
 pub mod ui;
 pub mod wfp;

@@ -2,11 +2,12 @@
 use crate::core::firewall::EventSeverity;
 use crate::core::rule_engine::format_countdown;
 use crate::telemetry::{TelemetryHub, TelemetrySnapshot};
-use crate::types::RuleAction;
+use crate::types::{GraphStyle, RuleAction};
 use crate::ui::app::NavView;
 use crate::ui::charts::{
-    badge_pill, format_bytes, format_rate, format_time_hms, format_uptime, kpi_card,
-    oscilloscope_dual, oscilloscope_single, section_heading, segmented_bar,
+    badge_pill, format_bytes, format_rate, format_time_hms, format_uptime, graph_style_picker,
+    kpi_card_styled, oscilloscope_dual_styled, oscilloscope_single_styled, section_heading,
+    segmented_bar,
 };
 use crate::ui::theme::{mono, with_alpha, ThemePalette};
 use crate::ui::traffic_graph::quick_block_row;
@@ -15,6 +16,7 @@ use eframe::egui;
 pub struct DashboardOutcome {
     pub navigate_to: Option<NavView>,
     pub filter_connections_by: Option<String>,
+    pub graph_style_changed: bool,
 }
 
 pub fn render(
@@ -23,11 +25,14 @@ pub fn render(
     snap: &TelemetrySnapshot,
     hub: &TelemetryHub,
     kill_existing: bool,
+    graph_style: &mut GraphStyle,
 ) -> DashboardOutcome {
     let mut out = DashboardOutcome {
         navigate_to: None,
         filter_connections_by: None,
+        graph_style_changed: false,
     };
+    let active_style = *graph_style;
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         // ── Row 1: 6 Precision KPI Hero Cards ───────────────────────────────
@@ -88,7 +93,7 @@ pub fn render(
                 for i in range {
                     match i {
                         0 => {
-                            let r = kpi_card(
+                            let r = kpi_card_styled(
                                 ui,
                                 p,
                                 card_w,
@@ -103,13 +108,14 @@ pub fn render(
                                 p.heat_color(snap.cpu_global_pct),
                                 Some(&snap.cpu_history),
                                 Some(100.0),
+                                active_style,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Performance);
                             }
                         }
                         1 => {
-                            let r = kpi_card(
+                            let r = kpi_card_styled(
                                 ui,
                                 p,
                                 card_w,
@@ -124,6 +130,7 @@ pub fn render(
                                 p.purple,
                                 Some(&snap.ram_history),
                                 Some(100.0),
+                                active_style,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Performance);
@@ -131,7 +138,7 @@ pub fn render(
                         }
                         2 => {
                             let g_hist = snap.gpu_util_history.first().map(Vec::as_slice);
-                            let r = kpi_card(
+                            let r = kpi_card_styled(
                                 ui,
                                 p,
                                 card_w,
@@ -142,13 +149,14 @@ pub fn render(
                                 p.cyan,
                                 g_hist,
                                 Some(100.0),
+                                active_style,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Performance);
                             }
                         }
                         3 => {
-                            let r = kpi_card(
+                            let r = kpi_card_styled(
                                 ui,
                                 p,
                                 card_w,
@@ -159,13 +167,14 @@ pub fn render(
                                 p.green,
                                 Some(&snap.net_rx_history),
                                 None,
+                                active_style,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::TrafficGraph);
                             }
                         }
                         4 => {
-                            let r = kpi_card(
+                            let r = kpi_card_styled(
                                 ui,
                                 p,
                                 card_w,
@@ -181,6 +190,7 @@ pub fn render(
                                 p.accent,
                                 None,
                                 None,
+                                active_style,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Connections);
@@ -194,7 +204,7 @@ pub fn render(
                             } else {
                                 "elevate to enforce".to_string()
                             };
-                            let r = kpi_card(
+                            let r = kpi_card_styled(
                                 ui,
                                 p,
                                 card_w,
@@ -205,6 +215,7 @@ pub fn render(
                                 if active_blocks > 0 { p.red } else { p.amber },
                                 None,
                                 None,
+                                active_style,
                             );
                             if r.clicked() {
                                 out.navigate_to = Some(NavView::Rules);
@@ -237,9 +248,25 @@ pub fn render(
                             format_bytes(snap.net_session_tx_bytes)
                         )),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if graph_style_picker(
+                            ui,
+                            "dashboard_graph_style_cb",
+                            graph_style,
+                            GraphStyle::TmogOscilloscope,
+                            96.0,
+                        ) {
+                            out.graph_style_changed = true;
+                        }
+                        ui.label(
+                            egui::RichText::new("Graph:")
+                                .size(10.0)
+                                .color(p.text_dim),
+                        );
+                    });
                 });
                 ui.add_space(6.0);
-                oscilloscope_dual(
+                oscilloscope_dual_styled(
                     ui,
                     p,
                     165.0,
@@ -250,6 +277,7 @@ pub fn render(
                     &snap.net_tx_history,
                     p.cyan,
                     |v| format_rate(v as f64),
+                    *graph_style,
                 );
             });
 
@@ -266,7 +294,7 @@ pub fn render(
                     )),
                 );
                 ui.add_space(6.0);
-                oscilloscope_single(
+                oscilloscope_single_styled(
                     ui,
                     p,
                     165.0,
@@ -275,6 +303,7 @@ pub fn render(
                     Some(100.0),
                     |v| format!("{v:.1}%"),
                     "Total CPU Utilization (%)",
+                    *graph_style,
                 );
             });
         });

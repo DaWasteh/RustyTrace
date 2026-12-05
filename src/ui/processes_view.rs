@@ -1,8 +1,10 @@
 //! TMOG-style Precision Process Manager (Persistent Identity + Flat / Tree / Grouped + Inspector Drawer).
 use crate::platform::ProcessPriority;
 use crate::telemetry::{HubCommand, ProcessIdentity, RichProcess, TelemetryHub, TelemetrySnapshot};
+use crate::types::GraphStyle;
 use crate::ui::charts::{
-    badge_pill, format_bytes, format_rate_compact, format_uptime, heat_bar_cell, paint_sparkline,
+    badge_pill, format_bytes, format_rate_compact, format_uptime, graph_style_picker,
+    heat_bar_cell, paint_sparkline_styled,
 };
 use crate::ui::theme::{mono, with_alpha, ThemePalette};
 use crate::ui::traffic_graph::{quick_block_row, OpenRuleRequest};
@@ -62,8 +64,10 @@ pub fn render(
     hub: &TelemetryHub,
     state: &mut ProcessesViewState,
     kill_existing: bool,
-) -> Option<OpenRuleRequest> {
+    graph_style: &mut GraphStyle,
+) -> (Option<OpenRuleRequest>, bool) {
     let mut open_rule = None;
+    let mut style_changed = false;
 
     // Toolbar + TMOG Self-Monitoring pill
     p.card_frame_compact().show(ui, |ui| {
@@ -179,7 +183,7 @@ pub fn render(
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.set_width(inspector_w);
-                open_rule = render_inspector(
+                let (req, chg) = render_inspector(
                     ui,
                     p,
                     proc_,
@@ -188,12 +192,15 @@ pub fn render(
                     state,
                     kill_existing,
                     view_h,
+                    graph_style,
                 );
+                open_rule = req;
+                style_changed = chg;
             });
         }
     });
 
-    open_rule
+    (open_rule, style_changed)
 }
 
 fn render_flat_or_tree(
@@ -501,8 +508,10 @@ fn render_inspector(
     state: &mut ProcessesViewState,
     kill_existing: bool,
     view_h: f32,
-) -> Option<OpenRuleRequest> {
+    graph_style: &mut GraphStyle,
+) -> (Option<OpenRuleRequest>, bool) {
     let mut open_rule = None;
+    let mut style_changed = false;
 
     // Lazy priority fetch when selection changes
     if state.cached_priority.map(|(pid, _)| pid) != Some(pr.pid) {
@@ -550,19 +559,41 @@ fn render_inspector(
 
                 ui.add_space(6.0);
 
-                // Mini CPU & Network Sparklines
+                // Mini CPU & Network Sparklines + per-view Graph Style picker
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Live Sparklines")
+                            .size(9.5)
+                            .color(p.text_dim),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if graph_style_picker(
+                            ui,
+                            "proc_graph_style_cb",
+                            graph_style,
+                            GraphStyle::TmogOscilloscope,
+                            86.0,
+                        ) {
+                            style_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                let style = *graph_style;
                 ui.horizontal(|ui| {
                     let sw = 140.0;
                     let (r1, _) = ui.allocate_exact_size(Vec2::new(sw, 40.0), egui::Sense::hover());
                     ui.painter().rect_filled(r1, 4.0, p.chart_bg);
                     ui.painter().rect_stroke(r1, 4.0, Stroke::new(1.0_f32, p.border));
-                    paint_sparkline(
+                    paint_sparkline_styled(
                         ui.painter(),
                         r1.shrink(3.0),
                         &pr.cpu_history,
                         p.accent,
                         Some(100.0),
                         p.crt_glow,
+                        p.is_light,
+                        style,
                     );
                     ui.painter().text(
                         r1.min + Vec2::new(5.0, 3.0),
@@ -575,13 +606,15 @@ fn render_inspector(
                     let (r2, _) = ui.allocate_exact_size(Vec2::new(sw, 40.0), egui::Sense::hover());
                     ui.painter().rect_filled(r2, 4.0, p.chart_bg);
                     ui.painter().rect_stroke(r2, 4.0, Stroke::new(1.0_f32, p.border));
-                    paint_sparkline(
+                    paint_sparkline_styled(
                         ui.painter(),
                         r2.shrink(3.0),
                         &pr.net_history,
                         p.green,
                         None,
                         p.crt_glow,
+                        p.is_light,
+                        style,
                     );
                     ui.painter().text(
                         r2.min + Vec2::new(5.0, 3.0),
@@ -795,7 +828,7 @@ fn render_inspector(
             });
     });
 
-    open_rule
+    (open_rule, style_changed)
 }
 
 fn kv(ui: &mut egui::Ui, p: &ThemePalette, k: &str, v: &str) {

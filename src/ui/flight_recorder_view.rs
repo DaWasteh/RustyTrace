@@ -1,9 +1,10 @@
 //! TMOG Pro-inspired Flight Recorder: rewind & step through historical telemetry & spikes!
 use crate::telemetry::flight_recorder::FlightRecorder;
 use crate::telemetry::{HubCommand, TelemetryHub, TelemetrySnapshot};
+use crate::types::GraphStyle;
 use crate::ui::charts::{
-    badge_pill, draw_flight_timeline, format_bytes, format_rate, format_time_hms,
-    section_heading, segmented_bar,
+    badge_pill, draw_flight_timeline_styled, format_bytes, format_rate, format_time_hms,
+    graph_style_picker, section_heading, segmented_bar,
 };
 use crate::ui::theme::{mono, with_alpha, ThemePalette};
 use eframe::egui;
@@ -30,13 +31,15 @@ pub fn render(
     snap: &TelemetrySnapshot,
     hub: &TelemetryHub,
     state: &mut FlightRecorderViewState,
-) {
+    graph_style: &mut GraphStyle,
+) -> bool {
+    let mut style_changed = false;
     let frames = &snap.flight_frames;
     if frames.is_empty() {
         p.card_frame().show(ui, |ui| {
             ui.label("Buffering first Flight Recorder frames...");
         });
-        return;
+        return false;
     }
 
     if state.follow_live {
@@ -147,6 +150,15 @@ pub fn render(
                         Err(e) => state.status_msg = Some(format!("Export failed: {e}")),
                     }
                 }
+                if graph_style_picker(
+                    ui,
+                    "flight_graph_style_cb",
+                    graph_style,
+                    GraphStyle::TmogOscilloscope,
+                    92.0,
+                ) {
+                    style_changed = true;
+                }
                 ui.label(
                     egui::RichText::new(format!(
                         "Frame {}/{} (cap {})",
@@ -168,7 +180,8 @@ pub fn render(
 
     // Interactive Rewind Timeline
     p.card_frame().show(ui, |ui| {
-        if draw_flight_timeline(ui, p, frames, &mut state.selected_idx, 175.0) {
+        if draw_flight_timeline_styled(ui, p, frames, &mut state.selected_idx, 175.0, *graph_style)
+        {
             state.follow_live = false;
         }
     });
@@ -318,4 +331,5 @@ pub fn render(
             });
         });
     });
+    style_changed
 }

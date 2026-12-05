@@ -9,8 +9,10 @@
 //! - Click any App, Destination, or Edge -> live side Inspector with 1-click Perm / Temp Block!
 use crate::core::rule_engine::AccessRule;
 use crate::telemetry::{HubCommand, TelemetryHub, TelemetrySnapshot};
-use crate::types::{RuleAction, RuleDirection};
-use crate::ui::charts::{badge_pill, format_bytes, format_rate, oscilloscope_multi};
+use crate::types::{GraphStyle, RuleAction, RuleDirection};
+use crate::ui::charts::{
+    badge_pill, format_bytes, format_rate, graph_style_picker, oscilloscope_multi_styled,
+};
 use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Align2, Color32, Pos2, Rounding, Sense, Stroke, Vec2};
 use std::collections::HashMap;
@@ -128,6 +130,7 @@ pub struct OpenRuleRequest {
     pub remote_port: Option<u16>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -136,8 +139,10 @@ pub fn render(
     state: &mut TrafficGraphState,
     kill_existing: bool,
     anim_time: f64,
-) -> Option<OpenRuleRequest> {
+    graph_style: &mut GraphStyle,
+) -> (Option<OpenRuleRequest>, bool) {
     let mut open_rule_req = None;
+    let mut style_changed = false;
 
     // Toolbar
     p.card_frame_compact().show(ui, |ui| {
@@ -183,11 +188,11 @@ pub fn render(
             open_rule_req = render_topology(ui, p, snap, hub, state, kill_existing, anim_time);
         }
         GraphSubTab::Timeline => {
-            render_bandwidth_charts(ui, p, snap);
+            style_changed = render_bandwidth_charts(ui, p, snap, graph_style);
         }
     }
 
-    open_rule_req
+    (open_rule_req, style_changed)
 }
 
 fn render_topology(
@@ -1018,14 +1023,38 @@ fn render_topology(
     open_rule_req
 }
 
-fn render_bandwidth_charts(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot) {
+fn render_bandwidth_charts(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    graph_style: &mut GraphStyle,
+) -> bool {
+    let mut style_changed = false;
     egui::ScrollArea::vertical().show(ui, |ui| {
         p.card_frame().show(ui, |ui| {
-            ui.label(
-                egui::RichText::new("Top Applications Bandwidth Timeline (Live)")
-                    .strong()
-                    .size(13.5),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Top Applications Bandwidth Timeline (Live)")
+                        .strong()
+                        .size(13.5),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if graph_style_picker(
+                        ui,
+                        "traffic_graph_style_cb",
+                        graph_style,
+                        GraphStyle::TmogOscilloscope,
+                        104.0,
+                    ) {
+                        style_changed = true;
+                    }
+                    ui.label(
+                        egui::RichText::new("Graph-Stil:")
+                            .size(10.0)
+                            .color(p.text_dim),
+                    );
+                });
+            });
             ui.add_space(4.0);
             if snap.top_app_timelines.is_empty() {
                 ui.label(
@@ -1035,9 +1064,14 @@ fn render_bandwidth_charts(ui: &mut egui::Ui, p: &ThemePalette, snap: &Telemetry
                     .color(p.text_muted),
                 );
             } else {
-                oscilloscope_multi(ui, p, 230.0, &snap.top_app_timelines, |v| {
-                    format_rate(v as f64)
-                });
+                oscilloscope_multi_styled(
+                    ui,
+                    p,
+                    230.0,
+                    &snap.top_app_timelines,
+                    |v| format_rate(v as f64),
+                    *graph_style,
+                );
             }
         });
 
@@ -1131,6 +1165,7 @@ fn render_bandwidth_charts(ui: &mut egui::Ui, p: &ThemePalette, snap: &Telemetry
             });
         });
     });
+    style_changed
 }
 
 /// Reusable 1-click Permanent & Temporary Block button strip!

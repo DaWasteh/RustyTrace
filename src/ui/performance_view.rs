@@ -5,9 +5,12 @@
 //! - Honest sensor readouts (never fabricates fake temperatures!).
 use crate::platform::CoreKind;
 use crate::telemetry::TelemetrySnapshot;
+use crate::types::GraphStyle;
+use crate::ui::app::NavView;
 use crate::ui::charts::{
-    badge_pill, core_tile, format_bytes, format_rate, format_rate_compact, format_uptime,
-    oscilloscope_dual, oscilloscope_single, paint_sparkline, segmented_bar,
+    badge_pill, core_tile_styled, format_bytes, format_rate, format_rate_compact, format_uptime,
+    graph_style_picker, oscilloscope_dual_styled, oscilloscope_single_styled,
+    paint_sparkline_styled, segmented_bar,
 };
 use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
@@ -36,12 +39,59 @@ impl Default for PerformanceViewState {
     }
 }
 
+#[derive(Default)]
+pub struct PerformanceOutcome {
+    pub navigate_to: Option<NavView>,
+    pub graph_style_changed: bool,
+}
+
 pub fn render(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
     state: &mut PerformanceViewState,
-) {
+    graph_style: &mut GraphStyle,
+) -> PerformanceOutcome {
+    let mut out = PerformanceOutcome::default();
+
+    // Compact top control bar: 1-click Tricorder <-> TMOG view toggle + Graph Style picker
+    p.card_frame_compact().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Ansicht:")
+                    .size(10.5)
+                    .color(p.text_muted),
+            );
+            if ui
+                .selectable_label(false, "Tricorder (Kacheln · 30 FPS)")
+                .on_hover_text("Zum anpassbaren System Tricorder Kachel-Grid wechseln (Ctrl+T)")
+                .clicked()
+            {
+                out.navigate_to = Some(NavView::Tricorder);
+            }
+            let _ = ui.selectable_label(true, "Oszilloskop (TMOG · 120s)");
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if graph_style_picker(
+                    ui,
+                    "perf_graph_style_cb",
+                    graph_style,
+                    GraphStyle::TmogOscilloscope,
+                    108.0,
+                ) {
+                    out.graph_style_changed = true;
+                }
+                ui.label(
+                    egui::RichText::new("Graph-Stil:")
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+            });
+        });
+    });
+    ui.add_space(6.0);
+
+    let style = *graph_style;
     let strip_w = 248.0;
     let detail_h = ui.available_height().max(320.0);
 
@@ -67,6 +117,7 @@ pub fn render(
                         &snap.cpu_history,
                         Some(100.0),
                         state.selected == PerfTarget::Cpu,
+                        style,
                     ) {
                         state.selected = PerfTarget::Cpu;
                     }
@@ -87,6 +138,7 @@ pub fn render(
                         &snap.ram_history,
                         Some(100.0),
                         state.selected == PerfTarget::Memory,
+                        style,
                     ) {
                         state.selected = PerfTarget::Memory;
                     }
@@ -116,6 +168,7 @@ pub fn render(
                             hist,
                             Some(100.0),
                             state.selected == PerfTarget::Gpu(i),
+                            style,
                         ) {
                             state.selected = PerfTarget::Gpu(i);
                         }
@@ -137,6 +190,7 @@ pub fn render(
                         &snap.disk_read_history,
                         None,
                         state.selected == PerfTarget::DiskIo,
+                        style,
                     ) {
                         state.selected = PerfTarget::DiskIo;
                     }
@@ -160,6 +214,7 @@ pub fn render(
                             &nic.rx_history,
                             None,
                             state.selected == PerfTarget::Nic(nic.name.clone()),
+                            style,
                         ) {
                             state.selected = PerfTarget::Nic(nic.name.clone());
                         }
@@ -177,6 +232,7 @@ pub fn render(
                         &[],
                         None,
                         state.selected == PerfTarget::PowerThermals,
+                        style,
                     ) {
                         state.selected = PerfTarget::PowerThermals;
                     }
@@ -191,15 +247,19 @@ pub fn render(
                 .id_salt("perf_detail")
                 .max_height(detail_h)
                 .show(ui, |ui| match &state.selected {
-                    PerfTarget::Cpu => render_cpu_detail(ui, p, snap, &mut state.show_all_cores),
-                    PerfTarget::Memory => render_memory_detail(ui, p, snap),
-                    PerfTarget::Gpu(idx) => render_gpu_detail(ui, p, snap, *idx),
-                    PerfTarget::Nic(name) => render_nic_detail(ui, p, snap, name),
-                    PerfTarget::DiskIo => render_disk_detail(ui, p, snap),
+                    PerfTarget::Cpu => {
+                        render_cpu_detail(ui, p, snap, &mut state.show_all_cores, style)
+                    }
+                    PerfTarget::Memory => render_memory_detail(ui, p, snap, style),
+                    PerfTarget::Gpu(idx) => render_gpu_detail(ui, p, snap, *idx, style),
+                    PerfTarget::Nic(name) => render_nic_detail(ui, p, snap, name, style),
+                    PerfTarget::DiskIo => render_disk_detail(ui, p, snap, style),
                     PerfTarget::PowerThermals => render_power_thermals(ui, p, snap),
                 });
         });
     });
+
+    out
 }
 
 fn render_cpu_detail(
@@ -207,6 +267,7 @@ fn render_cpu_detail(
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
     show_all_cores: &mut bool,
+    style: GraphStyle,
 ) {
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -234,7 +295,7 @@ fn render_cpu_detail(
         });
 
         ui.add_space(8.0);
-        oscilloscope_single(
+        oscilloscope_single_styled(
             ui,
             p,
             200.0,
@@ -243,6 +304,7 @@ fn render_cpu_detail(
             Some(100.0),
             |v| format!("{v:.1}%"),
             "Overall CPU Utilization (120s window)",
+            style,
         );
 
         ui.add_space(10.0);
@@ -309,7 +371,7 @@ fn render_cpu_detail(
                             .get(c)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
-                        core_tile(ui, p, tw, th, c, kind, pct, freq, hist);
+                        core_tile_styled(ui, p, tw, th, c, kind, pct, freq, hist, style);
                     }
                 });
                 ui.add_space(gap);
@@ -319,7 +381,12 @@ fn render_cpu_detail(
     });
 }
 
-fn render_memory_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot) {
+fn render_memory_detail(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    style: GraphStyle,
+) {
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Memory").size(18.0).strong());
@@ -330,7 +397,7 @@ fn render_memory_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySna
             );
         });
         ui.add_space(8.0);
-        oscilloscope_single(
+        oscilloscope_single_styled(
             ui,
             p,
             210.0,
@@ -339,6 +406,7 @@ fn render_memory_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySna
             Some(100.0),
             |v| format!("{v:.1}%"),
             "Physical RAM Usage (%)",
+            style,
         );
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Memory Composition").size(11.5).color(p.text_muted));
@@ -397,7 +465,13 @@ fn render_memory_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySna
     });
 }
 
-fn render_gpu_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot, idx: usize) {
+fn render_gpu_detail(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    idx: usize,
+    style: GraphStyle,
+) {
     let Some(g) = snap.gpus.get(idx) else {
         ui.label("GPU not found.");
         return;
@@ -415,7 +489,7 @@ fn render_gpu_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapsh
             badge_pill(ui, &g.vendor, p.cyan);
         });
         ui.add_space(8.0);
-        oscilloscope_single(
+        oscilloscope_single_styled(
             ui,
             p,
             200.0,
@@ -424,6 +498,7 @@ fn render_gpu_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapsh
             Some(100.0),
             |v| format!("{v:.1}%"),
             "Peak Engine Utilization (%)",
+            style,
         );
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -519,7 +594,13 @@ fn render_gpu_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapsh
     });
 }
 
-fn render_nic_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot, name: &str) {
+fn render_nic_detail(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    name: &str,
+    style: GraphStyle,
+) {
     let Some(nic) = snap.nics.iter().find(|n| n.name == name) else {
         ui.label("Adapter no longer present.");
         return;
@@ -540,7 +621,7 @@ fn render_nic_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapsh
             .color(p.text_muted),
         );
         ui.add_space(8.0);
-        oscilloscope_dual(
+        oscilloscope_dual_styled(
             ui,
             p,
             220.0,
@@ -551,6 +632,7 @@ fn render_nic_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapsh
             &nic.tx_history,
             p.cyan,
             |v| format_rate(v as f64),
+            style,
         );
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -576,11 +658,16 @@ fn render_nic_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapsh
     });
 }
 
-fn render_disk_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot) {
+fn render_disk_detail(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    style: GraphStyle,
+) {
     p.card_frame().show(ui, |ui| {
         ui.label(egui::RichText::new("Aggregate Process Disk I/O").size(17.0).strong());
         ui.add_space(8.0);
-        oscilloscope_dual(
+        oscilloscope_dual_styled(
             ui,
             p,
             210.0,
@@ -591,6 +678,7 @@ fn render_disk_detail(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnaps
             &snap.disk_write_history,
             p.orange,
             |v| format_rate(v as f64),
+            style,
         );
         ui.add_space(12.0);
         ui.label(egui::RichText::new("Mounted Volumes").strong().size(13.0));
@@ -703,6 +791,7 @@ fn selector_tile(
     hist: &[f32],
     max_v: Option<f32>,
     selected: bool,
+    style: GraphStyle,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0), Sense::click());
     let painter = ui.painter_at(rect);
@@ -723,7 +812,16 @@ fn selector_tile(
     let spark_r = Rect::from_min_size(rect.min + Vec2::new(7.0, 8.0), Vec2::new(52.0, 38.0));
     painter.rect_filled(spark_r, Rounding::same(3.0), p.chart_bg);
     painter.rect_stroke(spark_r, Rounding::same(3.0), Stroke::new(1.0_f32, with_alpha(color, 120)));
-    paint_sparkline(&painter, spark_r.shrink(2.0), hist, color, max_v, p.crt_glow);
+    paint_sparkline_styled(
+        &painter,
+        spark_r.shrink(2.0),
+        hist,
+        color,
+        max_v,
+        p.crt_glow,
+        p.is_light,
+        style,
+    );
 
     let tx = spark_r.max.x + 8.0;
     painter.text(

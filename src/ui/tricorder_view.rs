@@ -1,0 +1,4133 @@
+//! Integrated System Tricorder v2.7.9 interactive dashboard tab (pure Rust / egui).
+//!
+//! Renders at 30 FPS from `TricorderEngine` with:
+//! - Customisable free-form row grid (drag-and-drop left/right insert, `+` row append,
+//!   `── new row ──` inter-row drop zones, `↵` row-break toggles, `×` hide, `+ Add Tile`,
+//!   `< / >` minimum row height ±30px, factory Reset)
+//! - Right-click per-tile custom colour picker in edit mode (HSV spectrum, RGB, HEX, swatches,
+//!   standard-colour reset) with Lightmode colour protection for user-chosen colours
+//! - All System Tricorder tile types: CPU Gesamt, DDR4/DDR5 RAM, CPU Leistungsaufnahme,
+//!   per-GPU Total / 3D+Compute / Copy0+Copy1 / Video Codec / VRAM / Leistungsaufnahme,
+//!   hardware-only iGPU, and per-drive Read/Write MB/s (auto-scaling to GB/s)
+//! - Collapsible Global System & Graphics + CPU Thread Topology sections (Intel Hybrid P+E,
+//!   HT/SMT paired columns, single-thread uniform grid)
+//! - Darkmode / Lightmode / App-Theme live switcher, responsive digital clock & date,
+//!   Focus (full-Tricorder) toggle, Options modal (System Tray, Autostart, `~/.tricorder_layout.json`
+//!   import/export), and non-blocking in-app Update modal.
+
+use crate::tricorder::autostart::{
+    autostart_platform_label, is_os_autostart_enabled, set_os_autostart,
+};
+use crate::tricorder::config::{
+    clock_display_mode, fmt_mbps, fmt_ranges, format_hex_color, normalize_color_hex,
+    parse_hex_color, short_gpu_name, themed_hex, AutostartMode, ClockDisplayMode, TricorderConfig,
+    TricorderThemeMode, DEFAULT_MAX_ROW_H, DEFAULT_MIN_ROW_H, DRIVE_R_COLOR, DRIVE_W_COLOR,
+    GPU_PALETTES, MIN_ROW_H_CEIL, MIN_ROW_H_FLOOR,
+};
+use crate::tricorder::layout::{
+    drop_tile_to_row, has_rowbreak_before, hide_tile, merge_layout_tiles, move_tile,
+    move_tile_to_new_row, preserve_dormant_layout, reset_to_default, show_tile, tile_rows,
+    toggle_rowbreak,
+};
+use crate::tricorder::telemetry::{
+    format_cpu_hint, TricorderEngine, TricorderHardware, TricorderSample,
+};
+use crate::tricorder::tray::is_system_tray_available;
+use crate::tricorder::updater::{UpdateChecker, UpdateStatus};
+use crate::tricorder::{ROW_BREAK, TRICORDER_VERSION};
+use crate::types::{GraphStyle, TricorderTimeWindow};
+use crate::ui::app::NavView;
+use crate::ui::charts::{
+    graph_style_picker, paint_hover_crosshair, paint_plot_grid, paint_series_styled, SeriesOpts,
+};
+use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
+use chrono::Local;
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, Id, LayerId, Order, Pos2, Rect, Rounding, Sense, Shape,
+    Stroke, Vec2,
+};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+const HISTORY_LEN_3S: usize = 90; // 30 FPS -> 3.0 s
+const HISTORY_LEN_30S: usize = 180; // avg 5 ticks (6 FPS) -> 30.0 s
+const HISTORY_LEN_120S: usize = 120; // avg 30 ticks (1 Hz) -> 120.0 s (matches TMOG)
+const HISTORY_LEN_5M: usize = 150; // avg 60 ticks (0.5 Hz) -> 300.0 s
+
+/// Events returned to `RustyTraceApp` after each frame of the Tricorder tab.
+#[derive(Default)]
+pub struct TricorderFrameEvents {
+    pub tray_config_changed: bool,
+    pub toast: Option<(bool, String)>,
+    pub titlebar_dark_override: Option<bool>,
+    pub navigate_to: Option<NavView>,
+}
+
+/// Simultaneous 4-tier ring buffer so switching `TricorderTimeWindow` preserves history instantly.
+struct SparkHistory {
+    buf_3s: VecDeque<f32>,
+    buf_30s: VecDeque<f32>,
+    buf_120s: VecDeque<f32>,
+    buf_5m: VecDeque<f32>,
+    acc_30s: (f32, u16),
+    acc_120s: (f32, u16),
+    acc_5m: (f32, u16),
+}
+
+impl SparkHistory {
+    fn new(_len: usize) -> Self {
+        let make = |n: usize| {
+            let mut d = VecDeque::with_capacity(n);
+            d.resize(n, 0.0);
+            d
+        };
+        Self {
+            buf_3s: make(HISTORY_LEN_3S),
+            buf_30s: make(HISTORY_LEN_30S),
+            buf_120s: make(HISTORY_LEN_120S),
+            buf_5m: make(HISTORY_LEN_5M),
+            acc_30s: (0.0, 0),
+            acc_120s: (0.0, 0),
+            acc_5m: (0.0, 0),
+        }
+    }
+
+    fn push(&mut self, value: f32) {
+        let v = if value.is_finite() {
+            value.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        if self.buf_3s.len() >= HISTORY_LEN_3S {
+            self.buf_3s.pop_front();
+        }
+        self.buf_3s.push_back(v);
+
+        Self::push_downsampled(&mut self.buf_30s, HISTORY_LEN_30S, &mut self.acc_30s, 5, v);
+        Self::push_downsampled(&mut self.buf_120s, HISTORY_LEN_120S, &mut self.acc_120s, 30, v);
+        Self::push_downsampled(&mut self.buf_5m, HISTORY_LEN_5M, &mut self.acc_5m, 60, v);
+    }
+
+    fn push_downsampled(
+        buf: &mut VecDeque<f32>,
+        cap: usize,
+        acc: &mut (f32, u16),
+        stride: u16,
+        v: f32,
+    ) {
+        acc.0 += v;
+        acc.1 += 1;
+        if acc.1 >= stride {
+            let avg = (acc.0 / acc.1 as f32).clamp(0.0, 100.0);
+            if buf.len() >= cap {
+                buf.pop_front();
+            }
+            buf.push_back(avg);
+            *acc = (0.0, 0);
+        }
+    }
+
+    fn latest(&self) -> f32 {
+        self.buf_3s.back().copied().unwrap_or(0.0)
+    }
+
+    fn slice_vec(&self, window: TricorderTimeWindow) -> Vec<f32> {
+        let (buf, acc) = match window {
+            TricorderTimeWindow::Live3s => return self.buf_3s.iter().copied().collect(),
+            TricorderTimeWindow::Medium30s => (&self.buf_30s, self.acc_30s),
+            TricorderTimeWindow::Long120s => (&self.buf_120s, self.acc_120s),
+            TricorderTimeWindow::Extended5m => (&self.buf_5m, self.acc_5m),
+        };
+        if acc.1 > 0 && !buf.is_empty() {
+            let mut out = Vec::with_capacity(buf.len());
+            out.extend(buf.iter().skip(1).copied());
+            out.push((acc.0 / acc.1 as f32).clamp(0.0, 100.0));
+            out
+        } else {
+            buf.iter().copied().collect()
+        }
+    }
+}
+
+/// Unit formatting for interactive hover crosshair tooltips on Tricorder sparklines.
+#[derive(Clone, Copy)]
+enum SparkHoverUnit {
+    Percent,
+    Watts(f32),
+    Gb(f32),
+    Mbps(f32),
+}
+
+/// Discriminated tile kind storing its own sparkline histories and auto-scaling peaks.
+enum TileKind {
+    Metric {
+        title: String,
+        default_hex: String,
+        hist: SparkHistory,
+        display_text: String,
+        detail: String,
+        total_gb: Option<f32>,
+    },
+    Power {
+        title: String,
+        default_hex: String,
+        baseline_watts: f32,
+        peak_watts: f32,
+        last_watts: Option<f32>,
+        hist: SparkHistory,
+    },
+    Gpu3dCompute {
+        gpu_name: String,
+        palette: [&'static str; 4],
+        hist_3d: SparkHistory,
+        hist_cmp: SparkHistory,
+        source_note: String,
+    },
+    GpuCopy {
+        gpu_name: String,
+        palette: [&'static str; 4],
+        hist_c0: SparkHistory,
+        hist_c1: SparkHistory,
+    },
+    GpuCodec {
+        gpu_name: String,
+        palette: [&'static str; 4],
+        hist_codec: SparkHistory,
+    },
+    Drive {
+        label: String,
+        peak_mbps: f32,
+        last_read: f32,
+        last_write: f32,
+        hist_r: SparkHistory,
+        hist_w: SparkHistory,
+    },
+}
+
+struct TileEntry {
+    display_name: String,
+    kind: TileKind,
+}
+
+impl TileEntry {
+    fn default_color_hex(&self) -> &str {
+        match &self.kind {
+            TileKind::Metric { default_hex, .. } => default_hex,
+            TileKind::Power { default_hex, .. } => default_hex,
+            TileKind::Gpu3dCompute { palette, .. } => palette[0],
+            TileKind::GpuCopy { palette, .. } => palette[1],
+            TileKind::GpuCodec { palette, .. } => palette[3],
+            TileKind::Drive { .. } => DRIVE_R_COLOR,
+        }
+    }
+}
+
+/// Active drop action evaluated while dragging a tile in Edit Mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DropTarget {
+    BeforeTile(String),
+    AfterTile(String),
+    EndOfRow(usize),
+    NewRowAfter(isize), // -1 = before first row
+}
+
+/// Active color picker modal state.
+struct ColorPickerModal {
+    tile_id: String,
+    tile_name: String,
+    color: Color32,
+    hex_input: String,
+    r: u8,
+    g: u8,
+    b: u8,
+    hex_error: bool,
+}
+
+impl ColorPickerModal {
+    fn open(tile_id: String, tile_name: String, initial_hex: &str) -> Self {
+        let c = parse_hex_color(initial_hex);
+        Self {
+            tile_id,
+            tile_name,
+            color: c,
+            hex_input: format_hex_color(c),
+            r: c.r(),
+            g: c.g(),
+            b: c.b(),
+            hex_error: false,
+        }
+    }
+
+    fn sync_from_color(&mut self, c: Color32) {
+        self.color = Color32::from_rgb(c.r(), c.g(), c.b());
+        self.r = c.r();
+        self.g = c.g();
+        self.b = c.b();
+        self.hex_input = format_hex_color(self.color);
+        self.hex_error = false;
+    }
+}
+
+/// Options dialog draft values (`Optionen`).
+struct OptionsModalDraft {
+    open: bool,
+    minimize_to_tray: bool,
+    close_to_tray: bool,
+    autostart: bool,
+    autostart_mode: AutostartMode,
+    autostart_open_tricorder: bool,
+    graph_style: GraphStyle,
+    time_window: TricorderTimeWindow,
+    error_text: Option<String>,
+}
+
+impl Default for OptionsModalDraft {
+    fn default() -> Self {
+        Self {
+            open: false,
+            minimize_to_tray: false,
+            close_to_tray: false,
+            autostart: false,
+            autostart_mode: AutostartMode::Normal,
+            autostart_open_tricorder: false,
+            graph_style: GraphStyle::TricorderClassic,
+            time_window: TricorderTimeWindow::Live3s,
+            error_text: None,
+        }
+    }
+}
+
+/// Add-Tiles modal draft state.
+#[derive(Default)]
+struct AddTilesModal {
+    open: bool,
+    selected: HashSet<String>,
+}
+
+/// Visual tokens resolved for the Tricorder canvas (Dark / Light / Auto-App).
+#[derive(Clone, Copy)]
+struct TricorderColors {
+    is_light: bool,
+    bg: Color32,
+    card: Color32,
+    card_eff: Color32,
+    card_ht: Color32,
+    border: Color32,
+    border_eff: Color32,
+    border_ht: Color32,
+    border_edit: Color32,
+    graph_bg: Color32,
+    graph_grid: Color32,
+    drop_border: Color32,
+    drop_text: Color32,
+    edit_accent: Color32,
+    title_green: Color32,
+    version_green: Color32,
+    text_primary: Color32,
+    text_muted: Color32,
+    text_dim: Color32,
+    cpu_header: Color32,
+    btn_bg: Color32,
+    btn_border: Color32,
+    crt_glow: bool,
+}
+
+impl TricorderColors {
+    fn resolve(mode: TricorderThemeMode, app: &ThemePalette) -> Self {
+        match mode {
+            TricorderThemeMode::Dark => Self {
+                is_light: false,
+                bg: parse_hex_color("#0a0a0f"),
+                card: parse_hex_color("#121218"),
+                card_eff: parse_hex_color("#0d0d1c"),
+                card_ht: parse_hex_color("#0c0c16"),
+                border: parse_hex_color("#222222"),
+                border_eff: parse_hex_color("#1a1a28"),
+                border_ht: parse_hex_color("#1a1a22"),
+                border_edit: parse_hex_color("#3a3a2a"),
+                graph_bg: parse_hex_color("#0c0c14"),
+                graph_grid: parse_hex_color("#282834"),
+                drop_border: parse_hex_color("#2a3a2a"),
+                drop_text: parse_hex_color("#467556"),
+                edit_accent: parse_hex_color("#ffdd55"),
+                title_green: parse_hex_color("#00ff88"),
+                version_green: parse_hex_color("#00aa55"),
+                text_primary: parse_hex_color("#e6edf3"),
+                text_muted: parse_hex_color("#888888"),
+                text_dim: parse_hex_color("#555555"),
+                cpu_header: parse_hex_color("#00d4ff"),
+                btn_bg: parse_hex_color("#1e1e2e"),
+                btn_border: parse_hex_color("#333344"),
+                crt_glow: false,
+            },
+            TricorderThemeMode::Light => Self {
+                is_light: true,
+                bg: parse_hex_color("#eef2f6"),
+                card: parse_hex_color("#ffffff"),
+                card_eff: parse_hex_color("#f8fafc"),
+                card_ht: parse_hex_color("#f4f7fa"),
+                border: parse_hex_color("#cbd3dc"),
+                border_eff: parse_hex_color("#d5dce4"),
+                border_ht: parse_hex_color("#d5dce4"),
+                border_edit: parse_hex_color("#b4a24b"),
+                graph_bg: parse_hex_color("#f7f9fc"),
+                graph_grid: parse_hex_color("#d9e0e8"),
+                drop_border: parse_hex_color("#b8c5bd"),
+                drop_text: parse_hex_color("#526b5c"),
+                edit_accent: parse_hex_color("#b48a00"),
+                title_green: parse_hex_color("#008f4d"),
+                version_green: parse_hex_color("#007a3e"),
+                text_primary: parse_hex_color("#1f2933"),
+                text_muted: parse_hex_color("#52606d"),
+                text_dim: parse_hex_color("#697582"),
+                cpu_header: parse_hex_color("#007f9f"),
+                btn_bg: parse_hex_color("#e3e8ee"),
+                btn_border: parse_hex_color("#bcc6d2"),
+                crt_glow: false,
+            },
+            TricorderThemeMode::Auto => Self {
+                is_light: app.is_light,
+                bg: app.bg,
+                card: app.card,
+                card_eff: app.card_alt,
+                card_ht: app.row_base,
+                border: app.border,
+                border_eff: app.border,
+                border_ht: app.border,
+                border_edit: with_alpha(app.amber, 160),
+                graph_bg: app.chart_bg,
+                graph_grid: app.grid,
+                drop_border: with_alpha(app.green, 100),
+                drop_text: with_alpha(app.green, 175),
+                edit_accent: app.amber,
+                title_green: app.green,
+                version_green: with_alpha(app.green, 190),
+                text_primary: app.text,
+                text_muted: app.text_muted,
+                text_dim: app.text_dim,
+                cpu_header: app.cyan,
+                btn_bg: app.card_alt,
+                btn_border: app.border,
+                crt_glow: app.crt_glow,
+            },
+        }
+    }
+}
+
+/// Persistent view state for the System Tricorder tab (owned by `RustyTraceApp`).
+pub struct TricorderViewState {
+    pub config: TricorderConfig,
+    engine: TricorderEngine,
+    tiles: HashMap<String, TileEntry>,
+    tile_ids_ordered: Vec<String>,
+    default_order: Vec<String>,
+    tile_order: Vec<String>,
+    hidden_tiles: Vec<String>,
+    thread_histories: HashMap<usize, SparkHistory>,
+
+    // Runtime diagnostics
+    metric_frames: u64,
+    adlx_active: bool,
+    nvml_active: bool,
+
+    // Interactive edit mode & drag-and-drop state
+    pub edit_mode: bool,
+    drag_candidate: Option<(String, Pos2)>,
+    dragging_tile: Option<String>,
+    pending_drop: Option<DropTarget>,
+
+    // Modals
+    add_modal: AddTilesModal,
+    options_modal: OptionsModalDraft,
+    color_modal: Option<ColorPickerModal>,
+    context_menu_tile: Option<(String, Pos2)>,
+    show_update_modal: bool,
+    updater: UpdateChecker,
+}
+
+impl TricorderViewState {
+    pub fn new() -> Self {
+        let mut config = TricorderConfig::load_default();
+        // Sync autostart toggle truthfully with OS entry if config wasn't explicitly set
+        let os_auto = is_os_autostart_enabled();
+        if os_auto {
+            config.autostart = true;
+        }
+
+        let engine = TricorderEngine::start();
+        let hw = engine.hardware().clone();
+
+        let (tiles, tile_ids_ordered, default_order) = build_tile_registry(&hw);
+        let valid_set: HashSet<String> = tile_ids_ordered.iter().cloned().collect();
+
+        let (tile_order, hidden_tiles, needs_save) = match config.tile_order.clone() {
+            Some(raw_order) => {
+                let filtered_order: Vec<String> = raw_order
+                    .iter()
+                    .filter(|id| id.as_str() == ROW_BREAK || valid_set.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                let filtered_hidden: Vec<String> = config
+                    .hidden_tiles
+                    .iter()
+                    .filter(|id| valid_set.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                let (merged_order, merged_hidden, merged) = merge_layout_tiles(
+                    &filtered_order,
+                    &filtered_hidden,
+                    &tile_ids_ordered,
+                    &default_order,
+                );
+                let version_diff = config.version != crate::tricorder::CONFIG_VERSION;
+                (merged_order, merged_hidden, merged || version_diff)
+            }
+            None => {
+                let (ord, hid) = reset_to_default(&tile_ids_ordered, &default_order);
+                (ord, hid, true)
+            }
+        };
+
+        let mut thread_histories = HashMap::new();
+        for i in 0..hw.topology.logical_cores {
+            thread_histories.insert(i, SparkHistory::new(HISTORY_LEN_3S));
+        }
+        for grp in &hw.topology.p_logical {
+            for &id in grp {
+                thread_histories
+                    .entry(id)
+                    .or_insert_with(|| SparkHistory::new(HISTORY_LEN_3S));
+            }
+        }
+        for &id in &hw.topology.e_logical {
+            thread_histories
+                .entry(id)
+                .or_insert_with(|| SparkHistory::new(HISTORY_LEN_3S));
+        }
+
+        let mut state = Self {
+            config,
+            engine,
+            tiles,
+            tile_ids_ordered,
+            default_order,
+            tile_order,
+            hidden_tiles,
+            thread_histories,
+            metric_frames: 0,
+            adlx_active: false,
+            nvml_active: false,
+            edit_mode: false,
+            drag_candidate: None,
+            dragging_tile: None,
+            pending_drop: None,
+            add_modal: AddTilesModal::default(),
+            options_modal: OptionsModalDraft::default(),
+            color_modal: None,
+            context_menu_tile: None,
+            show_update_modal: false,
+            updater: UpdateChecker::new(),
+        };
+
+        if needs_save {
+            state.persist_layout(true);
+        }
+        state
+    }
+
+    pub fn hardware(&self) -> &TricorderHardware {
+        self.engine.hardware()
+    }
+
+    pub fn metric_frames(&self) -> u64 {
+        self.metric_frames
+    }
+
+    pub fn focus_mode(&self) -> bool {
+        self.config.focus_mode
+    }
+
+    pub fn set_focus_mode(&mut self, focus: bool) {
+        self.config.focus_mode = focus;
+    }
+
+    pub fn set_active_and_paused(&self, is_active_tab: bool, hidden_in_tray: bool) {
+        self.engine.set_paused(hidden_in_tray);
+        self.engine.set_fast_mode(is_active_tab && !hidden_in_tray);
+    }
+
+    pub fn open_options_modal(&mut self) {
+        self.options_modal = OptionsModalDraft {
+            open: true,
+            minimize_to_tray: self.config.minimize_to_tray,
+            close_to_tray: self.config.close_to_tray,
+            autostart: self.config.autostart || is_os_autostart_enabled(),
+            autostart_mode: self.config.autostart_mode,
+            autostart_open_tricorder: self.config.autostart_open_tricorder,
+            graph_style: self.config.graph_style,
+            time_window: self.config.time_window,
+            error_text: None,
+        };
+    }
+
+    /// Consume the newest sample from `TricorderEngine` (non-blocking) and push to sparklines.
+    pub fn poll_engine(&mut self) {
+        if let Some(sample) = self.engine.take_latest() {
+            self.ingest_sample(&sample);
+        }
+    }
+
+    fn ingest_sample(&mut self, m: &TricorderSample) {
+        self.metric_frames += 1;
+        self.adlx_active = m.adlx_active;
+        self.nvml_active = m.nvml_active;
+
+        if let Some(tile) = self.tiles.get_mut("cpu_total") {
+            if let TileKind::Metric {
+                hist,
+                display_text,
+                detail,
+                ..
+            } = &mut tile.kind
+            {
+                hist.push(m.cpu_total_percent);
+                *display_text = format!("{}%", hist.latest() as u32);
+                *detail = format!("CPU Gesamt: {:.1}%", m.cpu_total_percent);
+            }
+        }
+        if let Some(tile) = self.tiles.get_mut("ram") {
+            if let TileKind::Metric {
+                hist,
+                display_text,
+                detail,
+                total_gb,
+                ..
+            } = &mut tile.kind
+            {
+                hist.push(m.ram_percent);
+                *total_gb = (m.ram_total_gb > 0.0).then_some(m.ram_total_gb);
+                *display_text = format!("{:.1}/{:.1} GB", m.ram_used_gb, m.ram_total_gb);
+                *detail = format!(
+                    "{:.2} / {:.2} GB ({:.1}%)",
+                    m.ram_used_gb, m.ram_total_gb, m.ram_percent
+                );
+            }
+        }
+        if let Some(tile) = self.tiles.get_mut("cpu_power") {
+            update_power_tile(&mut tile.kind, m.cpu_power_watts);
+        }
+        if let Some(tile) = self.tiles.get_mut("igpu") {
+            if let TileKind::Metric {
+                hist,
+                display_text,
+                detail,
+                ..
+            } = &mut tile.kind
+            {
+                hist.push(m.igpu_percent);
+                *display_text = format!("{}%", hist.latest() as u32);
+                *detail = format!("iGPU: {:.1}%", m.igpu_percent);
+            }
+        }
+
+        for (i, gm) in m.gpus.iter().enumerate() {
+            if let Some(tile) = self.tiles.get_mut(&format!("gpu_{i}_total")) {
+                if let TileKind::Metric {
+                    hist,
+                    display_text,
+                    detail,
+                    ..
+                } = &mut tile.kind
+                {
+                    hist.push(gm.gpu_total_percent);
+                    *display_text = format!("{}%", hist.latest() as u32);
+                    *detail = format!(
+                        "{} · GPU: {:.1}% ({})",
+                        gm.name, gm.gpu_total_percent, gm.source_note
+                    );
+                }
+            }
+            if let Some(tile) = self.tiles.get_mut(&format!("gpu_{i}_3d")) {
+                if let TileKind::Gpu3dCompute {
+                    hist_3d,
+                    hist_cmp,
+                    source_note,
+                    ..
+                } = &mut tile.kind
+                {
+                    hist_3d.push(gm.gpu_3d_percent);
+                    hist_cmp.push(gm.gpu_compute_percent);
+                    *source_note = gm.source_note.clone();
+                }
+            }
+            if let Some(tile) = self.tiles.get_mut(&format!("gpu_{i}_copy")) {
+                if let TileKind::GpuCopy {
+                    hist_c0, hist_c1, ..
+                } = &mut tile.kind
+                {
+                    hist_c0.push(gm.gpu_copy0_percent);
+                    hist_c1.push(gm.gpu_copy1_percent);
+                }
+            }
+            if let Some(tile) = self.tiles.get_mut(&format!("gpu_{i}_codec")) {
+                if let TileKind::GpuCodec { hist_codec, .. } = &mut tile.kind {
+                    hist_codec.push(gm.gpu_codec_percent);
+                }
+            }
+            if let Some(tile) = self.tiles.get_mut(&format!("gpu_{i}_vram")) {
+                if let TileKind::Metric {
+                    hist,
+                    display_text,
+                    detail,
+                    total_gb,
+                    ..
+                } = &mut tile.kind
+                {
+                    let vp = if gm.gpu_vram_total_gb > 0.0 {
+                        (gm.gpu_vram_used_gb / gm.gpu_vram_total_gb * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
+                    hist.push(vp);
+                    *total_gb = (gm.gpu_vram_total_gb > 0.0).then_some(gm.gpu_vram_total_gb);
+                    *display_text =
+                        format!("{:.1}/{:.0} GB", gm.gpu_vram_used_gb, gm.gpu_vram_total_gb);
+                    *detail = format!(
+                        "{} · VRAM: {:.2} / {:.1} GB ({:.1}%)",
+                        gm.name, gm.gpu_vram_used_gb, gm.gpu_vram_total_gb, vp
+                    );
+                }
+            }
+            if let Some(tile) = self.tiles.get_mut(&format!("gpu_{i}_power")) {
+                update_power_tile(&mut tile.kind, gm.gpu_power_watts);
+            }
+        }
+
+        for dm in &m.drives {
+            if let Some(tile) = self.tiles.get_mut(&format!("drive_{}", dm.key)) {
+                if let TileKind::Drive {
+                    peak_mbps,
+                    last_read,
+                    last_write,
+                    hist_r,
+                    hist_w,
+                    ..
+                } = &mut tile.kind
+                {
+                    let r = dm.read_mbps.max(0.0);
+                    let w = dm.write_mbps.max(0.0);
+                    let peak = r.max(w).max(1.0);
+                    if peak > *peak_mbps {
+                        *peak_mbps = peak * 1.1;
+                    } else {
+                        *peak_mbps = (*peak_mbps * 0.998).max(peak).max(1.0);
+                    }
+                    *last_read = r;
+                    *last_write = w;
+                    hist_r.push((r / *peak_mbps * 100.0).clamp(0.0, 100.0));
+                    hist_w.push((w / *peak_mbps * 100.0).clamp(0.0, 100.0));
+                }
+            }
+        }
+
+        for (&cpu_idx, &val) in &m.cpu_cores {
+            if let Some(h) = self.thread_histories.get_mut(&cpu_idx) {
+                h.push(val);
+            }
+        }
+    }
+
+    /// Save layout atomically while optionally preserving dormant (disconnected GPU/drive) tile IDs.
+    fn persist_layout(&mut self, preserve_dormant: bool) {
+        let existing = TricorderConfig::load_from(&TricorderConfig::rustytrace_path());
+        let active_ids: HashSet<String> = self.tile_ids_ordered.iter().cloned().collect();
+        let (persisted_order, persisted_hidden) = if preserve_dormant {
+            let stored_order = existing.tile_order.unwrap_or_default();
+            preserve_dormant_layout(
+                &self.tile_order,
+                &self.hidden_tiles,
+                &stored_order,
+                &existing.hidden_tiles,
+                &active_ids,
+            )
+        } else {
+            (self.tile_order.clone(), self.hidden_tiles.clone())
+        };
+
+        let mut persisted_colors: BTreeMap<String, String> = existing.tile_colors;
+        for tid in &self.tile_ids_ordered {
+            if let Some(col) = self.config.tile_colors.get(tid) {
+                if let Some(norm) = normalize_color_hex(col) {
+                    persisted_colors.insert(tid.clone(), norm);
+                }
+            } else {
+                persisted_colors.remove(tid);
+            }
+        }
+
+        self.config.tile_order = Some(persisted_order);
+        self.config.hidden_tiles = persisted_hidden;
+        self.config.tile_colors = persisted_colors;
+        self.config.max_row_h = DEFAULT_MAX_ROW_H.max(self.config.min_row_h);
+        if let Err(e) = self.config.save_default() {
+            tracing::warn!("[Tricorder] Config save failed: {e}");
+        }
+    }
+
+    fn reload_layout_from_config(&mut self, imported: TricorderConfig) {
+        let valid_set: HashSet<String> = self.tile_ids_ordered.iter().cloned().collect();
+        self.config.min_row_h = imported.min_row_h.clamp(MIN_ROW_H_FLOOR, MIN_ROW_H_CEIL);
+        self.config.max_row_h = DEFAULT_MAX_ROW_H.max(self.config.min_row_h);
+        self.config.tile_colors = imported.tile_colors;
+        self.config.theme = imported.theme;
+        if let Some(raw_order) = imported.tile_order {
+            let fo: Vec<String> = raw_order
+                .into_iter()
+                .filter(|id| id == ROW_BREAK || valid_set.contains(id))
+                .collect();
+            let fh: Vec<String> = imported
+                .hidden_tiles
+                .into_iter()
+                .filter(|id| valid_set.contains(id))
+                .collect();
+            let (ord, hid, _) =
+                merge_layout_tiles(&fo, &fh, &self.tile_ids_ordered, &self.default_order);
+            self.tile_order = ord;
+            self.hidden_tiles = hid;
+        }
+        self.persist_layout(false);
+    }
+
+    fn effective_tile_accent(&self, tile_id: &str) -> (String, bool) {
+        if let Some(custom) = self.config.tile_colors.get(tile_id) {
+            if let Some(norm) = normalize_color_hex(custom) {
+                return (norm, true);
+            }
+        }
+        let def = self
+            .tiles
+            .get(tile_id)
+            .map(|t| t.default_color_hex().to_string())
+            .unwrap_or_else(|| "#00ff88".to_string());
+        (def, false)
+    }
+
+    /// Render the complete System Tricorder dashboard inside `ui` plus any open modals on `ctx`.
+    pub fn render(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        app_palette: &ThemePalette,
+    ) -> TricorderFrameEvents {
+        self.poll_engine();
+        let mut events = TricorderFrameEvents::default();
+        let tc = TricorderColors::resolve(self.config.theme_mode(), app_palette);
+
+        // Escape key cancels active drag / closes context menu
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.dragging_tile = None;
+            self.drag_candidate = None;
+            self.pending_drop = None;
+            self.context_menu_tile = None;
+        }
+
+        // Fill entire Tricorder canvas with authentic background color
+        let full_rect = ui.max_rect();
+        ui.painter().rect_filled(full_rect, Rounding::same(6.0), tc.bg);
+
+        egui::Frame::none()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+
+                // ── 1. Header Bar ───────────────────────────────────────────
+                self.render_header(ui, &tc, &mut events);
+                ui.add_space(6.0);
+
+                // ── 2. Scale-to-Fit Content (Global Grid + CPU Topology) ────
+                let avail_h = ui.available_height().max(120.0);
+                let hdr_h = 22.0f32;
+                let gap_between_sections = 8.0f32;
+
+                let g_open = !self.config.global_collapsed;
+                let c_open = !self.config.cpu_collapsed;
+
+                let (global_body_h, cpu_body_h) = match (g_open, c_open) {
+                    (true, true) => {
+                        let rem = (avail_h - hdr_h * 2.0 - gap_between_sections - 8.0).max(80.0);
+                        // Scale-to-fit ratio: stretch=2 for Global, stretch=1 for CPU Topology.
+                        // Respect larger user min_row_h gently by letting Global expand up to 74%
+                        // while keeping the CPU topology grid comfortably visible without scrollbars.
+                        let n_rows = tile_rows(&self.tile_order).len().max(1) as f32;
+                        let base_frac = 2.0_f32 / 3.0_f32;
+                        let desired_frac = if self.config.min_row_h != DEFAULT_MIN_ROW_H {
+                            ((n_rows * self.config.min_row_h as f32) / rem).clamp(0.45, 0.74)
+                        } else {
+                            base_frac
+                        };
+                        let gh = (rem * desired_frac).floor();
+                        let ch = (rem - gh).max(40.0);
+                        (gh, ch)
+                    }
+                    (true, false) => ((avail_h - hdr_h * 2.0 - gap_between_sections - 6.0).max(60.0), 0.0),
+                    (false, true) => (0.0, (avail_h - hdr_h * 2.0 - gap_between_sections - 6.0).max(60.0)),
+                    (false, false) => (0.0, 0.0),
+                };
+
+                // Section 1: Global System & Graphics
+                if collapsible_header(
+                    ui,
+                    &tc,
+                    self.config.global_collapsed,
+                    true,
+                    "Global System & Graphics",
+                    tc.title_green,
+                    self.edit_mode
+                        .then_some("Edit-Mode: Ziehen zum Verschieben · Rechtsklick für Farbe"),
+                ) {
+                    self.config.global_collapsed = !self.config.global_collapsed;
+                    let _ = self.config.save_default();
+                }
+
+                if !self.config.global_collapsed {
+                    ui.add_space(2.0);
+                    self.render_tile_grid(ctx, ui, &tc, global_body_h);
+                }
+
+                ui.add_space(gap_between_sections);
+
+                // Section 2: CPU Thread Topology
+                let topo_hint = format_cpu_hint(&self.engine.hardware().topology);
+                if collapsible_header(
+                    ui,
+                    &tc,
+                    self.config.cpu_collapsed,
+                    false,
+                    "CPU Thread Topology",
+                    tc.cpu_header,
+                    Some(&topo_hint),
+                ) {
+                    self.config.cpu_collapsed = !self.config.cpu_collapsed;
+                    let _ = self.config.save_default();
+                }
+
+                if !self.config.cpu_collapsed {
+                    ui.add_space(2.0);
+                    self.render_cpu_topology(ctx, ui, &tc, cpu_body_h);
+                }
+            });
+
+        // ── Drag Ghost Overlay ──────────────────────────────────────────────
+        if let Some(ref src_id) = self.dragging_tile.clone() {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            if let Some(ptr) = ctx.pointer_interact_pos() {
+                let label = self
+                    .tiles
+                    .get(src_id)
+                    .map(|t| t.display_name.as_str())
+                    .unwrap_or(src_id.as_str());
+                let (accent_hex, protected) = self.effective_tile_accent(src_id);
+                let accent_col = themed_hex(&accent_hex, tc.is_light, protected);
+                let lp = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("tc_drag_ghost")));
+                let galley = lp.layout_no_wrap(label.to_string(), prop(12.0), tc.text_primary);
+                let sz = Vec2::new((galley.size().x + 28.0).max(120.0), 34.0);
+                let gr = Rect::from_min_size(ptr + Vec2::new(12.0, -16.0), sz);
+                lp.rect_filled(gr, Rounding::same(6.0), with_alpha(tc.card, 232));
+                lp.rect_stroke(gr, Rounding::same(6.0), Stroke::new(2.0_f32, tc.edit_accent));
+                let top_bar = Rect::from_min_max(gr.min, Pos2::new(gr.max.x, gr.min.y + 3.0));
+                lp.rect_filled(top_bar, Rounding::same(2.0), accent_col);
+                lp.galley(
+                    Pos2::new(gr.min.x + 12.0, gr.center().y - galley.size().y * 0.5),
+                    galley,
+                    tc.text_primary,
+                );
+            }
+
+            // Drop on pointer release!
+            if ctx.input(|i| i.pointer.any_released()) {
+                let src = src_id.clone();
+                let target = self.pending_drop.take();
+                self.dragging_tile = None;
+                self.drag_candidate = None;
+                if let Some(dt) = target {
+                    self.apply_drop(&src, dt);
+                }
+            }
+        } else if self.drag_candidate.is_some() {
+            if ctx.input(|i| i.pointer.any_released()) {
+                self.drag_candidate = None;
+            } else if let (Some((tid, start)), Some(cur)) = (
+                self.drag_candidate.clone(),
+                ctx.pointer_interact_pos(),
+            ) {
+                if (cur - start).length() >= 6.0 {
+                    self.dragging_tile = Some(tid);
+                    self.drag_candidate = None;
+                    self.context_menu_tile = None;
+                }
+            }
+        }
+
+        // ── Context Menu (Right-click on tile in Edit Mode) ─────────────────
+        self.render_tile_context_menu(ctx, &tc);
+
+        // ── Modals ──────────────────────────────────────────────────────────
+        self.render_add_tiles_modal(ctx, &tc);
+        self.render_color_picker_modal(ctx, &tc, &mut events);
+        self.render_options_modal(ctx, &tc, &mut events);
+        self.render_update_modal(ctx, &tc);
+
+        events
+    }
+
+    /// Also render standalone Tricorder Options modal if triggered from tray while on another tab.
+    pub fn render_detached_modals(
+        &mut self,
+        ctx: &egui::Context,
+        app_palette: &ThemePalette,
+    ) -> TricorderFrameEvents {
+        let mut events = TricorderFrameEvents::default();
+        if self.options_modal.open {
+            let tc = TricorderColors::resolve(self.config.theme_mode(), app_palette);
+            self.render_options_modal(ctx, &tc, &mut events);
+        }
+        events
+    }
+
+    fn apply_drop(&mut self, src: &str, target: DropTarget) {
+        let next = match target {
+            DropTarget::BeforeTile(ref dst) => move_tile(&self.tile_order, src, dst, true),
+            DropTarget::AfterTile(ref dst) => move_tile(&self.tile_order, src, dst, false),
+            DropTarget::EndOfRow(row_idx) => drop_tile_to_row(&self.tile_order, src, row_idx),
+            DropTarget::NewRowAfter(after) => move_tile_to_new_row(&self.tile_order, src, after),
+        };
+        if next != self.tile_order {
+            self.tile_order = next;
+            self.persist_layout(true);
+        }
+    }
+
+    // ── Header Bar ──────────────────────────────────────────────────────────
+
+    fn render_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        tc: &TricorderColors,
+        events: &mut TricorderFrameEvents,
+    ) {
+        let width = ui.available_width();
+        let compact = width < 1080.0;
+        let show_cpu_hint = width >= 1580.0;
+        let clock_w = if self.edit_mode {
+            (width - 180.0).max(400.0)
+        } else {
+            width
+        };
+        let clock_mode = clock_display_mode(clock_w);
+        let now = Local::now();
+        let time_str = now.format("%H:%M:%S").to_string();
+        let date_str = now.format("%d.%m.%Y").to_string();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+
+            // Circular Tricorder Emblem Icon
+            let (icon_r, icon_resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+            paint_tricorder_emblem(ui.painter(), icon_r, tc);
+            let mut src_info = vec!["PDH 30 FPS".to_string()];
+            if self.adlx_active {
+                src_info.push("AMD ADLX aktiv".to_string());
+            }
+            if self.nvml_active {
+                src_info.push("NVIDIA NVML aktiv".to_string());
+            }
+            icon_resp.on_hover_text(format!(
+                "System Tricorder v{TRICORDER_VERSION} (Rust)\nFrames: {}\nQuellen: {}",
+                self.metric_frames,
+                src_info.join(" · ")
+            ));
+
+            if !compact {
+                ui.label(
+                    egui::RichText::new("System Tricorder")
+                        .font(prop(22.0))
+                        .strong()
+                        .color(tc.title_green),
+                );
+                ui.label(
+                    egui::RichText::new(format!("v{TRICORDER_VERSION}"))
+                        .font(mono(13.0))
+                        .strong()
+                        .color(tc.version_green),
+                );
+            }
+
+            if show_cpu_hint && !self.edit_mode {
+                let hint = format_cpu_hint(&self.engine.hardware().topology);
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(hint)
+                        .font(mono(10.5))
+                        .color(tc.text_dim),
+                );
+            }
+
+            // Right-aligned Clock + Theme + Toolbar
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Clock & Date
+                match clock_mode {
+                    ClockDisplayMode::Inline => {
+                        ui.label(
+                            egui::RichText::new(&date_str)
+                                .font(mono(15.5))
+                                .strong()
+                                .color(tc.text_dim),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(&time_str)
+                                .font(mono(25.0))
+                                .strong()
+                                .color(tc.text_muted),
+                        );
+                    }
+                    ClockDisplayMode::Stacked => {
+                        let tg = ui.painter().layout_no_wrap(
+                            time_str.clone(),
+                            mono(19.0),
+                            tc.text_muted,
+                        );
+                        let dg = ui.painter().layout_no_wrap(
+                            date_str.clone(),
+                            mono(10.5),
+                            tc.text_dim,
+                        );
+                        let w = tg.size().x.max(dg.size().x).ceil();
+                        let h = (tg.size().y + dg.size().y - 2.0).max(28.0);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                        ui.painter().galley(
+                            Pos2::new(r.max.x - tg.size().x, r.min.y),
+                            tg,
+                            tc.text_muted,
+                        );
+                        ui.painter().galley(
+                            Pos2::new(r.max.x - dg.size().x, r.max.y - dg.size().y),
+                            dg,
+                            tc.text_dim,
+                        );
+                    }
+                    ClockDisplayMode::TimeOnly => {
+                        ui.label(
+                            egui::RichText::new(&time_str)
+                                .font(mono(20.0))
+                                .strong()
+                                .color(tc.text_muted),
+                        );
+                    }
+                }
+
+                ui.add_space(6.0);
+
+                // Focus Mode button (hide/show RustyTrace chrome)
+                let focus_tip = if self.config.focus_mode {
+                    "RustyTrace Sidebar & Topbar wieder einblenden"
+                } else {
+                    "Fokus-Modus: Nur System Tricorder anzeigen"
+                };
+                if tc_toolbar_button(
+                    ui,
+                    tc,
+                    if self.config.focus_mode { "◧" } else { "⛶" },
+                    self.config.focus_mode,
+                    VecIcon::None,
+                )
+                .on_hover_text(focus_tip)
+                .clicked()
+                {
+                    self.config.focus_mode = !self.config.focus_mode;
+                }
+
+                // Darkmode / Lightmode / App-Theme selector
+                let prev_mode = self.config.theme_mode();
+                let mut picked = prev_mode;
+                egui::ComboBox::from_id_salt("tricorder_theme_combo")
+                    .selected_text(
+                        egui::RichText::new(picked.label())
+                            .font(prop(11.0))
+                            .color(tc.text_primary),
+                    )
+                    .width(82.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut picked, TricorderThemeMode::Dark, "Darkmode");
+                        ui.selectable_value(&mut picked, TricorderThemeMode::Light, "Lightmode");
+                        ui.selectable_value(&mut picked, TricorderThemeMode::Auto, "App-Theme");
+                    });
+                if picked != prev_mode {
+                    self.config.set_theme_mode(picked);
+                    let _ = self.config.save_default();
+                    events.titlebar_dark_override = match picked {
+                        TricorderThemeMode::Dark => Some(true),
+                        TricorderThemeMode::Light => Some(false),
+                        TricorderThemeMode::Auto => None,
+                    };
+                }
+
+                // Graph-style, time-window & TMOG quick view switch (kept uncluttered during Edit Mode on narrow windows)
+                if !self.edit_mode || width >= 1460.0 {
+                    // Time-window switcher (3s / 30s / 120s / 5m — all 4 recorded simultaneously)
+                    let prev_win = self.config.time_window;
+                    let mut picked_win = prev_win;
+                    egui::ComboBox::from_id_salt("tricorder_time_win_cb")
+                        .selected_text(
+                            egui::RichText::new(picked_win.short_label())
+                                .font(mono(10.5))
+                                .color(tc.text_primary),
+                        )
+                        .width(48.0)
+                        .show_ui(ui, |ui| {
+                            ui.set_min_width(148.0);
+                            for &w in TricorderTimeWindow::ALL {
+                                let lbl = if w == TricorderTimeWindow::Live3s {
+                                    format!("{} (Std)", w.label())
+                                } else {
+                                    w.label().to_string()
+                                };
+                                ui.selectable_value(&mut picked_win, w, lbl);
+                            }
+                        })
+                        .response
+                        .on_hover_text(format!(
+                            "Zeitfenster: {}\nAlle 4 Ringpuffer (3s / 30s / 120s / 5m) laufen parallel — kein Verlauf geht verloren.",
+                            picked_win.label()
+                        ));
+                    if picked_win != prev_win {
+                        self.config.time_window = picked_win;
+                        let _ = self.config.save_default();
+                    }
+
+                    // 10-style Graph renderer switcher (default: TricorderClassic)
+                    if graph_style_picker(
+                        ui,
+                        "tricorder_graph_style_cb",
+                        &mut self.config.graph_style,
+                        GraphStyle::TricorderClassic,
+                        if compact { 72.0 } else { 86.0 },
+                    ) {
+                        let _ = self.config.save_default();
+                    }
+
+                    // 1-click view switcher to TMOG Performance Oscilloscope
+                    if tc_toolbar_button(
+                        ui,
+                        tc,
+                        if compact { "" } else { "TMOG" },
+                        false,
+                        VecIcon::Oscilloscope,
+                    )
+                    .on_hover_text("Zur TMOG Performance-Ansicht (großes Oszilloskop) wechseln")
+                    .clicked()
+                    {
+                        events.navigate_to = Some(NavView::Performance);
+                    }
+                }
+
+                // Edit-mode extra controls (shown in right-to-left order!)
+                if self.edit_mode {
+                    if tc_toolbar_button(
+                        ui,
+                        tc,
+                        if compact { "↺" } else { "↺ Reset" },
+                        false,
+                        VecIcon::None,
+                    )
+                    .on_hover_text("Werkslayout & Zeilenhöhe (75px) wiederherstellen")
+                    .clicked()
+                    {
+                        let (ord, hid) =
+                            reset_to_default(&self.tile_ids_ordered, &self.default_order);
+                        self.tile_order = ord;
+                        self.hidden_tiles = hid;
+                        self.config.min_row_h = DEFAULT_MIN_ROW_H;
+                        self.config.max_row_h = DEFAULT_MAX_ROW_H;
+                        self.persist_layout(false);
+                        events.toast =
+                            Some((true, "Tricorder-Layout auf Standard zurückgesetzt".to_string()));
+                    }
+
+                    // › = shorter rows (-30px)
+                    if tc_toolbar_button(ui, tc, "›", false, VecIcon::None)
+                        .on_hover_text("Mindest-Zeilenhöhe verringern (-30 px)")
+                        .clicked()
+                    {
+                        self.config.min_row_h = (self.config.min_row_h - 30)
+                            .clamp(MIN_ROW_H_FLOOR, MIN_ROW_H_CEIL);
+                        self.persist_layout(true);
+                    }
+
+                    let rh_lbl = if compact {
+                        format!("{}px", self.config.min_row_h)
+                    } else {
+                        format!("Zeilenhöhe {}px", self.config.min_row_h)
+                    };
+                    ui.label(egui::RichText::new(rh_lbl).font(mono(10.0)).color(tc.text_dim));
+
+                    // ‹ = taller rows (+30px)
+                    if tc_toolbar_button(ui, tc, "‹", false, VecIcon::None)
+                        .on_hover_text("Mindest-Zeilenhöhe vergrößern (+30 px)")
+                        .clicked()
+                    {
+                        self.config.min_row_h = (self.config.min_row_h + 30)
+                            .clamp(MIN_ROW_H_FLOOR, MIN_ROW_H_CEIL);
+                        self.persist_layout(true);
+                    }
+
+                    let hid_cnt = self.hidden_tiles.len();
+                    let add_label = if compact {
+                        if hid_cnt > 0 {
+                            format!("+{hid_cnt}")
+                        } else {
+                            "+".to_string()
+                        }
+                    } else if hid_cnt > 0 {
+                        format!("+ Add Tile ({hid_cnt})")
+                    } else {
+                        "+ Add Tile".to_string()
+                    };
+                    if tc_toolbar_button(ui, tc, &add_label, false, VecIcon::None)
+                        .on_hover_text("Ausgeblendete Kacheln wiederherstellen")
+                        .clicked()
+                    {
+                        self.add_modal.selected.clear();
+                        self.add_modal.open = true;
+                    }
+                }
+
+                // Edit Layout toggle
+                let edit_label = match (compact, self.edit_mode) {
+                    (true, true) => "OK",
+                    (true, false) => "Edit",
+                    (false, true) => "Fertig",
+                    (false, false) => "Edit Layout",
+                };
+                if tc_toolbar_button(
+                    ui,
+                    tc,
+                    edit_label,
+                    self.edit_mode,
+                    if self.edit_mode {
+                        VecIcon::Check
+                    } else {
+                        VecIcon::Pencil
+                    },
+                )
+                .on_hover_text("Kacheln verschieben; per Rechtsklick Farbe über RGB/HEX wählen")
+                .clicked()
+                {
+                    self.edit_mode = !self.edit_mode;
+                    if !self.edit_mode {
+                        self.dragging_tile = None;
+                        self.drag_candidate = None;
+                        self.pending_drop = None;
+                        self.context_menu_tile = None;
+                    }
+                }
+
+                if !(compact && self.edit_mode) {
+                    // Optionen button
+                    if tc_toolbar_button(
+                        ui,
+                        tc,
+                        if compact { "" } else { "Optionen" },
+                        false,
+                        VecIcon::Gear,
+                    )
+                    .on_hover_text("System-Tray-, Autostart- und Layout-Optionen")
+                    .clicked()
+                    {
+                        self.open_options_modal();
+                    }
+
+                    // Update button
+                    let busy = self.updater.is_busy();
+                    let upd_txt = if busy {
+                        if compact { "..." } else { "Prüfe..." }
+                    } else if compact {
+                        ""
+                    } else {
+                        "Update"
+                    };
+                    if tc_toolbar_button(ui, tc, upd_txt, false, VecIcon::Download)
+                        .on_hover_text("Nach Git-Updates für RustyTrace OG suchen")
+                        .clicked()
+                    {
+                        self.show_update_modal = true;
+                        if !busy {
+                            self.updater.start_check();
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // ── Free-Form Tile Grid ─────────────────────────────────────────────────
+
+    fn render_tile_grid(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        tc: &TricorderColors,
+        allocated_h: f32,
+    ) {
+        let rows = tile_rows(&self.tile_order);
+        let n_rows = rows.len();
+        if n_rows == 0 {
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), allocated_h), Sense::hover());
+            ui.painter()
+                .rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, tc.border));
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Alle Kacheln ausgeblendet — klicke auf 'Edit Layout' → '+ Add Tile'",
+                prop(12.5),
+                tc.text_muted,
+            );
+            return;
+        }
+
+        let edit = self.edit_mode;
+        let dragging = self.dragging_tile.is_some();
+        let drop_zone_h = if edit { 11.0f32 } else { 0.0 };
+        let drop_zone_count = if edit { n_rows + 1 } else { 0 };
+        let row_gap = if edit { 2.0f32 } else { 5.0f32 };
+        let total_gaps = (n_rows + drop_zone_count).saturating_sub(1) as f32 * row_gap;
+        let avail_for_rows =
+            (allocated_h - drop_zone_count as f32 * drop_zone_h - total_gaps).max(0.0);
+        let equal_share = (avail_for_rows / n_rows as f32).floor();
+
+        // Scale-to-fit surface (matches System Tricorder v2.7.9): every active row fits inside
+        // the viewport with zero scrollbars. Only fall back to vertical scrolling if a huge
+        // row count compresses individual rows below 34 px.
+        let min_readable = 34.0_f32;
+        let row_h = equal_share.max(min_readable);
+        let needs_scroll = (row_h * n_rows as f32
+            + drop_zone_count as f32 * drop_zone_h
+            + total_gaps)
+            > allocated_h + 2.0;
+
+        let ptr_pos = ctx.pointer_interact_pos();
+        let mut hovered_drop: Option<DropTarget> = None;
+        let mut hide_req: Option<String> = None;
+        let mut rowbreak_req: Option<String> = None;
+
+        let mut draw_rows = |ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, row_gap);
+            let full_w = ui.available_width().max(120.0);
+
+            if edit && paint_inter_row_drop_zone(ui, tc, full_w, drop_zone_h, dragging, ptr_pos) {
+                hovered_drop = Some(DropTarget::NewRowAfter(-1));
+            }
+
+            for (row_idx, row_tiles) in rows.iter().enumerate() {
+                let append_w = if edit { 26.0f32 } else { 0.0 };
+                let tile_count = row_tiles.len().max(1);
+                let col_gap = 6.0f32;
+                let gaps_w = (tile_count.saturating_sub(1) as f32) * col_gap
+                    + if edit { col_gap } else { 0.0 };
+                let tile_w = ((full_w - append_w - gaps_w) / tile_count as f32).max(20.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = col_gap;
+
+                    for tid in row_tiles {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(tile_w, row_h), Sense::click());
+
+                        let (accent_hex, is_custom) = self.effective_tile_accent(tid);
+                        let is_src = self.dragging_tile.as_deref() == Some(tid.as_str());
+                        let mut drop_bar: Option<bool> = None;
+                        if dragging && !is_src {
+                            if let Some(p) = ptr_pos {
+                                if rect.contains(p) {
+                                    let before = p.x < rect.center().x;
+                                    drop_bar = Some(before);
+                                    hovered_drop = Some(if before {
+                                        DropTarget::BeforeTile(tid.clone())
+                                    } else {
+                                        DropTarget::AfterTile(tid.clone())
+                                    });
+                                }
+                            }
+                        }
+
+                        let hover_pos = if !edit && !dragging {
+                            ctx.pointer_hover_pos()
+                        } else {
+                            None
+                        };
+                        if let Some(entry) = self.tiles.get(tid) {
+                            paint_tile(
+                                ui.painter_at(rect),
+                                rect,
+                                entry,
+                                tc,
+                                &accent_hex,
+                                is_custom,
+                                edit,
+                                is_src,
+                                drop_bar,
+                                self.config.graph_style,
+                                self.config.time_window,
+                                hover_pos,
+                            );
+
+                            if !edit && !dragging {
+                                let tip = tile_tooltip(entry);
+                                if !tip.is_empty() {
+                                    resp.clone().on_hover_text(tip);
+                                }
+                            }
+                        }
+
+                        if edit {
+                            // Top-left ↵ row-break button & top-right × hide button
+                            let btn_sz = 17.0f32;
+                            let rn_rect = Rect::from_min_size(
+                                Pos2::new(rect.min.x + 3.0, rect.min.y + 4.0),
+                                Vec2::splat(btn_sz),
+                            );
+                            let x_rect = Rect::from_min_size(
+                                Pos2::new(rect.max.x - btn_sz - 3.0, rect.min.y + 4.0),
+                                Vec2::splat(btn_sz),
+                            );
+                            let has_break = has_rowbreak_before(&self.tile_order, tid);
+                            let rn_resp = ui.interact(
+                                rn_rect,
+                                ui.id().with(("tc_rn", tid)),
+                                Sense::click(),
+                            );
+                            let x_resp = ui.interact(
+                                x_rect,
+                                ui.id().with(("tc_x", tid)),
+                                Sense::click(),
+                            );
+
+                            let rn_bg = if has_break {
+                                if rn_resp.hovered() {
+                                    parse_hex_color("#00ff88")
+                                } else {
+                                    parse_hex_color("#00aa55")
+                                }
+                            } else if rn_resp.hovered() {
+                                themed_hex("#2a3a2a", tc.is_light, false)
+                            } else {
+                                themed_hex("#1a2a1a", tc.is_light, false)
+                            };
+                            let rn_fg = if has_break {
+                                if rn_resp.hovered() {
+                                    Color32::BLACK
+                                } else {
+                                    Color32::WHITE
+                                }
+                            } else if rn_resp.hovered() {
+                                tc.title_green
+                            } else {
+                                themed_hex("#336633", tc.is_light, false)
+                            };
+                            ui.painter().circle_filled(rn_rect.center(), btn_sz * 0.5, rn_bg);
+                            if !has_break {
+                                ui.painter().circle_stroke(
+                                    rn_rect.center(),
+                                    btn_sz * 0.5,
+                                    Stroke::new(1.0_f32, tc.drop_border),
+                                );
+                            }
+                            ui.painter().text(
+                                rn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "↵",
+                                mono(10.0),
+                                rn_fg,
+                            );
+                            if rn_resp
+                                .on_hover_text("Zeilenumbruch vor dieser Kachel umschalten")
+                                .clicked()
+                            {
+                                rowbreak_req = Some(tid.clone());
+                            }
+
+                            let x_bg = if x_resp.hovered() {
+                                parse_hex_color("#ff2222")
+                            } else {
+                                parse_hex_color("#880000")
+                            };
+                            ui.painter().circle_filled(x_rect.center(), btn_sz * 0.5, x_bg);
+                            ui.painter().text(
+                                x_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "×",
+                                mono(11.5),
+                                Color32::WHITE,
+                            );
+                            if x_resp.on_hover_text("Kachel ausblenden").clicked() {
+                                hide_req = Some(tid.clone());
+                            }
+
+                            // Hover cursor & drag start (ignore if clicking ↵ or ×)
+                            let over_btn = ptr_pos
+                                .is_some_and(|p| rn_rect.contains(p) || x_rect.contains(p));
+                            if resp.hovered() && !over_btn && !dragging {
+                                ctx.set_cursor_icon(CursorIcon::Grab);
+                            }
+                            if !over_btn
+                                && self.dragging_tile.is_none()
+                                && self.drag_candidate.is_none()
+                                && ctx.input(|i| i.pointer.primary_pressed())
+                            {
+                                if let Some(p) = ptr_pos {
+                                    if rect.contains(p) {
+                                        self.drag_candidate = Some((tid.clone(), p));
+                                    }
+                                }
+                            }
+                            if resp.secondary_clicked() {
+                                if let Some(p) = ptr_pos {
+                                    self.context_menu_tile = Some((tid.clone(), p));
+                                }
+                            }
+                        }
+                    }
+
+                    if edit
+                        && paint_row_append_zone(ui, tc, append_w, row_h, dragging, ptr_pos)
+                    {
+                        hovered_drop = Some(DropTarget::EndOfRow(row_idx));
+                    }
+                });
+
+                if edit
+                    && paint_inter_row_drop_zone(ui, tc, full_w, drop_zone_h, dragging, ptr_pos)
+                {
+                    hovered_drop = Some(DropTarget::NewRowAfter(row_idx as isize));
+                }
+            }
+        };
+
+        if needs_scroll {
+            egui::ScrollArea::vertical()
+                .id_salt("tc_global_grid_scroll")
+                .max_height(allocated_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| draw_rows(ui));
+        } else {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), allocated_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| draw_rows(ui),
+            );
+        }
+
+        if dragging {
+            self.pending_drop = hovered_drop;
+        }
+        if let Some(tid) = hide_req {
+            let (no, nh, changed) = hide_tile(&self.tile_order, &self.hidden_tiles, &tid);
+            if changed {
+                self.tile_order = no;
+                self.hidden_tiles = nh;
+                self.persist_layout(true);
+            }
+        }
+        if let Some(tid) = rowbreak_req {
+            let next = toggle_rowbreak(&self.tile_order, &tid);
+            if next != self.tile_order {
+                self.tile_order = next;
+                self.persist_layout(true);
+            }
+        }
+    }
+
+    // ── CPU Thread Topology Grid (`ResponsiveCoreGrid` port) ────────────────
+
+    fn render_cpu_topology(
+        &self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        tc: &TricorderColors,
+        allocated_h: f32,
+    ) {
+        let topo = &self.engine.hardware().topology;
+        let full_w = ui.available_width().max(120.0);
+        let style = self.config.graph_style;
+        let window = self.config.time_window;
+        let hover_pos = if !self.edit_mode && self.dragging_tile.is_none() {
+            ctx.pointer_hover_pos()
+        } else {
+            None
+        };
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(full_w, allocated_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+
+                if topo.is_hybrid && !topo.p_logical.is_empty() && !topo.e_logical.is_empty() {
+                    let p_color = themed_hex("#00d4ff", tc.is_light, false);
+                    let ht_color = themed_hex("#0077aa", tc.is_light, false);
+                    let e_color = themed_hex("#ff007f", tc.is_light, false);
+
+                    let p_flat: Vec<usize> =
+                        topo.p_logical.iter().flat_map(|g| g.iter().copied()).collect();
+                    let sub_hdr_h = 18.0f32;
+                    let rem = (allocated_h - sub_hdr_h * 2.0 - 14.0).max(40.0);
+                    let p_h = (rem * 0.5).floor();
+                    let e_h = (rem - p_h).max(20.0);
+
+                    // Performance Cores header
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        paint_vec_icon(ui.painter(), ir, VecIcon::Bolt, parse_hex_color("#ffaa00"));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Performance Cores ({} Cores / {} Threads, log. CPUs {})",
+                                topo.p_cores,
+                                topo.p_threads,
+                                fmt_ranges(&p_flat)
+                            ))
+                            .font(prop(12.0))
+                            .strong()
+                            .color(p_color),
+                        );
+                    });
+
+                    let p_groups: Vec<Vec<CoreCell>> = topo
+                        .p_logical
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, grp)| {
+                            let mut v = vec![CoreCell {
+                                logical_idx: grp[0],
+                                title: format!("P-Core {ci}"),
+                                tag: None,
+                                color: p_color,
+                                variant: CoreVariant::Standard,
+                            }];
+                            if grp.len() > 1 {
+                                v.push(CoreCell {
+                                    logical_idx: grp[1],
+                                    title: format!("P-Core {ci}"),
+                                    tag: Some("HT"),
+                                    color: ht_color,
+                                    variant: CoreVariant::Ht,
+                                });
+                            }
+                            v
+                        })
+                        .collect();
+                    paint_responsive_core_grid(
+                        ui,
+                        tc,
+                        &self.thread_histories,
+                        &p_groups,
+                        100.0,
+                        0,
+                        p_h,
+                        style,
+                        window,
+                        hover_pos,
+                    );
+
+                    ui.add_space(4.0);
+
+                    // Efficiency Cores header
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        paint_vec_icon(ui.painter(), ir, VecIcon::Battery, tc.title_green);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Efficiency Cores ({} Cores / {} Threads, log. CPUs {})",
+                                topo.e_cores,
+                                topo.e_threads,
+                                fmt_ranges(&topo.e_logical)
+                            ))
+                            .font(prop(11.5))
+                            .strong()
+                            .color(e_color),
+                        );
+                    });
+
+                    let e_groups: Vec<Vec<CoreCell>> = topo
+                        .e_logical
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &t)| {
+                            vec![CoreCell {
+                                logical_idx: t,
+                                title: format!("E-Core {i}"),
+                                tag: None,
+                                color: e_color,
+                                variant: CoreVariant::Efficiency,
+                            }]
+                        })
+                        .collect();
+                    let max_e_cols = topo.e_cores.div_ceil(2).max(1);
+                    paint_responsive_core_grid(
+                        ui,
+                        tc,
+                        &self.thread_histories,
+                        &e_groups,
+                        80.0,
+                        max_e_cols,
+                        e_h,
+                        style,
+                        window,
+                        hover_pos,
+                    );
+                } else if topo.has_ht {
+                    let phys_col = themed_hex(
+                        if topo.is_amd { "#ff6600" } else { "#00d4ff" },
+                        tc.is_light,
+                        false,
+                    );
+                    let smt_col = themed_hex(
+                        if topo.is_amd { "#aa3300" } else { "#0077aa" },
+                        tc.is_light,
+                        false,
+                    );
+                    let brand = if topo.is_amd { "AMD Ryzen" } else { "Intel Core" };
+                    let smt_lbl = if topo.is_amd { "SMT" } else { "HT" };
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{brand} Threads — {smt_lbl} Pairs (0–{})",
+                                topo.logical_cores.saturating_sub(1)
+                            ))
+                            .font(prop(11.5))
+                            .strong()
+                            .color(phys_col),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Row 1 = Physical Cores  |  Row 2 = {smt_lbl} Siblings"
+                            ))
+                            .font(prop(9.5))
+                            .color(tc.text_dim),
+                        );
+                    });
+
+                    let groups: Vec<Vec<CoreCell>> = if !topo.p_logical.is_empty() {
+                        topo.p_logical
+                            .iter()
+                            .enumerate()
+                            .map(|(ci, grp)| {
+                                let mut v = vec![CoreCell {
+                                    logical_idx: grp[0],
+                                    title: format!("Core {ci}"),
+                                    tag: None,
+                                    color: phys_col,
+                                    variant: CoreVariant::Standard,
+                                }];
+                                if grp.len() > 1 {
+                                    v.push(CoreCell {
+                                        logical_idx: grp[1],
+                                        title: format!("Core {ci}"),
+                                        tag: Some(smt_lbl),
+                                        color: smt_col,
+                                        variant: CoreVariant::Ht,
+                                    });
+                                }
+                                v
+                            })
+                            .collect()
+                    } else {
+                        (0..topo.physical_cores)
+                            .map(|ci| {
+                                vec![
+                                    CoreCell {
+                                        logical_idx: ci * 2,
+                                        title: format!("Core {ci}"),
+                                        tag: None,
+                                        color: phys_col,
+                                        variant: CoreVariant::Standard,
+                                    },
+                                    CoreCell {
+                                        logical_idx: ci * 2 + 1,
+                                        title: format!("Core {ci}"),
+                                        tag: Some(smt_lbl),
+                                        color: smt_col,
+                                        variant: CoreVariant::Ht,
+                                    },
+                                ]
+                            })
+                            .collect()
+                    };
+                    let gh = (allocated_h - 22.0).max(36.0);
+                    paint_responsive_core_grid(
+                        ui,
+                        tc,
+                        &self.thread_histories,
+                        &groups,
+                        100.0,
+                        0,
+                        gh,
+                        style,
+                        window,
+                        hover_pos,
+                    );
+                } else {
+                    let col = themed_hex(
+                        if topo.is_amd { "#ff6600" } else { "#00d4ff" },
+                        tc.is_light,
+                        false,
+                    );
+                    let brand = if topo.is_amd { "AMD Ryzen" } else { "Intel Core" };
+                    let kind = if topo.is_amd {
+                        "CCX Threads"
+                    } else {
+                        "Threads"
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{brand} {kind} (0–{})",
+                            topo.logical_cores.saturating_sub(1)
+                        ))
+                        .font(prop(12.0))
+                        .strong()
+                        .color(col),
+                    );
+                    let groups: Vec<Vec<CoreCell>> = (0..topo.logical_cores)
+                        .map(|i| {
+                            vec![CoreCell {
+                                logical_idx: i,
+                                title: format!("Thread {i}"),
+                                tag: None,
+                                color: col,
+                                variant: CoreVariant::Standard,
+                            }]
+                        })
+                        .collect();
+                    let gh = (allocated_h - 22.0).max(36.0);
+                    paint_responsive_core_grid(
+                        ui,
+                        tc,
+                        &self.thread_histories,
+                        &groups,
+                        120.0,
+                        0,
+                        gh,
+                        style,
+                        window,
+                        hover_pos,
+                    );
+                }
+            },
+        );
+    }
+
+    // ── Right-Click Tile Context Menu (Edit Mode) ───────────────────────────
+
+    fn render_tile_context_menu(&mut self, ctx: &egui::Context, tc: &TricorderColors) {
+        let Some((tid, pos)) = self.context_menu_tile.clone() else {
+            return;
+        };
+        let has_custom = self.config.tile_colors.contains_key(&tid);
+        let tile_name = self
+            .tiles
+            .get(&tid)
+            .map(|t| t.display_name.clone())
+            .unwrap_or_else(|| tid.clone());
+        let (cur_hex, _) = self.effective_tile_accent(&tid);
+
+        let mut close_menu = false;
+        let area_resp = egui::Area::new(Id::new("tc_tile_ctx_menu"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(tc.btn_bg)
+                    .stroke(Stroke::new(1.0_f32, tc.btn_border))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(egui::Margin::same(6.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(175.0);
+                        ui.label(
+                            egui::RichText::new(&tile_name)
+                                .font(prop(10.5))
+                                .strong()
+                                .color(tc.text_muted),
+                        );
+                        ui.separator();
+                        if ui
+                            .button(
+                                egui::RichText::new("Farbe ändern … (RGB / HEX)")
+                                    .font(prop(11.5))
+                                    .color(tc.text_primary),
+                            )
+                            .clicked()
+                        {
+                            self.color_modal =
+                                Some(ColorPickerModal::open(tid.clone(), tile_name.clone(), &cur_hex));
+                            close_menu = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                has_custom,
+                                egui::Button::new(
+                                    egui::RichText::new("↺  Standardfarbe")
+                                        .font(prop(11.5))
+                                        .color(if has_custom {
+                                            tc.text_primary
+                                        } else {
+                                            tc.text_dim
+                                        }),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.config.tile_colors.remove(&tid);
+                            self.persist_layout(true);
+                            close_menu = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .button(
+                                egui::RichText::new("↵  Zeilenumbruch umschalten")
+                                    .font(prop(11.0))
+                                    .color(tc.text_primary),
+                            )
+                            .clicked()
+                        {
+                            self.tile_order = toggle_rowbreak(&self.tile_order, &tid);
+                            self.persist_layout(true);
+                            close_menu = true;
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new("×  Kachel ausblenden")
+                                    .font(prop(11.0))
+                                    .color(parse_hex_color("#ff6666")),
+                            )
+                            .clicked()
+                        {
+                            let (no, nh, changed) =
+                                hide_tile(&self.tile_order, &self.hidden_tiles, &tid);
+                            if changed {
+                                self.tile_order = no;
+                                self.hidden_tiles = nh;
+                                self.persist_layout(true);
+                            }
+                            close_menu = true;
+                        }
+                    });
+            });
+
+        if close_menu
+            || (ctx.input(|i| i.pointer.any_pressed())
+                && !area_resp
+                    .response
+                    .rect
+                    .contains(ctx.pointer_interact_pos().unwrap_or(Pos2::ZERO)))
+        {
+            self.context_menu_tile = None;
+        }
+    }
+
+    // ── Add Tiles Modal ─────────────────────────────────────────────────────
+
+    fn render_add_tiles_modal(&mut self, ctx: &egui::Context, tc: &TricorderColors) {
+        if !self.add_modal.open {
+            return;
+        }
+        let mut open = true;
+        let mut cancel = false;
+        let mut apply = false;
+        let hidden_list: Vec<(String, String)> = self
+            .hidden_tiles
+            .iter()
+            .filter(|id| id.as_str() != ROW_BREAK)
+            .map(|id| {
+                let nm = self
+                    .tiles
+                    .get(id)
+                    .map(|t| t.display_name.clone())
+                    .unwrap_or_else(|| id.clone());
+                (id.clone(), nm)
+            })
+            .collect();
+
+        egui::Window::new("Add Tiles — System Tricorder")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(320.0)
+            .show(ctx, |ui| {
+                if hidden_list.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Alle Kacheln sind bereits sichtbar.")
+                            .color(tc.text_muted),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("Kacheln zum Wiederherstellen auswählen:")
+                            .font(prop(11.5))
+                            .strong()
+                            .color(tc.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for (tid, name) in &hidden_list {
+                                let mut checked = self.add_modal.selected.contains(tid);
+                                if ui.checkbox(&mut checked, name).changed() {
+                                    if checked {
+                                        self.add_modal.selected.insert(tid.clone());
+                                    } else {
+                                        self.add_modal.selected.remove(tid);
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Alle auswählen").clicked() {
+                            for (tid, _) in &hidden_list {
+                                self.add_modal.selected.insert(tid.clone());
+                            }
+                        }
+                        if ui.small_button("Keine").clicked() {
+                            self.add_modal.selected.clear();
+                        }
+                    });
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.add_modal.selected.is_empty(),
+                            egui::Button::new("OK"),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("Abbrechen").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel {
+            open = false;
+        }
+        if apply {
+            let valid: HashSet<String> = self.tile_ids_ordered.iter().cloned().collect();
+            let chosen: Vec<String> = self.add_modal.selected.drain().collect();
+            let mut any_changed = false;
+            for tid in chosen {
+                let (no, nh, changed) =
+                    show_tile(&self.tile_order, &self.hidden_tiles, &valid, &tid);
+                if changed {
+                    self.tile_order = no;
+                    self.hidden_tiles = nh;
+                    any_changed = true;
+                }
+            }
+            if any_changed {
+                self.persist_layout(true);
+            }
+            open = false;
+        }
+        self.add_modal.open = open;
+    }
+
+    // ── Per-Tile Colour Picker Modal (Spectrum + RGB + HEX) ─────────────────
+
+    fn render_color_picker_modal(
+        &mut self,
+        ctx: &egui::Context,
+        tc: &TricorderColors,
+        events: &mut TricorderFrameEvents,
+    ) {
+        let Some(mut modal) = self.color_modal.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let mut cancel_color = false;
+        let mut apply_hex: Option<String> = None;
+        let mut reset_default = false;
+
+        egui::Window::new(format!("Kachelfarbe auswählen — {}", modal.tile_name))
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(320.0)
+            .show(ctx, |ui| {
+                // Interactive HSV Spectrum Picker
+                let mut c = modal.color;
+                if egui::color_picker::color_picker_color32(
+                    ui,
+                    &mut c,
+                    egui::color_picker::Alpha::Opaque,
+                ) {
+                    modal.sync_from_color(c);
+                }
+
+                ui.add_space(6.0);
+                // Explicit RGB numeric controls
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("RGB:").font(mono(11.0)).color(tc.text_muted));
+                    let mut changed = false;
+                    ui.label("R");
+                    changed |= ui.add(egui::DragValue::new(&mut modal.r).range(0..=255)).changed();
+                    ui.label("G");
+                    changed |= ui.add(egui::DragValue::new(&mut modal.g).range(0..=255)).changed();
+                    ui.label("B");
+                    changed |= ui.add(egui::DragValue::new(&mut modal.b).range(0..=255)).changed();
+                    if changed {
+                        modal.sync_from_color(Color32::from_rgb(modal.r, modal.g, modal.b));
+                    }
+                });
+
+                // Explicit HEX input (#rrggbb or #rgb)
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("HEX:").font(mono(11.0)).color(tc.text_muted));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut modal.hex_input)
+                            .desired_width(100.0)
+                            .font(mono(12.0)),
+                    );
+                    if resp.changed() {
+                        if let Some(norm) = normalize_color_hex(&modal.hex_input) {
+                            let pc = parse_hex_color(&norm);
+                            modal.color = pc;
+                            modal.r = pc.r();
+                            modal.g = pc.g();
+                            modal.b = pc.b();
+                            modal.hex_error = false;
+                        } else {
+                            modal.hex_error = true;
+                        }
+                    }
+                    let (sw, _) = ui.allocate_exact_size(Vec2::new(42.0, 20.0), Sense::hover());
+                    ui.painter().rect_filled(sw, Rounding::same(4.0), modal.color);
+                    ui.painter()
+                        .rect_stroke(sw, Rounding::same(4.0), Stroke::new(1.0_f32, tc.border));
+                    if modal.hex_error {
+                        ui.label(
+                            egui::RichText::new("Format #rrggbb")
+                                .font(prop(10.0))
+                                .color(parse_hex_color("#ff5555")),
+                        );
+                    }
+                });
+
+                ui.add_space(4.0);
+                // Quick Tricorder neon swatch presets
+                const SWATCHES: &[&str] = &[
+                    "#00d4ff", "#00ff88", "#00ffcc", "#ff007f", "#ff5500", "#ffaa00", "#ffcc00",
+                    "#aa00ff", "#8a5cff", "#0088ff", "#ff4466", "#66ff44",
+                ];
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                    for &hex in SWATCHES {
+                        let sc = parse_hex_color(hex);
+                        let (sr, sresp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                        ui.painter().rect_filled(sr, Rounding::same(4.0), sc);
+                        ui.painter().rect_stroke(
+                            sr,
+                            Rounding::same(4.0),
+                            Stroke::new(
+                                if sresp.hovered() { 2.0_f32 } else { 1.0_f32 },
+                                if sresp.hovered() {
+                                    Color32::WHITE
+                                } else {
+                                    tc.border
+                                },
+                            ),
+                        );
+                        if sresp.on_hover_text(hex).clicked() {
+                            modal.sync_from_color(sc);
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Hinweis: Eigene RGB/HEX-Farben bleiben auch im Lightmode unverändert geschützt.",
+                    )
+                    .font(prop(9.5))
+                    .color(tc.text_dim),
+                );
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!modal.hex_error, egui::Button::new("Übernehmen"))
+                        .clicked()
+                    {
+                        apply_hex = Some(format_hex_color(modal.color));
+                    }
+                    if ui.button("↺ Standardfarbe").clicked() {
+                        reset_default = true;
+                    }
+                    if ui.button("Abbrechen").clicked() {
+                        cancel_color = true;
+                    }
+                });
+            });
+
+        if cancel_color {
+            keep_open = false;
+        }
+        if let Some(hex) = apply_hex {
+            self.config.tile_colors.insert(modal.tile_id.clone(), hex.clone());
+            self.persist_layout(true);
+            events.toast = Some((
+                true,
+                format!("Farbe für '{}' auf {hex} gesetzt", modal.tile_name),
+            ));
+        } else if reset_default {
+            self.config.tile_colors.remove(&modal.tile_id);
+            self.persist_layout(true);
+            events.toast = Some((
+                true,
+                format!("Standardfarbe für '{}' wiederhergestellt", modal.tile_name),
+            ));
+        } else if keep_open {
+            self.color_modal = Some(modal);
+        }
+    }
+
+    // ── Options Modal (System Tray, Autostart, Legacy Config Import/Export) ─
+
+    fn render_options_modal(
+        &mut self,
+        ctx: &egui::Context,
+        tc: &TricorderColors,
+        events: &mut TricorderFrameEvents,
+    ) {
+        if !self.options_modal.open {
+            return;
+        }
+        let mut open = true;
+        let mut cancel_opt = false;
+        let mut save_clicked = false;
+        let mut import_legacy = false;
+        let mut export_legacy = false;
+        let mut reset_colors = false;
+        let tray_avail = is_system_tray_available();
+        let legacy_path = TricorderConfig::legacy_home_path();
+        let legacy_exists = legacy_path.as_ref().is_some_and(|p| p.is_file());
+
+        egui::Window::new("Optionen — System Tricorder")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("System-Tray")
+                        .font(prop(12.5))
+                        .strong()
+                        .color(tc.title_green),
+                );
+                ui.checkbox(
+                    &mut self.options_modal.minimize_to_tray,
+                    "Beim Minimieren in den System-Tray ausblenden",
+                );
+                ui.checkbox(
+                    &mut self.options_modal.close_to_tray,
+                    "Beim Schließen (×) in den System-Tray minimieren",
+                );
+                if !tray_avail {
+                    ui.label(
+                        egui::RichText::new(
+                            "Hinweis: Auf diesem System wurde aktuell kein nativer System-Tray erkannt.",
+                        )
+                        .font(prop(10.5))
+                        .color(themed_hex("#ffcc00", tc.is_light, false)),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Autostart")
+                        .font(prop(12.5))
+                        .strong()
+                        .color(tc.cpu_header),
+                );
+                ui.checkbox(
+                    &mut self.options_modal.autostart,
+                    format!("Mit {} starten", autostart_platform_label()),
+                );
+
+                ui.add_enabled_ui(self.options_modal.autostart, |ui| {
+                    ui.indent("tc_autostart_indent", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Startmodus:");
+                            egui::ComboBox::from_id_salt("tc_autostart_mode_cb")
+                                .selected_text(self.options_modal.autostart_mode.label())
+                                .width(205.0)
+                                .show_ui(ui, |ui| {
+                                    for &m in AutostartMode::ALL {
+                                        ui.selectable_value(
+                                            &mut self.options_modal.autostart_mode,
+                                            m,
+                                            m.label(),
+                                        );
+                                    }
+                                });
+                        });
+                        ui.checkbox(
+                            &mut self.options_modal.autostart_open_tricorder,
+                            "Direkt im System-Tricorder-Reiter starten (--view tricorder)",
+                        );
+                    });
+                });
+
+                let tray_on =
+                    self.options_modal.minimize_to_tray || self.options_modal.close_to_tray;
+                let hint = if !self.options_modal.autostart {
+                    "RustyTrace startet nicht automatisch beim Anmelden."
+                } else {
+                    match self.options_modal.autostart_mode {
+                        AutostartMode::Maximized => "Startet automatisch als maximiertes Fenster.",
+                        AutostartMode::Minimized if tray_on => {
+                            "Startet direkt im System-Tray, ohne das Fenster anzuzeigen."
+                        }
+                        AutostartMode::Minimized => {
+                            "Startet minimiert in der Taskleiste. Aktiviere eine Tray-Option oben, um direkt im System-Tray zu starten."
+                        }
+                        AutostartMode::Normal => {
+                            "Startet automatisch mit der zuletzt gespeicherten Fensterposition."
+                        }
+                    }
+                };
+                ui.label(egui::RichText::new(hint).font(prop(10.5)).color(tc.text_muted));
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Graph-Darstellung (Standard: Tricorder Classic · 3s)")
+                        .font(prop(11.5))
+                        .strong()
+                        .color(tc.title_green),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Graph-Stil:");
+                    graph_style_picker(
+                        ui,
+                        "tc_opt_graph_style_cb",
+                        &mut self.options_modal.graph_style,
+                        GraphStyle::TricorderClassic,
+                        140.0,
+                    );
+                    ui.add_space(6.0);
+                    ui.label("Zeitfenster:");
+                    egui::ComboBox::from_id_salt("tc_opt_time_win_cb")
+                        .selected_text(self.options_modal.time_window.label())
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            for &w in TricorderTimeWindow::ALL {
+                                let lbl = if w == TricorderTimeWindow::Live3s {
+                                    format!("{} (Std)", w.label())
+                                } else {
+                                    w.label().to_string()
+                                };
+                                ui.selectable_value(&mut self.options_modal.time_window, w, lbl);
+                            }
+                        });
+                });
+                if (self.options_modal.graph_style != GraphStyle::TricorderClassic
+                    || self.options_modal.time_window != TricorderTimeWindow::Live3s)
+                    && ui.small_button("↺ Graph-Standard wiederherstellen").clicked()
+                {
+                    self.options_modal.graph_style = GraphStyle::TricorderClassic;
+                    self.options_modal.time_window = TricorderTimeWindow::Live3s;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Layout & Farben (kompatibel mit ~/.tricorder_layout.json)")
+                        .font(prop(11.5))
+                        .strong()
+                        .color(tc.text_primary),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "RustyTrace-Layout: {}",
+                        TricorderConfig::rustytrace_path().display()
+                    ))
+                    .font(mono(9.5))
+                    .color(tc.text_dim),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            legacy_exists,
+                            egui::Button::new("Import ~/.tricorder_layout.json"),
+                        )
+                        .on_hover_text("Liest Kachel-Reihenfolge, Farben & Zeilenhöhe aus ~/.tricorder_layout.json (nur lesend)")
+                        .clicked()
+                    {
+                        import_legacy = true;
+                    }
+                    if ui
+                        .button("Export ~/.tricorder_layout.json")
+                        .on_hover_text("Schreibt aktuelles Layout & Farben in ~/.tricorder_layout.json")
+                        .clicked()
+                    {
+                        export_legacy = true;
+                    }
+                });
+                if !self.config.tile_colors.is_empty()
+                    && ui.small_button("↺ Alle eigenen Kachelfarben zurücksetzen").clicked()
+                {
+                    reset_colors = true;
+                }
+
+                if let Some(ref err) = self.options_modal.error_text {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(err)
+                            .font(prop(10.5))
+                            .color(parse_hex_color("#ff5566")),
+                    );
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "CLI-Flags: --start-normal · --start-maximized · --start-minimized · --start-tray · --view tricorder",
+                    )
+                    .font(mono(9.0))
+                    .color(tc.text_dim),
+                );
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        save_clicked = true;
+                    }
+                    if ui.button("Abbrechen").clicked() {
+                        cancel_opt = true;
+                    }
+                });
+            });
+
+        if cancel_opt {
+            open = false;
+        }
+        if import_legacy {
+            if let Some(ref lp) = legacy_path {
+                let imported = TricorderConfig::load_from(lp);
+                self.reload_layout_from_config(imported);
+                events.toast = Some((
+                    true,
+                    "Layout & Farben aus ~/.tricorder_layout.json importiert".to_string(),
+                ));
+            }
+        }
+        if export_legacy {
+            if let Some(ref lp) = legacy_path {
+                match self.config.export_layout_to_legacy(lp) {
+                    Ok(()) => {
+                        events.toast = Some((
+                            true,
+                            "Layout nach ~/.tricorder_layout.json exportiert".to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        self.options_modal.error_text = Some(format!("Export fehlgeschlagen: {e}"));
+                    }
+                }
+            }
+        }
+        if reset_colors {
+            self.config.tile_colors.clear();
+            self.persist_layout(true);
+            events.toast = Some((true, "Alle Kachelfarben zurückgesetzt".to_string()));
+        }
+
+        if save_clicked {
+            let need_os_sync = self.options_modal.autostart != self.config.autostart
+                || (self.options_modal.autostart
+                    && (self.options_modal.autostart_mode != self.config.autostart_mode
+                        || self.options_modal.autostart_open_tricorder
+                            != self.config.autostart_open_tricorder));
+            let sync_res = if need_os_sync {
+                set_os_autostart(
+                    self.options_modal.autostart,
+                    self.options_modal.autostart_mode,
+                    self.options_modal.autostart_open_tricorder,
+                )
+            } else {
+                Ok(())
+            };
+            match sync_res {
+                Ok(()) => {
+                    self.config.minimize_to_tray = self.options_modal.minimize_to_tray;
+                    self.config.close_to_tray = self.options_modal.close_to_tray;
+                    self.config.autostart = self.options_modal.autostart;
+                    self.config.autostart_mode = self.options_modal.autostart_mode;
+                    self.config.autostart_open_tricorder =
+                        self.options_modal.autostart_open_tricorder;
+                    self.config.graph_style = self.options_modal.graph_style;
+                    self.config.time_window = self.options_modal.time_window;
+                    let _ = self.config.save_default();
+                    events.tray_config_changed = true;
+                    events.toast = Some((true, "Tricorder-Optionen gespeichert".to_string()));
+                    open = false;
+                }
+                Err(e) => {
+                    self.options_modal.error_text =
+                        Some(format!("Autostart konnte nicht konfiguriert werden:\n{e}"));
+                }
+            }
+        }
+        self.options_modal.open = open;
+    }
+
+    // ── Update Status Modal ─────────────────────────────────────────────────
+
+    fn render_update_modal(&mut self, ctx: &egui::Context, tc: &TricorderColors) {
+        if !self.show_update_modal {
+            return;
+        }
+        let mut open = true;
+        let mut close_upd = false;
+        let status = self.updater.status();
+        egui::Window::new("RustyTrace / System Tricorder Update")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(380.0)
+            .show(ctx, |ui| {
+                match status {
+                    UpdateStatus::Idle => {
+                        ui.label("Bereit zur Update-Prüfung.");
+                    }
+                    UpdateStatus::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Prüfe Git-Remote auf neue Commits…");
+                        });
+                    }
+                    UpdateStatus::Pulling => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Führe git pull --ff-only --autostash aus…");
+                        });
+                    }
+                    UpdateStatus::Result {
+                        ok,
+                        can_pull,
+                        message,
+                        ..
+                    } => {
+                        ui.label(
+                            egui::RichText::new(message)
+                                .font(prop(11.5))
+                                .color(if ok {
+                                    tc.text_primary
+                                } else {
+                                    parse_hex_color("#ff6666")
+                                }),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if can_pull && ui.button("Git Pull (--ff-only)").clicked() {
+                                self.updater.start_pull();
+                            }
+                            if ui.button("Erneut prüfen").clicked() {
+                                self.updater.start_check();
+                            }
+                        });
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Dein Tricorder-Layout (tricorder_layout.json) wird bei Updates niemals überschrieben.",
+                    )
+                    .font(prop(9.5))
+                    .color(tc.text_dim),
+                );
+                ui.separator();
+                if ui.button("Schließen").clicked() {
+                    close_upd = true;
+                }
+            });
+        self.show_update_modal = open && !close_upd;
+    }
+}
+
+impl Default for TricorderViewState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ── Tile Registry Builder (exact match to `_build_tile_registry`) ───────────
+
+fn build_tile_registry(
+    hw: &TricorderHardware,
+) -> (HashMap<String, TileEntry>, Vec<String>, Vec<String>) {
+    struct Builder {
+        tiles: HashMap<String, TileEntry>,
+        ids: Vec<String>,
+        default_order: Vec<String>,
+    }
+    impl Builder {
+        fn reg(&mut self, id: String, display_name: String, kind: TileKind) {
+            self.ids.push(id.clone());
+            self.default_order.push(id.clone());
+            self.tiles.insert(
+                id,
+                TileEntry {
+                    display_name,
+                    kind,
+                },
+            );
+        }
+        fn row(&mut self) {
+            if self.default_order.last().is_some_and(|s| s != ROW_BREAK) {
+                self.default_order.push(ROW_BREAK.to_string());
+            }
+        }
+    }
+
+    let mut b = Builder {
+        tiles: HashMap::new(),
+        ids: Vec::new(),
+        default_order: Vec::new(),
+    };
+
+    // Row 1: CPU + RAM + CPU Power
+    b.reg(
+        "cpu_total".to_string(),
+        "CPU Gesamt".to_string(),
+        TileKind::Metric {
+            title: "CPU Gesamt".to_string(),
+            default_hex: "#00d4ff".to_string(),
+            hist: SparkHistory::new(HISTORY_LEN_3S),
+            display_text: "0%".to_string(),
+            detail: String::new(),
+            total_gb: None,
+        },
+    );
+    let ram_label = format!("{} RAM", hw.ram_type);
+    b.reg(
+        "ram".to_string(),
+        ram_label.clone(),
+        TileKind::Metric {
+            title: ram_label,
+            default_hex: "#ff007f".to_string(),
+            hist: SparkHistory::new(HISTORY_LEN_3S),
+            display_text: "0.0/0.0 GB".to_string(),
+            detail: String::new(),
+            total_gb: None,
+        },
+    );
+    if hw.supports_cpu_power_tile {
+        b.reg(
+            "cpu_power".to_string(),
+            "CPU · Leistungsaufnahme".to_string(),
+            TileKind::Power {
+                title: "CPU · Leistungsaufnahme".to_string(),
+                default_hex: "#ffcc00".to_string(),
+                baseline_watts: 250.0,
+                peak_watts: 250.0,
+                last_watts: None,
+                hist: SparkHistory::new(HISTORY_LEN_3S),
+            },
+        );
+    }
+
+    // Row 2+: Discrete GPUs (one row per GPU)
+    if !hw.dgpus.is_empty() {
+        b.row();
+        for (gi, g) in hw.dgpus.iter().enumerate() {
+            let pal = GPU_PALETTES[gi % GPU_PALETTES.len()];
+            let sn = short_gpu_name(&g.name);
+            b.reg(
+                format!("gpu_{gi}_total"),
+                format!("{sn} · GPU"),
+                TileKind::Metric {
+                    title: format!("{sn} · GPU"),
+                    default_hex: pal[3].to_string(),
+                    hist: SparkHistory::new(HISTORY_LEN_3S),
+                    display_text: "0%".to_string(),
+                    detail: String::new(),
+                    total_gb: None,
+                },
+            );
+            b.reg(
+                format!("gpu_{gi}_3d"),
+                format!("{sn} · 3D / Compute"),
+                TileKind::Gpu3dCompute {
+                    gpu_name: sn.clone(),
+                    palette: pal,
+                    hist_3d: SparkHistory::new(HISTORY_LEN_3S),
+                    hist_cmp: SparkHistory::new(HISTORY_LEN_3S),
+                    source_note: String::new(),
+                },
+            );
+            b.reg(
+                format!("gpu_{gi}_copy"),
+                format!("{sn} · Copy"),
+                TileKind::GpuCopy {
+                    gpu_name: sn.clone(),
+                    palette: pal,
+                    hist_c0: SparkHistory::new(HISTORY_LEN_3S),
+                    hist_c1: SparkHistory::new(HISTORY_LEN_3S),
+                },
+            );
+            b.reg(
+                format!("gpu_{gi}_codec"),
+                format!("{sn} · Video Codec"),
+                TileKind::GpuCodec {
+                    gpu_name: sn.clone(),
+                    palette: pal,
+                    hist_codec: SparkHistory::new(HISTORY_LEN_3S),
+                },
+            );
+            b.reg(
+                format!("gpu_{gi}_vram"),
+                format!("{sn} · VRAM"),
+                TileKind::Metric {
+                    title: format!("{sn} · VRAM"),
+                    default_hex: pal[3].to_string(),
+                    hist: SparkHistory::new(HISTORY_LEN_3S),
+                    display_text: format!("0.0/{:.0} GB", g.vram_total_gb),
+                    detail: String::new(),
+                    total_gb: (g.vram_total_gb > 0.0).then_some(g.vram_total_gb as f32),
+                },
+            );
+            b.reg(
+                format!("gpu_{gi}_power"),
+                format!("{sn} · Leistungsaufnahme"),
+                TileKind::Power {
+                    title: format!("{sn} · Leistungsaufnahme"),
+                    default_hex: pal[2].to_string(),
+                    baseline_watts: 350.0,
+                    peak_watts: 350.0,
+                    last_watts: None,
+                    hist: SparkHistory::new(HISTORY_LEN_3S),
+                },
+            );
+            if gi + 1 < hw.dgpus.len() {
+                b.row();
+            }
+        }
+    }
+
+    // iGPU row (only when actual iGPU hardware exists!)
+    if hw.has_igpu {
+        b.row();
+        b.reg(
+            "igpu".to_string(),
+            "iGPU".to_string(),
+            TileKind::Metric {
+                title: "iGPU".to_string(),
+                default_hex: "#0055ff".to_string(),
+                hist: SparkHistory::new(HISTORY_LEN_3S),
+                display_text: "0%".to_string(),
+                detail: String::new(),
+                total_gb: None,
+            },
+        );
+    }
+
+    // Drives row
+    if !hw.drives.is_empty() {
+        b.row();
+        for d in &hw.drives {
+            b.reg(
+                format!("drive_{}", d.key),
+                format!("Drive {}", d.label),
+                TileKind::Drive {
+                    label: d.label.clone(),
+                    peak_mbps: 100.0,
+                    last_read: 0.0,
+                    last_write: 0.0,
+                    hist_r: SparkHistory::new(HISTORY_LEN_3S),
+                    hist_w: SparkHistory::new(HISTORY_LEN_3S),
+                },
+            );
+        }
+    }
+
+    (b.tiles, b.ids, b.default_order)
+}
+
+fn update_power_tile(kind: &mut TileKind, watts: Option<f32>) {
+    let TileKind::Power {
+        baseline_watts,
+        peak_watts,
+        last_watts,
+        hist,
+        ..
+    } = kind
+    else {
+        return;
+    };
+    let Some(w) = watts.filter(|v| v.is_finite() && *v >= 0.0) else {
+        // Absence is NOT 0 W — leave sparkline history untouched and display "k.A.".
+        *last_watts = None;
+        return;
+    };
+    let target = (*baseline_watts).max(w * 1.15);
+    if target > *peak_watts {
+        *peak_watts = (target / 25.0).ceil() * 25.0;
+    } else {
+        *peak_watts = (*baseline_watts).max(*peak_watts * 0.9995);
+    }
+    *last_watts = Some(w);
+    hist.push((w / *peak_watts * 100.0).clamp(0.0, 100.0));
+}
+
+// ── Custom Vector Painters ──────────────────────────────────────────────────
+
+fn fmt_rel_time(age_secs: f32) -> String {
+    let a = age_secs.max(0.0);
+    if a < 0.05 {
+        "jetzt".to_string()
+    } else if a < 10.0 {
+        format!("-{a:.1}s")
+    } else if a < 60.0 {
+        format!("-{a:.0}s")
+    } else {
+        let total = a.round() as u32;
+        format!("-{}m{:02}s", total / 60, total % 60)
+    }
+}
+
+fn format_hover_readout(val_pct: f32, unit: SparkHoverUnit, age_secs: f32) -> String {
+    let t = fmt_rel_time(age_secs);
+    let p = val_pct.clamp(0.0, 100.0);
+    match unit {
+        SparkHoverUnit::Percent => format!("{p:.1}% · {t}"),
+        SparkHoverUnit::Watts(peak_w) => {
+            let w = p / 100.0 * peak_w;
+            if w >= 100.0 {
+                format!("{w:.0} W · {t}")
+            } else {
+                format!("{w:.1} W · {t}")
+            }
+        }
+        SparkHoverUnit::Gb(total_gb) => {
+            let used = p / 100.0 * total_gb;
+            format!("{used:.1} GB ({p:.0}%) · {t}")
+        }
+        SparkHoverUnit::Mbps(peak_mbps) => {
+            let rate = p / 100.0 * peak_mbps;
+            format!("{} · {t}", fmt_mbps(rate))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tricorder_sparkline(
+    painter: &egui::Painter,
+    rect: Rect,
+    hist: &SparkHistory,
+    color: Color32,
+    tc: &TricorderColors,
+    style: GraphStyle,
+    window: TricorderTimeWindow,
+    hover_pos: Option<Pos2>,
+    unit: SparkHoverUnit,
+) {
+    if rect.width() < 4.0 || rect.height() < 3.0 {
+        return;
+    }
+    let p = painter.with_clip_rect(rect);
+    p.rect_filled(rect, Rounding::ZERO, tc.graph_bg);
+    paint_plot_grid(&p, rect, tc.graph_grid, style, false);
+
+    let data = hist.slice_vec(window);
+    if data.len() < 2 {
+        return;
+    }
+
+    paint_series_styled(
+        &p,
+        rect,
+        &data,
+        100.0,
+        color,
+        style,
+        SeriesOpts {
+            is_light: tc.is_light,
+            crt_glow: tc.crt_glow,
+            stroke_width: if rect.height() < 22.0 { 1.5 } else { 1.85 },
+            fill_alpha: if tc.is_light { 74 } else { 64 },
+            show_endpoint_dot: rect.height() >= 22.0,
+            series_slot: (0, 1),
+        },
+    );
+
+    if let Some(hp) = hover_pos {
+        if rect.contains(hp) {
+            let frac = ((hp.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            let idx = ((frac * (data.len() - 1) as f32).round() as usize).min(data.len() - 1);
+            let age_secs =
+                (1.0 - idx as f32 / (data.len() - 1) as f32) * window.total_seconds();
+            let label = format_hover_readout(data[idx], unit, age_secs);
+            paint_hover_crosshair(
+                &p,
+                rect,
+                hp,
+                &data,
+                100.0,
+                color,
+                &label,
+                tc.card,
+                tc.text_primary,
+                tc.text_muted,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_tile(
+    painter: egui::Painter,
+    rect: Rect,
+    entry: &TileEntry,
+    tc: &TricorderColors,
+    accent_hex: &str,
+    is_custom: bool,
+    edit_mode: bool,
+    is_drag_src: bool,
+    drop_bar: Option<bool>,
+    style: GraphStyle,
+    window: TricorderTimeWindow,
+    hover_pos: Option<Pos2>,
+) {
+    let accent_col = themed_hex(accent_hex, tc.is_light, is_custom);
+    let top_bar_col = if edit_mode {
+        tc.edit_accent
+    } else {
+        accent_col
+    };
+    let border_col = if edit_mode { tc.border_edit } else { tc.border };
+    let card_bg = if is_drag_src {
+        with_alpha(tc.card, 110)
+    } else {
+        tc.card
+    };
+
+    painter.rect_filled(rect, Rounding::same(6.0), card_bg);
+    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border_col));
+
+    // Signature 3px coloured top accent bar clipped to rounded corners
+    let top_bar = Rect::from_min_max(
+        Pos2::new(rect.min.x + 1.0, rect.min.y),
+        Pos2::new(rect.max.x - 1.0, rect.min.y + 3.0),
+    );
+    painter.rect_filled(
+        top_bar,
+        Rounding {
+            nw: 5.0,
+            ne: 5.0,
+            sw: 0.0,
+            se: 0.0,
+        },
+        top_bar_col,
+    );
+
+    let compact_h = rect.height() < 56.0;
+    let pad_x = 7.0f32;
+    let pad_top = if compact_h { 5.0 } else { 7.0 };
+    let pad_bot = if compact_h { 3.0 } else { 5.0 };
+    // Avoid overlapping the ↵ and × edit overlay buttons in header
+    let hdr_left = rect.min.x + if edit_mode { 24.0 } else { pad_x };
+    let hdr_right = rect.max.x - if edit_mode { 24.0 } else { pad_x };
+    let hdr_h = if compact_h { 14.0 } else { 18.0 };
+    let title_fs = if compact_h { 10.5 } else { 12.0 };
+    let val_fs = if compact_h { 10.5 } else { 12.5 };
+
+    let content_top = rect.min.y + pad_top + hdr_h + 2.0;
+    let content_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + pad_x, content_top),
+        Pos2::new(rect.max.x - pad_x, rect.max.y - pad_bot),
+    );
+    let hdr_cy = rect.min.y + pad_top + hdr_h * 0.5;
+
+    match &entry.kind {
+        TileKind::Metric {
+            title,
+            hist,
+            display_text,
+            total_gb,
+            ..
+        } => {
+            let val_g = painter.layout_no_wrap(display_text.clone(), mono(val_fs), tc.text_muted);
+            let max_title_w = (hdr_right - hdr_left - val_g.size().x - 6.0).max(16.0);
+            paint_clipped_text(
+                &painter,
+                Pos2::new(hdr_left, hdr_cy),
+                max_title_w,
+                title,
+                prop(title_fs),
+                accent_col,
+                true,
+            );
+            painter.galley(
+                Pos2::new(hdr_right - val_g.size().x, hdr_cy - val_g.size().y * 0.5),
+                val_g,
+                tc.text_muted,
+            );
+            let unit = match *total_gb {
+                Some(gb) if gb > 0.0 => SparkHoverUnit::Gb(gb),
+                _ => SparkHoverUnit::Percent,
+            };
+            paint_tricorder_sparkline(
+                &painter,
+                content_rect,
+                hist,
+                accent_col,
+                tc,
+                style,
+                window,
+                hover_pos,
+                unit,
+            );
+        }
+        TileKind::Power {
+            title,
+            peak_watts,
+            last_watts,
+            hist,
+            ..
+        } => {
+            let val_str = match *last_watts {
+                Some(w) if w >= 100.0 => format!("{w:.0} W"),
+                Some(w) => format!("{w:.1} W"),
+                None => "k.A.".to_string(),
+            };
+            let val_g = painter.layout_no_wrap(val_str, mono(val_fs), accent_col);
+            let scale_str = format!("Skala {peak_watts:.0} W");
+            let scale_g = painter.layout_no_wrap(scale_str, mono(9.5), tc.text_dim);
+            let show_scale = (hdr_right - hdr_left) > (val_g.size().x + scale_g.size().x + 95.0);
+            let reserved_r = val_g.size().x + if show_scale { scale_g.size().x + 12.0 } else { 6.0 };
+            let max_title_w = (hdr_right - hdr_left - reserved_r).max(16.0);
+
+            paint_clipped_text(
+                &painter,
+                Pos2::new(hdr_left, hdr_cy),
+                max_title_w,
+                title,
+                prop(title_fs),
+                accent_col,
+                true,
+            );
+            if show_scale {
+                painter.galley(
+                    Pos2::new(
+                        hdr_right - val_g.size().x - scale_g.size().x - 8.0,
+                        hdr_cy - scale_g.size().y * 0.5,
+                    ),
+                    scale_g,
+                    tc.text_dim,
+                );
+            }
+            painter.galley(
+                Pos2::new(hdr_right - val_g.size().x, hdr_cy - val_g.size().y * 0.5),
+                val_g,
+                accent_col,
+            );
+            paint_tricorder_sparkline(
+                &painter,
+                content_rect,
+                hist,
+                accent_col,
+                tc,
+                style,
+                window,
+                hover_pos,
+                SparkHoverUnit::Watts(*peak_watts),
+            );
+        }
+        TileKind::Gpu3dCompute {
+            gpu_name,
+            palette,
+            hist_3d,
+            hist_cmp,
+            ..
+        } => {
+            let c0 = if is_custom {
+                accent_col
+            } else {
+                themed_hex(palette[0], tc.is_light, false)
+            };
+            let c1 = if is_custom {
+                accent_col
+            } else {
+                themed_hex(palette[1], tc.is_light, false)
+            };
+            let icon_r = Rect::from_center_size(Pos2::new(hdr_left + 6.0, hdr_cy), Vec2::splat(12.0));
+            paint_vec_icon(&painter, icon_r, VecIcon::Gamepad, c0);
+            paint_clipped_text(
+                &painter,
+                Pos2::new(hdr_left + 16.0, hdr_cy),
+                (hdr_right - hdr_left - 18.0).max(16.0),
+                &format!("{gpu_name} · 3D / Compute"),
+                prop(title_fs),
+                c0,
+                true,
+            );
+            paint_dual_mini_rows(
+                &painter,
+                content_rect,
+                tc,
+                ("3D", hist_3d, c0, format!("{}%", hist_3d.latest() as u32)),
+                ("Cmp", hist_cmp, c1, format!("{}%", hist_cmp.latest() as u32)),
+                26.0,
+                32.0,
+                style,
+                window,
+                hover_pos,
+                SparkHoverUnit::Percent,
+            );
+        }
+        TileKind::GpuCopy {
+            gpu_name,
+            palette,
+            hist_c0,
+            hist_c1,
+        } => {
+            let c0 = if is_custom {
+                accent_col
+            } else {
+                themed_hex(palette[1], tc.is_light, false)
+            };
+            let c1 = if is_custom {
+                accent_col
+            } else {
+                themed_hex(palette[2], tc.is_light, false)
+            };
+            let icon_r = Rect::from_center_size(Pos2::new(hdr_left + 6.0, hdr_cy), Vec2::splat(12.0));
+            paint_vec_icon(&painter, icon_r, VecIcon::Copy, c0);
+            paint_clipped_text(
+                &painter,
+                Pos2::new(hdr_left + 16.0, hdr_cy),
+                (hdr_right - hdr_left - 18.0).max(16.0),
+                &format!("{gpu_name} · Copy"),
+                prop(title_fs),
+                c0,
+                true,
+            );
+            paint_dual_mini_rows(
+                &painter,
+                content_rect,
+                tc,
+                ("Cp0", hist_c0, c0, format!("{}%", hist_c0.latest() as u32)),
+                ("Cp1", hist_c1, c1, format!("{}%", hist_c1.latest() as u32)),
+                26.0,
+                32.0,
+                style,
+                window,
+                hover_pos,
+                SparkHoverUnit::Percent,
+            );
+        }
+        TileKind::GpuCodec {
+            gpu_name,
+            palette,
+            hist_codec,
+        } => {
+            let c = if is_custom {
+                accent_col
+            } else {
+                themed_hex(palette[3], tc.is_light, false)
+            };
+            let icon_r = Rect::from_center_size(Pos2::new(hdr_left + 6.0, hdr_cy), Vec2::splat(12.0));
+            paint_vec_icon(&painter, icon_r, VecIcon::Film, c);
+            paint_clipped_text(
+                &painter,
+                Pos2::new(hdr_left + 16.0, hdr_cy),
+                (hdr_right - hdr_left - 18.0).max(16.0),
+                &format!("{gpu_name} · Video Codec"),
+                prop(title_fs),
+                c,
+                true,
+            );
+            paint_single_mini_row(
+                &painter,
+                content_rect,
+                tc,
+                "Codec",
+                hist_codec,
+                c,
+                &format!("{}%", hist_codec.latest() as u32),
+                38.0,
+                32.0,
+                style,
+                window,
+                hover_pos,
+                SparkHoverUnit::Percent,
+            );
+        }
+        TileKind::Drive {
+            label,
+            peak_mbps,
+            last_read,
+            last_write,
+            hist_r,
+            hist_w,
+        } => {
+            let r_col = if is_custom {
+                accent_col
+            } else {
+                themed_hex(DRIVE_R_COLOR, tc.is_light, false)
+            };
+            let w_col = if is_custom {
+                accent_col
+            } else {
+                themed_hex(DRIVE_W_COLOR, tc.is_light, false)
+            };
+            let peak_txt = format!("↑{}", fmt_mbps(*peak_mbps));
+            let peak_g = painter.layout_no_wrap(peak_txt, mono(9.8), tc.text_dim);
+            let icon_r = Rect::from_center_size(Pos2::new(hdr_left + 6.0, hdr_cy), Vec2::splat(12.0));
+            paint_vec_icon(&painter, icon_r, VecIcon::Drive, r_col);
+            let max_title_w = (hdr_right - hdr_left - 18.0 - peak_g.size().x - 6.0).max(14.0);
+            paint_clipped_text(
+                &painter,
+                Pos2::new(hdr_left + 16.0, hdr_cy),
+                max_title_w,
+                label,
+                prop(title_fs),
+                r_col,
+                true,
+            );
+            painter.galley(
+                Pos2::new(hdr_right - peak_g.size().x, hdr_cy - peak_g.size().y * 0.5),
+                peak_g,
+                tc.text_dim,
+            );
+            paint_dual_mini_rows(
+                &painter,
+                content_rect,
+                tc,
+                ("R", hist_r, r_col, fmt_mbps(*last_read)),
+                ("W", hist_w, w_col, fmt_mbps(*last_write)),
+                14.0,
+                62.0,
+                style,
+                window,
+                hover_pos,
+                SparkHoverUnit::Mbps(*peak_mbps),
+            );
+        }
+    }
+
+    // Drop insertion vertical indicator bar (left or right edge)
+    if let Some(before) = drop_bar {
+        let x = if before {
+            rect.min.x + 2.0
+        } else {
+            rect.max.x - 2.0
+        };
+        painter.line_segment(
+            [Pos2::new(x, rect.min.y + 3.0), Pos2::new(x, rect.max.y - 3.0)],
+            Stroke::new(3.5_f32, tc.edit_accent),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_single_mini_row(
+    painter: &egui::Painter,
+    rect: Rect,
+    tc: &TricorderColors,
+    label: &str,
+    hist: &SparkHistory,
+    color: Color32,
+    val_text: &str,
+    lbl_w: f32,
+    val_w: f32,
+    style: GraphStyle,
+    window: TricorderTimeWindow,
+    hover_pos: Option<Pos2>,
+    unit: SparkHoverUnit,
+) {
+    if rect.height() < 4.0 || rect.width() < 20.0 {
+        return;
+    }
+    let show_labels = rect.width() > (lbl_w + val_w + 30.0);
+    let lw = if show_labels { lbl_w } else { 0.0 };
+    let vw = if show_labels { val_w } else { 0.0 };
+    let fs = if rect.height() < 15.0 { 9.0 } else { 10.5 };
+    let cy = rect.center().y;
+
+    if show_labels {
+        painter.text(
+            Pos2::new(rect.min.x, cy),
+            Align2::LEFT_CENTER,
+            label,
+            mono(fs),
+            color,
+        );
+        painter.text(
+            Pos2::new(rect.max.x, cy),
+            Align2::RIGHT_CENTER,
+            val_text,
+            mono(fs),
+            color,
+        );
+    }
+    let spark_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + lw + if show_labels { 4.0 } else { 0.0 }, rect.min.y),
+        Pos2::new(rect.max.x - vw - if show_labels { 4.0 } else { 0.0 }, rect.max.y),
+    );
+    paint_tricorder_sparkline(
+        painter, spark_rect, hist, color, tc, style, window, hover_pos, unit,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_dual_mini_rows(
+    painter: &egui::Painter,
+    rect: Rect,
+    tc: &TricorderColors,
+    top: (&str, &SparkHistory, Color32, String),
+    bot: (&str, &SparkHistory, Color32, String),
+    lbl_w: f32,
+    val_w: f32,
+    style: GraphStyle,
+    window: TricorderTimeWindow,
+    hover_pos: Option<Pos2>,
+    unit: SparkHoverUnit,
+) {
+    if rect.height() < 8.0 {
+        return;
+    }
+    let gap = if rect.height() < 26.0 { 1.5 } else { 3.0 };
+    let half = ((rect.height() - gap) * 0.5).max(3.0);
+    let r_top = Rect::from_min_size(rect.min, Vec2::new(rect.width(), half));
+    let r_bot = Rect::from_min_size(
+        Pos2::new(rect.min.x, rect.min.y + half + gap),
+        Vec2::new(rect.width(), (rect.height() - half - gap).max(3.0)),
+    );
+    paint_single_mini_row(
+        painter, r_top, tc, top.0, top.1, top.2, &top.3, lbl_w, val_w, style, window, hover_pos,
+        unit,
+    );
+    paint_single_mini_row(
+        painter, r_bot, tc, bot.0, bot.1, bot.2, &bot.3, lbl_w, val_w, style, window, hover_pos,
+        unit,
+    );
+}
+
+fn paint_clipped_text(
+    painter: &egui::Painter,
+    pos_left_center: Pos2,
+    max_width: f32,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    bold_sim: bool,
+) {
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    let clip = Rect::from_min_size(
+        Pos2::new(pos_left_center.x, pos_left_center.y - galley.size().y * 0.65),
+        Vec2::new(max_width.max(4.0), galley.size().y * 1.3),
+    );
+    let cp = painter.with_clip_rect(clip);
+    let draw_pos = Pos2::new(pos_left_center.x, pos_left_center.y - galley.size().y * 0.5);
+    cp.galley(draw_pos, galley, color);
+    if bold_sim {
+        let g2 = painter.layout_no_wrap(text.to_string(), font, with_alpha(color, 130));
+        cp.galley(draw_pos + Vec2::new(0.45, 0.0), g2, with_alpha(color, 130));
+    }
+}
+
+fn tile_tooltip(entry: &TileEntry) -> String {
+    match &entry.kind {
+        TileKind::Metric {
+            title,
+            display_text,
+            detail,
+            ..
+        } => {
+            if detail.is_empty() {
+                format!("{title}: {display_text}")
+            } else {
+                detail.clone()
+            }
+        }
+        TileKind::Power {
+            title,
+            peak_watts,
+            last_watts,
+            ..
+        } => match *last_watts {
+            Some(w) => format!("{title}: {w:.1} W\nSkala: {peak_watts:.0} W"),
+            None => format!("{title}: k.A. (Sensor auf diesem System nicht verfügbar)"),
+        },
+        TileKind::Gpu3dCompute {
+            gpu_name,
+            hist_3d,
+            hist_cmp,
+            source_note,
+            ..
+        } => format!(
+            "{gpu_name} · 3D / Compute\n3D: {:.1}% · Compute: {:.1}%{}",
+            hist_3d.latest(),
+            hist_cmp.latest(),
+            if source_note.is_empty() {
+                String::new()
+            } else {
+                format!("\nQuelle: {source_note}")
+            }
+        ),
+        TileKind::GpuCopy {
+            gpu_name,
+            hist_c0,
+            hist_c1,
+            ..
+        } => format!(
+            "{gpu_name} · Copy Engines\nCp0: {:.1}% · Cp1: {:.1}%",
+            hist_c0.latest(),
+            hist_c1.latest()
+        ),
+        TileKind::GpuCodec {
+            gpu_name,
+            hist_codec,
+            ..
+        } => format!("{gpu_name} · Video Codec: {:.1}%", hist_codec.latest()),
+        TileKind::Drive {
+            label,
+            peak_mbps,
+            last_read,
+            last_write,
+            ..
+        } => format!(
+            "Drive {label}\nRead:  {}\nWrite: {}\nSkala: ↑{}",
+            fmt_mbps(*last_read),
+            fmt_mbps(*last_write),
+            fmt_mbps(*peak_mbps)
+        ),
+    }
+}
+
+// ── Edit-Mode Drop Zones ────────────────────────────────────────────────────
+
+fn paint_row_append_zone(
+    ui: &mut egui::Ui,
+    tc: &TricorderColors,
+    width: f32,
+    height: f32,
+    dragging: bool,
+    ptr_pos: Option<Pos2>,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let hovered = dragging && ptr_pos.is_some_and(|p| rect.contains(p));
+    let p = ui.painter();
+    let inner = rect.shrink(1.5);
+    if hovered {
+        p.rect_filled(inner, Rounding::same(4.0), with_alpha(tc.edit_accent, 48));
+        p.rect_stroke(inner, Rounding::same(4.0), Stroke::new(2.0_f32, tc.edit_accent));
+        p.text(inner.center(), Align2::CENTER_CENTER, "+", mono(14.0), tc.edit_accent);
+    } else {
+        paint_dashed_rect(p, inner, tc.drop_border, 4.0, 3.0);
+        p.text(inner.center(), Align2::CENTER_CENTER, "+", mono(13.0), tc.drop_text);
+    }
+    if !dragging {
+        resp.on_hover_text("Kachel hierher ziehen, um sie an das Ende dieser Zeile anzuhängen");
+    }
+    hovered
+}
+
+fn paint_inter_row_drop_zone(
+    ui: &mut egui::Ui,
+    tc: &TricorderColors,
+    width: f32,
+    height: f32,
+    dragging: bool,
+    ptr_pos: Option<Pos2>,
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let hit = rect.expand2(Vec2::new(0.0, 2.0));
+    let hovered = dragging && ptr_pos.is_some_and(|p| hit.contains(p));
+    let p = ui.painter();
+    let y = rect.center().y;
+    if hovered {
+        p.line_segment(
+            [Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)],
+            Stroke::new(2.0_f32, tc.edit_accent),
+        );
+        let pill = Rect::from_center_size(rect.center(), Vec2::new(108.0, height.max(13.0)));
+        p.rect_filled(pill, Rounding::same(3.0), tc.bg);
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "── new row ──",
+            mono(9.5),
+            tc.edit_accent,
+        );
+    } else {
+        paint_dashed_line(
+            p,
+            Pos2::new(rect.min.x + 4.0, y),
+            Pos2::new(rect.max.x - 4.0, y),
+            tc.drop_border,
+            6.0,
+            4.0,
+        );
+    }
+    hovered
+}
+
+fn paint_dashed_line(
+    p: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    color: Color32,
+    dash: f32,
+    gap: f32,
+) {
+    let delta = b - a;
+    let len = delta.length();
+    if len <= 0.1 {
+        return;
+    }
+    let dir = delta / len;
+    let mut t = 0.0f32;
+    while t < len {
+        let end = (t + dash).min(len);
+        p.line_segment([a + dir * t, a + dir * end], Stroke::new(1.0_f32, color));
+        t += dash + gap;
+    }
+}
+
+fn paint_dashed_rect(p: &egui::Painter, r: Rect, color: Color32, dash: f32, gap: f32) {
+    paint_dashed_line(p, r.left_top(), r.right_top(), color, dash, gap);
+    paint_dashed_line(p, r.right_top(), r.right_bottom(), color, dash, gap);
+    paint_dashed_line(p, r.right_bottom(), r.left_bottom(), color, dash, gap);
+    paint_dashed_line(p, r.left_bottom(), r.left_top(), color, dash, gap);
+}
+
+// ── CPU Core Grid Cells (`MasterMetricBox` variants) ────────────────────────
+
+#[derive(Clone, Copy)]
+enum CoreVariant {
+    Standard,
+    Ht,
+    Efficiency,
+}
+
+struct CoreCell {
+    logical_idx: usize,
+    title: String,
+    tag: Option<&'static str>,
+    color: Color32,
+    variant: CoreVariant,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_responsive_core_grid(
+    ui: &mut egui::Ui,
+    tc: &TricorderColors,
+    histories: &HashMap<usize, SparkHistory>,
+    groups: &[Vec<CoreCell>],
+    min_col_w: f32,
+    max_cols: usize,
+    allocated_h: f32,
+    style: GraphStyle,
+    window: TricorderTimeWindow,
+    hover_pos: Option<Pos2>,
+) {
+    if groups.is_empty() {
+        return;
+    }
+    let full_w = ui.available_width().max(60.0);
+    let mut grid_cols = ((full_w / min_col_w.max(1.0)).floor() as usize)
+        .max(1)
+        .min(groups.len());
+    if max_cols > 0 {
+        grid_cols = grid_cols.min(max_cols);
+    }
+    let rows_per_group = groups.iter().map(Vec::len).max().unwrap_or(1);
+    let band_count = groups.len().div_ceil(grid_cols);
+    let total_rows = band_count * rows_per_group;
+
+    let h_gap = if grid_cols > 1 {
+        5.0f32.min(((full_w - grid_cols as f32) / (grid_cols - 1) as f32).max(0.0))
+    } else {
+        0.0
+    };
+    let v_gap = if total_rows > 1 {
+        4.0f32.min(((allocated_h - total_rows as f32) / (total_rows - 1) as f32).max(0.0))
+    } else {
+        0.0
+    };
+    let cell_w = ((full_w - h_gap * (grid_cols.saturating_sub(1)) as f32) / grid_cols as f32).max(8.0);
+    let cell_h =
+        ((allocated_h - v_gap * (total_rows.saturating_sub(1)) as f32) / total_rows as f32).max(14.0);
+
+    let (grid_rect, _) = ui.allocate_exact_size(Vec2::new(full_w, allocated_h), Sense::hover());
+
+    for (gi, group) in groups.iter().enumerate() {
+        let gc = gi % grid_cols;
+        let gr_base = (gi / grid_cols) * rows_per_group;
+        for (ri, cell) in group.iter().enumerate() {
+            let x = grid_rect.min.x + gc as f32 * (cell_w + h_gap);
+            let y = grid_rect.min.y + (gr_base + ri) as f32 * (cell_h + v_gap);
+            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
+            let resp = ui.interact(r, ui.id().with(("tc_cpu_cell", cell.logical_idx)), Sense::hover());
+            let hist = histories.get(&cell.logical_idx);
+            let pct = hist.map_or(0.0, SparkHistory::latest);
+            paint_core_cell(
+                ui.painter_at(r),
+                r,
+                cell,
+                hist,
+                pct,
+                tc,
+                style,
+                window,
+                hover_pos,
+            );
+            resp.on_hover_text(format!(
+                "{}{} (log. CPU #{})\nAuslastung: {pct:.1}%",
+                cell.title,
+                cell.tag.map(|t| format!(" {t}")).unwrap_or_default(),
+                cell.logical_idx
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_core_cell(
+    painter: egui::Painter,
+    rect: Rect,
+    cell: &CoreCell,
+    hist: Option<&SparkHistory>,
+    pct: f32,
+    tc: &TricorderColors,
+    style: GraphStyle,
+    window: TricorderTimeWindow,
+    hover_pos: Option<Pos2>,
+) {
+    match cell.variant {
+        CoreVariant::Efficiency => {
+            painter.rect_filled(rect, Rounding::same(3.0), tc.card_eff);
+            painter.rect_stroke(rect, Rounding::same(3.0), Stroke::new(1.0_f32, tc.border_eff));
+            let left_bar = Rect::from_min_max(
+                rect.min,
+                Pos2::new(rect.min.x + 3.0, rect.max.y),
+            );
+            painter.rect_filled(left_bar, Rounding::same(2.0), cell.color);
+        }
+        CoreVariant::Ht => {
+            painter.rect_filled(rect, Rounding::same(5.0), tc.card_ht);
+            painter.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, tc.border_ht));
+            let top_bar = Rect::from_min_max(
+                Pos2::new(rect.min.x + 1.0, rect.min.y),
+                Pos2::new(rect.max.x - 1.0, rect.min.y + 2.0),
+            );
+            painter.rect_filled(top_bar, Rounding::same(2.0), cell.color);
+        }
+        CoreVariant::Standard => {
+            painter.rect_filled(rect, Rounding::same(5.0), tc.card);
+            painter.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, tc.border));
+            let top_bar = Rect::from_min_max(
+                Pos2::new(rect.min.x + 1.0, rect.min.y),
+                Pos2::new(rect.max.x - 1.0, rect.min.y + 3.0),
+            );
+            painter.rect_filled(top_bar, Rounding::same(2.0), cell.color);
+        }
+    }
+
+    let left_pad = if matches!(cell.variant, CoreVariant::Efficiency) {
+        6.0
+    } else {
+        4.5
+    };
+    let top_pad = if rect.height() < 34.0 { 3.0 } else { 4.5 };
+    let hdr_h = if rect.height() < 34.0 { 11.0 } else { 14.0 };
+    let fs = if rect.height() < 34.0 || rect.width() < 78.0 {
+        8.8
+    } else {
+        10.2
+    };
+    let hdr_cy = rect.min.y + top_pad + hdr_h * 0.5;
+
+    let pct_str = format!("{}%", pct as u32);
+    let val_g = painter.layout_no_wrap(pct_str, mono(fs), tc.text_muted);
+    let label = match cell.tag {
+        Some(tag) => format!("{} {tag}", cell.title),
+        None => cell.title.clone(),
+    };
+    let max_tw = (rect.width() - left_pad - 4.5 - val_g.size().x - 3.0).max(8.0);
+    if rect.width() >= 48.0 {
+        paint_clipped_text(
+            &painter,
+            Pos2::new(rect.min.x + left_pad, hdr_cy),
+            max_tw,
+            &label,
+            prop(fs),
+            cell.color,
+            true,
+        );
+    }
+    painter.galley(
+        Pos2::new(rect.max.x - 4.5 - val_g.size().x, hdr_cy - val_g.size().y * 0.5),
+        val_g,
+        tc.text_muted,
+    );
+
+    if let Some(h) = hist {
+        let spark_r = Rect::from_min_max(
+            Pos2::new(rect.min.x + left_pad - 1.0, rect.min.y + top_pad + hdr_h + 1.0),
+            Pos2::new(rect.max.x - 3.0, rect.max.y - 2.5),
+        );
+        paint_tricorder_sparkline(
+            &painter,
+            spark_r,
+            h,
+            cell.color,
+            tc,
+            style,
+            window,
+            hover_pos,
+            SparkHoverUnit::Percent,
+        );
+    }
+}
+
+// ── Collapsible Section Header ──────────────────────────────────────────────
+
+fn collapsible_header(
+    ui: &mut egui::Ui,
+    tc: &TricorderColors,
+    collapsed: bool,
+    accent_arrow: bool,
+    title: &str,
+    color: Color32,
+    right_hint: Option<&str>,
+) -> bool {
+    let w = ui.available_width().max(100.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            rect,
+            Rounding::same(4.0),
+            with_alpha(color, if tc.is_light { 24 } else { 18 }),
+        );
+    }
+    // Crisp vector collapse chevron (never relies on font glyph coverage)
+    let cy = rect.center().y;
+    let cx = rect.min.x + 10.0;
+    let chev = if collapsed {
+        vec![
+            Pos2::new(cx - 2.5, cy - 4.0),
+            Pos2::new(cx + 3.5, cy),
+            Pos2::new(cx - 2.5, cy + 4.0),
+        ]
+    } else {
+        vec![
+            Pos2::new(cx - 4.0, cy - 2.5),
+            Pos2::new(cx + 4.0, cy - 2.5),
+            Pos2::new(cx, cy + 3.5),
+        ]
+    };
+    ui.painter()
+        .add(Shape::convex_polygon(chev, tc.text_muted, Stroke::NONE));
+
+    let mut text_x = rect.min.x + 22.0;
+    if accent_arrow {
+        let tri = vec![
+            Pos2::new(text_x, cy - 3.5),
+            Pos2::new(text_x + 5.5, cy),
+            Pos2::new(text_x, cy + 3.5),
+        ];
+        ui.painter()
+            .add(Shape::convex_polygon(tri, color, Stroke::NONE));
+        text_x += 10.0;
+    }
+
+    paint_clipped_text(
+        ui.painter(),
+        Pos2::new(text_x, cy),
+        (w - 190.0).max(60.0),
+        title,
+        prop(12.8),
+        color,
+        true,
+    );
+    if let Some(hint) = right_hint {
+        ui.painter().text(
+            Pos2::new(rect.max.x - 6.0, cy),
+            Align2::RIGHT_CENTER,
+            hint,
+            mono(9.5),
+            tc.text_dim,
+        );
+    }
+    resp.clicked()
+}
+
+// ── Crisp Vector Icons (avoiding missing emoji boxes in egui default fonts) ─
+
+#[derive(Clone, Copy)]
+enum VecIcon {
+    None,
+    Download,
+    Gear,
+    Pencil,
+    Check,
+    Gamepad,
+    Copy,
+    Film,
+    Drive,
+    Bolt,
+    Battery,
+    Oscilloscope,
+}
+
+fn tc_toolbar_button(
+    ui: &mut egui::Ui,
+    tc: &TricorderColors,
+    label: &str,
+    active: bool,
+    icon: VecIcon,
+) -> egui::Response {
+    let has_icon = !matches!(icon, VecIcon::None);
+    let fg = if active {
+        tc.edit_accent
+    } else {
+        tc.text_primary
+    };
+    let bg = if active {
+        with_alpha(tc.edit_accent, if tc.is_light { 42 } else { 32 })
+    } else {
+        tc.btn_bg
+    };
+    let border = if active { tc.edit_accent } else { tc.btn_border };
+
+    let galley = if !label.is_empty() {
+        Some(ui.painter().layout_no_wrap(label.to_string(), prop(11.0), fg))
+    } else {
+        None
+    };
+    let text_w = galley.as_ref().map_or(0.0, |g| g.size().x);
+    let icon_w = if has_icon { 12.0 } else { 0.0 };
+    let gap = if has_icon && !label.is_empty() { 5.0 } else { 0.0 };
+    let pad_x = 8.0;
+    let total_w = (pad_x * 2.0 + icon_w + gap + text_w).max(24.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 24.0), Sense::click());
+    let p = ui.painter();
+    let fill = if resp.hovered() {
+        with_alpha(if active { tc.edit_accent } else { tc.text_primary }, if tc.is_light { 34 } else { 26 })
+    } else {
+        bg
+    };
+    p.rect_filled(rect, Rounding::same(5.0), fill);
+    p.rect_stroke(
+        rect,
+        Rounding::same(5.0),
+        Stroke::new(1.0_f32, if resp.hovered() { if active { tc.edit_accent } else { tc.title_green } } else { border }),
+    );
+    let mut cx = rect.min.x + pad_x;
+    if has_icon {
+        let ir = Rect::from_center_size(Pos2::new(cx + 6.0, rect.center().y), Vec2::splat(11.0));
+        paint_vec_icon(p, ir, icon, if active { tc.edit_accent } else { tc.text_muted });
+        cx += icon_w + gap;
+    }
+    if let Some(g) = galley {
+        p.galley(
+            Pos2::new(cx, rect.center().y - g.size().y * 0.5),
+            g,
+            fg,
+        );
+    }
+    resp
+}
+
+fn paint_tricorder_emblem(p: &egui::Painter, rect: Rect, tc: &TricorderColors) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.48;
+    p.circle_filled(c, r, parse_hex_color("#0e1320"));
+    p.circle_stroke(c, r, Stroke::new(2.0_f32, tc.title_green));
+    p.circle_stroke(c, r - 3.2, Stroke::new(1.0_f32, with_alpha(tc.cpu_header, 140)));
+
+    // Stylized dual oscilloscope pulse inside the emblem
+    let offsets: &[(f32, f32)] = &[
+        (-0.62, 0.08),
+        (-0.38, 0.08),
+        (-0.22, -0.35),
+        (-0.04, 0.40),
+        (0.14, -0.46),
+        (0.30, 0.22),
+        (0.46, 0.02),
+        (0.62, 0.02),
+    ];
+    let pts: Vec<Pos2> = offsets
+        .iter()
+        .map(|&(ox, oy)| Pos2::new(c.x + ox * r, c.y + oy * r))
+        .collect();
+    p.add(Shape::line(pts, Stroke::new(1.9_f32, tc.cpu_header)));
+    let pts2: Vec<Pos2> = offsets
+        .iter()
+        .map(|&(ox, oy)| Pos2::new(c.x + ox * r, c.y + oy * r * 0.45 + r * 0.16))
+        .collect();
+    p.add(Shape::line(
+        pts2,
+        Stroke::new(1.2_f32, with_alpha(parse_hex_color("#ff007f"), 200)),
+    ));
+}
+
+fn paint_vec_icon(p: &egui::Painter, r: Rect, icon: VecIcon, col: Color32) {
+    let c = r.center();
+    let hw = r.width() * 0.44;
+    let hh = r.height() * 0.44;
+    let st = Stroke::new(1.35_f32, col);
+    match icon {
+        VecIcon::None => {}
+        VecIcon::Download => {
+            p.line_segment([Pos2::new(c.x, c.y - hh), Pos2::new(c.x, c.y + hh * 0.4)], st);
+            p.line_segment(
+                [Pos2::new(c.x - hw * 0.6, c.y - hh * 0.05), Pos2::new(c.x, c.y + hh * 0.48)],
+                st,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + hw * 0.6, c.y - hh * 0.05), Pos2::new(c.x, c.y + hh * 0.48)],
+                st,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - hw * 0.8, c.y + hh * 0.85), Pos2::new(c.x + hw * 0.8, c.y + hh * 0.85)],
+                st,
+            );
+        }
+        VecIcon::Gear => {
+            p.circle_stroke(c, hw * 0.62, st);
+            p.circle_filled(c, hw * 0.22, col);
+            for k in 0..6 {
+                let a = k as f32 * std::f32::consts::TAU / 6.0;
+                let a0 = Pos2::new(c.x + a.cos() * hw * 0.66, c.y + a.sin() * hw * 0.66);
+                let a1 = Pos2::new(c.x + a.cos() * hw * 1.0, c.y + a.sin() * hw * 1.0);
+                p.line_segment([a0, a1], Stroke::new(1.5_f32, col));
+            }
+        }
+        VecIcon::Pencil => {
+            p.line_segment(
+                [Pos2::new(c.x - hw * 0.75, c.y + hh * 0.75), Pos2::new(c.x + hw * 0.65, c.y - hh * 0.65)],
+                Stroke::new(1.8_f32, col),
+            );
+            p.circle_filled(Pos2::new(c.x - hw * 0.8, c.y + hh * 0.8), 1.0, col);
+        }
+        VecIcon::Check => {
+            p.line_segment(
+                [Pos2::new(c.x - hw * 0.75, c.y + hh * 0.05), Pos2::new(c.x - hw * 0.15, c.y + hh * 0.65)],
+                Stroke::new(1.7_f32, col),
+            );
+            p.line_segment(
+                [Pos2::new(c.x - hw * 0.15, c.y + hh * 0.65), Pos2::new(c.x + hw * 0.8, c.y - hh * 0.6)],
+                Stroke::new(1.7_f32, col),
+            );
+        }
+        VecIcon::Gamepad => {
+            let body = Rect::from_center_size(c, Vec2::new(r.width() * 0.88, r.height() * 0.54));
+            p.rect_stroke(body, Rounding::same(2.5), st);
+            p.line_segment(
+                [Pos2::new(c.x - hw * 0.55, c.y), Pos2::new(c.x - hw * 0.18, c.y)],
+                Stroke::new(1.2_f32, col),
+            );
+            p.line_segment(
+                [Pos2::new(c.x - hw * 0.36, c.y - hh * 0.28), Pos2::new(c.x - hw * 0.36, c.y + hh * 0.28)],
+                Stroke::new(1.2_f32, col),
+            );
+            p.circle_filled(Pos2::new(c.x + hw * 0.35, c.y - hh * 0.12), 1.0, col);
+            p.circle_filled(Pos2::new(c.x + hw * 0.52, c.y + hh * 0.12), 1.0, col);
+        }
+        VecIcon::Copy => {
+            let b1 = Rect::from_min_max(
+                Pos2::new(c.x - hw * 0.75, c.y - hh * 0.8),
+                Pos2::new(c.x + hw * 0.35, c.y + hh * 0.45),
+            );
+            let b2 = Rect::from_min_max(
+                Pos2::new(c.x - hw * 0.25, c.y - hh * 0.3),
+                Pos2::new(c.x + hw * 0.82, c.y + hh * 0.85),
+            );
+            p.rect_stroke(b1, Rounding::same(1.5), Stroke::new(1.1_f32, with_alpha(col, 170)));
+            p.rect_stroke(b2, Rounding::same(1.5), Stroke::new(1.25_f32, col));
+        }
+        VecIcon::Film => {
+            let body = Rect::from_center_size(c, Vec2::new(r.width() * 0.84, r.height() * 0.66));
+            p.rect_stroke(body, Rounding::same(1.5), st);
+            p.line_segment(
+                [Pos2::new(body.min.x + 2.5, body.min.y), Pos2::new(body.min.x + 2.5, body.max.y)],
+                Stroke::new(1.0_f32, col),
+            );
+            p.line_segment(
+                [Pos2::new(body.max.x - 2.5, body.min.y), Pos2::new(body.max.x - 2.5, body.max.y)],
+                Stroke::new(1.0_f32, col),
+            );
+        }
+        VecIcon::Drive => {
+            let body = Rect::from_center_size(c, Vec2::new(r.width() * 0.82, r.height() * 0.76));
+            p.rect_stroke(body, Rounding::same(1.5), st);
+            p.line_segment(
+                [Pos2::new(body.min.x + 1.0, body.max.y - 3.0), Pos2::new(body.max.x - 1.0, body.max.y - 3.0)],
+                Stroke::new(1.0_f32, col),
+            );
+            p.circle_filled(Pos2::new(body.max.x - 2.5, body.max.y - 1.5), 0.9, col);
+        }
+        VecIcon::Bolt => {
+            let pts = vec![
+                Pos2::new(c.x + hw * 0.2, c.y - hh),
+                Pos2::new(c.x - hw * 0.55, c.y + hh * 0.08),
+                Pos2::new(c.x + hw * 0.05, c.y + hh * 0.08),
+                Pos2::new(c.x - hw * 0.25, c.y + hh),
+            ];
+            p.add(Shape::line(pts, Stroke::new(1.7_f32, col)));
+        }
+        VecIcon::Battery => {
+            let body = Rect::from_center_size(
+                Pos2::new(c.x - 1.0, c.y),
+                Vec2::new(r.width() * 0.72, r.height() * 0.52),
+            );
+            p.rect_stroke(body, Rounding::same(1.2), Stroke::new(1.2_f32, col));
+            p.rect_filled(body.shrink(1.8), Rounding::ZERO, with_alpha(col, 190));
+            p.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(body.max.x + 0.5, c.y - 1.8),
+                    Vec2::new(1.8, 3.6),
+                ),
+                Rounding::ZERO,
+                col,
+            );
+        }
+        VecIcon::Oscilloscope => {
+            let pts = vec![
+                Pos2::new(c.x - hw, c.y + hh * 0.25),
+                Pos2::new(c.x - hw * 0.45, c.y + hh * 0.25),
+                Pos2::new(c.x - hw * 0.15, c.y - hh * 0.65),
+                Pos2::new(c.x + hw * 0.2, c.y + hh * 0.55),
+                Pos2::new(c.x + hw * 0.55, c.y - hh * 0.2),
+                Pos2::new(c.x + hw, c.y - hh * 0.2),
+            ];
+            p.add(Shape::line(pts, Stroke::new(1.5_f32, col)));
+        }
+    }
+}
