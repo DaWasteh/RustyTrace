@@ -42,7 +42,7 @@ use crate::ui::charts::{
     graph_style_picker, paint_hover_crosshair, paint_log_plot_grid, paint_plot_grid,
     paint_projected_series_styled, paint_series_styled, SeriesOpts,
 };
-use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
+use crate::ui::theme::{best_text_on, blend_over, ensure_contrast, mono, prop, with_alpha, ThemePalette};
 use chrono::Local;
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Id, LayerId, Order, Pos2, Rect, Rounding, Sense, Shape,
@@ -326,16 +326,16 @@ impl TricorderColors {
                 graph_bg: parse_hex_color("#0c0c14"),
                 graph_grid: parse_hex_color("#282834"),
                 drop_border: parse_hex_color("#2a3a2a"),
-                drop_text: parse_hex_color("#467556"),
+                drop_text: parse_hex_color("#5ec282"),
                 edit_accent: parse_hex_color("#ffdd55"),
                 title_green: parse_hex_color("#00ff88"),
-                version_green: parse_hex_color("#00aa55"),
+                version_green: parse_hex_color("#00c868"),
                 text_primary: parse_hex_color("#e6edf3"),
-                text_muted: parse_hex_color("#888888"),
-                text_dim: parse_hex_color("#555555"),
+                text_muted: parse_hex_color("#a3adb8"),
+                text_dim: parse_hex_color("#8590a0"),
                 cpu_header: parse_hex_color("#00d4ff"),
                 btn_bg: parse_hex_color("#1e1e2e"),
-                btn_border: parse_hex_color("#333344"),
+                btn_border: parse_hex_color("#38384c"),
                 crt_glow: false,
             },
             TricorderThemeMode::Light => Self {
@@ -344,23 +344,23 @@ impl TricorderColors {
                 card: parse_hex_color("#ffffff"),
                 card_eff: parse_hex_color("#f8fafc"),
                 card_ht: parse_hex_color("#f4f7fa"),
-                border: parse_hex_color("#cbd3dc"),
-                border_eff: parse_hex_color("#d5dce4"),
-                border_ht: parse_hex_color("#d5dce4"),
-                border_edit: parse_hex_color("#b4a24b"),
+                border: parse_hex_color("#bfc8d4"),
+                border_eff: parse_hex_color("#ccd4de"),
+                border_ht: parse_hex_color("#ccd4de"),
+                border_edit: parse_hex_color("#9c7b00"),
                 graph_bg: parse_hex_color("#f7f9fc"),
-                graph_grid: parse_hex_color("#d9e0e8"),
-                drop_border: parse_hex_color("#b8c5bd"),
-                drop_text: parse_hex_color("#526b5c"),
-                edit_accent: parse_hex_color("#b48a00"),
-                title_green: parse_hex_color("#008f4d"),
-                version_green: parse_hex_color("#007a3e"),
-                text_primary: parse_hex_color("#1f2933"),
-                text_muted: parse_hex_color("#52606d"),
-                text_dim: parse_hex_color("#697582"),
-                cpu_header: parse_hex_color("#007f9f"),
+                graph_grid: parse_hex_color("#d5dde6"),
+                drop_border: parse_hex_color("#9eb4a6"),
+                drop_text: parse_hex_color("#2f5d42"),
+                edit_accent: parse_hex_color("#7a5800"),
+                title_green: parse_hex_color("#006e3a"),
+                version_green: parse_hex_color("#006132"),
+                text_primary: parse_hex_color("#18202a"),
+                text_muted: parse_hex_color("#3d4854"),
+                text_dim: parse_hex_color("#4c5866"),
+                cpu_header: parse_hex_color("#00627a"),
                 btn_bg: parse_hex_color("#e3e8ee"),
-                btn_border: parse_hex_color("#bcc6d2"),
+                btn_border: parse_hex_color("#aeb9c6"),
                 crt_glow: false,
             },
             TricorderThemeMode::Auto => Self {
@@ -372,18 +372,18 @@ impl TricorderColors {
                 border: app.border,
                 border_eff: app.border,
                 border_ht: app.border,
-                border_edit: with_alpha(app.amber, 160),
+                border_edit: with_alpha(app.amber, 185),
                 graph_bg: app.chart_bg,
                 graph_grid: app.grid,
-                drop_border: with_alpha(app.green, 100),
-                drop_text: with_alpha(app.green, 175),
-                edit_accent: app.amber,
-                title_green: app.green,
-                version_green: with_alpha(app.green, 190),
+                drop_border: with_alpha(app.green, 120),
+                drop_text: ensure_contrast(app.green, app.bg, 4.6),
+                edit_accent: ensure_contrast(app.amber, app.card_alt, 4.6),
+                title_green: ensure_contrast(app.green, app.bg, 4.6),
+                version_green: ensure_contrast(app.green, app.bg, 4.6),
                 text_primary: app.text,
                 text_muted: app.text_muted,
                 text_dim: app.text_dim,
-                cpu_header: app.cyan,
+                cpu_header: ensure_contrast(app.cyan, app.bg, 4.6),
                 btn_bg: app.card_alt,
                 btn_border: app.border,
                 crt_glow: app.crt_glow,
@@ -801,6 +801,18 @@ impl TricorderViewState {
         self.poll_engine();
         let mut events = TricorderFrameEvents::default();
         let tc = TricorderColors::resolve(self.config.theme_mode(), app_palette);
+        // Scope matching egui Visuals while rendering Tricorder (including open ComboBox
+        // popups, hover tooltips, context menu & modals) so App-Dark + Tricorder-Light
+        // and App-Light + Tricorder-Dark remain 100% legible everywhere.
+        let scoped_vis = if self.config.theme_mode() != TricorderThemeMode::Auto {
+            let prev = ctx.style().visuals.clone();
+            let tv = tricorder_visuals(&tc);
+            ctx.set_visuals(tv.clone());
+            *ui.visuals_mut() = tv;
+            Some(prev)
+        } else {
+            None
+        };
 
         // Escape key cancels active drag / closes context menu
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -907,7 +919,11 @@ impl TricorderViewState {
                     .map(|t| t.display_name.as_str())
                     .unwrap_or(src_id.as_str());
                 let (accent_hex, protected) = self.effective_tile_accent(src_id);
-                let accent_col = themed_hex(&accent_hex, tc.is_light, protected);
+                let accent_col = ensure_contrast(
+                    themed_hex(&accent_hex, tc.is_light, protected),
+                    tc.card,
+                    3.0,
+                );
                 let lp = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("tc_drag_ghost")));
                 let galley = lp.layout_no_wrap(label.to_string(), prop(12.0), tc.text_primary);
                 let sz = Vec2::new((galley.size().x + 28.0).max(120.0), 34.0);
@@ -957,6 +973,10 @@ impl TricorderViewState {
         self.render_options_modal(ctx, &tc, &mut events);
         self.render_update_modal(ctx, &tc);
 
+        if let Some(prev) = scoped_vis {
+            ctx.set_visuals(prev);
+        }
+
         events
     }
 
@@ -969,7 +989,17 @@ impl TricorderViewState {
         let mut events = TricorderFrameEvents::default();
         if self.options_modal.open {
             let tc = TricorderColors::resolve(self.config.theme_mode(), app_palette);
+            let prev = if self.config.theme_mode() != TricorderThemeMode::Auto {
+                let p = ctx.style().visuals.clone();
+                ctx.set_visuals(tricorder_visuals(&tc));
+                Some(p)
+            } else {
+                None
+            };
             self.render_options_modal(ctx, &tc, &mut events);
+            if let Some(p) = prev {
+                ctx.set_visuals(p);
+            }
         }
         events
     }
@@ -1499,7 +1529,7 @@ impl TricorderViewState {
                                 if rn_resp.hovered() {
                                     parse_hex_color("#00ff88")
                                 } else {
-                                    parse_hex_color("#00aa55")
+                                    parse_hex_color("#007a3e")
                                 }
                             } else if rn_resp.hovered() {
                                 themed_hex("#2a3a2a", tc.is_light, false)
@@ -1513,9 +1543,13 @@ impl TricorderViewState {
                                     Color32::WHITE
                                 }
                             } else if rn_resp.hovered() {
-                                tc.title_green
+                                ensure_contrast(tc.title_green, rn_bg, 4.6)
                             } else {
-                                themed_hex("#336633", tc.is_light, false)
+                                ensure_contrast(
+                                    themed_hex("#336633", tc.is_light, false),
+                                    rn_bg,
+                                    4.6,
+                                )
                             };
                             ui.painter().circle_filled(rn_rect.center(), btn_sz * 0.5, rn_bg);
                             if !has_break {
@@ -1540,9 +1574,9 @@ impl TricorderViewState {
                             }
 
                             let x_bg = if x_resp.hovered() {
-                                parse_hex_color("#ff2222")
+                                parse_hex_color("#cc1414")
                             } else {
-                                parse_hex_color("#880000")
+                                parse_hex_color("#8c0d0d")
                             };
                             ui.painter().circle_filled(x_rect.center(), btn_sz * 0.5, x_bg);
                             ui.painter().text(
@@ -1656,9 +1690,21 @@ impl TricorderViewState {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
 
                 if topo.is_hybrid && !topo.p_logical.is_empty() && !topo.e_logical.is_empty() {
-                    let p_color = themed_hex("#00d4ff", tc.is_light, false);
-                    let ht_color = themed_hex("#0077aa", tc.is_light, false);
-                    let e_color = themed_hex("#ff007f", tc.is_light, false);
+                    let p_color = ensure_contrast(
+                        themed_hex("#00d4ff", tc.is_light, false),
+                        tc.bg,
+                        4.6,
+                    );
+                    let ht_color = ensure_contrast(
+                        themed_hex("#0077aa", tc.is_light, false),
+                        tc.card_ht,
+                        4.6,
+                    );
+                    let e_color = ensure_contrast(
+                        themed_hex("#ff007f", tc.is_light, false),
+                        tc.bg,
+                        4.6,
+                    );
 
                     let p_flat: Vec<usize> =
                         topo.p_logical.iter().flat_map(|g| g.iter().copied()).collect();
@@ -1670,7 +1716,12 @@ impl TricorderViewState {
                     // Performance Cores header
                     ui.horizontal(|ui| {
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                        paint_vec_icon(ui.painter(), ir, VecIcon::Bolt, parse_hex_color("#ffaa00"));
+                        let bolt_col = ensure_contrast(
+                            themed_hex("#ffaa00", tc.is_light, false),
+                            tc.bg,
+                            3.5,
+                        );
+                        paint_vec_icon(ui.painter(), ir, VecIcon::Bolt, bolt_col);
                         ui.label(
                             egui::RichText::new(format!(
                                 "Performance Cores ({} Cores / {} Threads, log. CPUs {})",
@@ -1768,15 +1819,23 @@ impl TricorderViewState {
                         hover_pos,
                     );
                 } else if topo.has_ht {
-                    let phys_col = themed_hex(
-                        if topo.is_amd { "#ff6600" } else { "#00d4ff" },
-                        tc.is_light,
-                        false,
+                    let phys_col = ensure_contrast(
+                        themed_hex(
+                            if topo.is_amd { "#ff6600" } else { "#00d4ff" },
+                            tc.is_light,
+                            false,
+                        ),
+                        tc.bg,
+                        4.6,
                     );
-                    let smt_col = themed_hex(
-                        if topo.is_amd { "#aa3300" } else { "#0077aa" },
-                        tc.is_light,
-                        false,
+                    let smt_col = ensure_contrast(
+                        themed_hex(
+                            if topo.is_amd { "#aa3300" } else { "#0077aa" },
+                            tc.is_light,
+                            false,
+                        ),
+                        tc.card_ht,
+                        4.6,
                     );
                     let brand = if topo.is_amd { "AMD Ryzen" } else { "Intel Core" };
                     let smt_lbl = if topo.is_amd { "SMT" } else { "HT" };
@@ -1860,10 +1919,14 @@ impl TricorderViewState {
                         hover_pos,
                     );
                 } else {
-                    let col = themed_hex(
-                        if topo.is_amd { "#ff6600" } else { "#00d4ff" },
-                        tc.is_light,
-                        false,
+                    let col = ensure_contrast(
+                        themed_hex(
+                            if topo.is_amd { "#ff6600" } else { "#00d4ff" },
+                            tc.is_light,
+                            false,
+                        ),
+                        tc.bg,
+                        4.6,
                     );
                     let brand = if topo.is_amd { "AMD Ryzen" } else { "Intel Core" };
                     let kind = if topo.is_amd {
@@ -1990,7 +2053,11 @@ impl TricorderViewState {
                             .button(
                                 egui::RichText::new("×  Kachel ausblenden")
                                     .font(prop(11.0))
-                                    .color(parse_hex_color("#ff6666")),
+                                    .color(ensure_contrast(
+                                        parse_hex_color("#ff6666"),
+                                        tc.btn_bg,
+                                        4.7,
+                                    )),
                             )
                             .clicked()
                         {
@@ -2205,7 +2272,11 @@ impl TricorderViewState {
                         ui.label(
                             egui::RichText::new("Format #rrggbb")
                                 .font(prop(10.0))
-                                .color(parse_hex_color("#ff5555")),
+                                .color(ensure_contrast(
+                                    parse_hex_color("#ff5555"),
+                                    tc.card,
+                                    4.8,
+                                )),
                         );
                     }
                 });
@@ -2228,7 +2299,7 @@ impl TricorderViewState {
                             Stroke::new(
                                 if sresp.hovered() { 2.0_f32 } else { 1.0_f32 },
                                 if sresp.hovered() {
-                                    Color32::WHITE
+                                    best_text_on(sc)
                                 } else {
                                     tc.border
                                 },
@@ -2243,7 +2314,7 @@ impl TricorderViewState {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "Hinweis: Eigene RGB/HEX-Farben bleiben auch im Lightmode unverändert geschützt.",
+                        "Hinweis: Eigene RGB/HEX-Farben bleiben gespeichert; Text & Linien werden bei geringem Kontrast automatisch lesbar angepasst.",
                     )
                     .font(prop(9.5))
                     .color(tc.text_dim),
@@ -2336,7 +2407,11 @@ impl TricorderViewState {
                             "Hinweis: Auf diesem System wurde aktuell kein nativer System-Tray erkannt.",
                         )
                         .font(prop(10.5))
-                        .color(themed_hex("#ffcc00", tc.is_light, false)),
+                        .color(ensure_contrast(
+                            themed_hex("#ffcc00", tc.is_light, false),
+                            tc.card,
+                            4.7,
+                        )),
                     );
                 }
 
@@ -2483,7 +2558,11 @@ impl TricorderViewState {
                     ui.label(
                         egui::RichText::new(err)
                             .font(prop(10.5))
-                            .color(parse_hex_color("#ff5566")),
+                            .color(ensure_contrast(
+                                parse_hex_color("#ff5566"),
+                                tc.card,
+                                4.8,
+                            )),
                     );
                 }
 
@@ -2624,7 +2703,7 @@ impl TricorderViewState {
                                 .color(if ok {
                                     tc.text_primary
                                 } else {
-                                    parse_hex_color("#ff6666")
+                                    ensure_contrast(parse_hex_color("#ff6666"), tc.card, 4.8)
                                 }),
                         );
                         ui.add_space(6.0);
@@ -2922,6 +3001,9 @@ fn paint_tricorder_sparkline(
     }
     let p = painter.with_clip_rect(rect);
     p.rect_filled(rect, Rounding::ZERO, tc.graph_bg);
+    // Guarantee sparklines, hover dots & tooltip borders never disappear (e.g. #ffffff on light cards).
+    let stroke_col = ensure_contrast(color, tc.graph_bg, 3.2);
+    let pill_border = ensure_contrast(color, tc.card, 3.2);
 
     let opts = SeriesOpts {
         is_light: tc.is_light,
@@ -2938,7 +3020,7 @@ fn paint_tricorder_sparkline(
         if data.len() < 2 {
             return;
         }
-        paint_series_styled(&p, rect, &data, 100.0, color, style, opts);
+        paint_series_styled(&p, rect, &data, 100.0, stroke_col, style, opts);
 
         if let Some(hp) = hover_pos {
             if rect.contains(hp) {
@@ -2964,7 +3046,7 @@ fn paint_tricorder_sparkline(
                     hp,
                     &data,
                     100.0,
-                    color,
+                    pill_border,
                     &label,
                     tc.card,
                     tc.text_primary,
@@ -2994,7 +3076,7 @@ fn paint_tricorder_sparkline(
         &p,
         rect,
         tc.graph_grid,
-        tc.text_dim,
+        tc.text_muted,
         style,
         mode,
         proj.display_span_secs,
@@ -3004,7 +3086,7 @@ fn paint_tricorder_sparkline(
         None,
         None,
     );
-    paint_projected_series_styled(&p, rect, &proj, max_v, color, style, opts);
+    paint_projected_series_styled(&p, rect, &proj, max_v, stroke_col, style, opts);
 
     if let Some(hp) = hover_pos {
         if rect.contains(hp) {
@@ -3018,7 +3100,7 @@ fn paint_tricorder_sparkline(
                     [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
                     Stroke::new(1.0_f32, with_alpha(tc.text_muted, 165)),
                 );
-                p.circle_filled(pos, 3.0, color);
+                p.circle_filled(pos, 3.0, stroke_col);
                 p.circle_stroke(pos, 4.3, Stroke::new(1.0_f32, tc.text_primary));
                 if rect.height() >= 18.0 && rect.width() >= 70.0 {
                     let t = format_age_short(pt.age_mid_secs());
@@ -3041,8 +3123,8 @@ fn paint_tricorder_sparkline(
                     let ty = (pos.y - size.y * 0.5)
                         .clamp(rect.min.y, (rect.max.y - size.y).max(rect.min.y));
                     let r = Rect::from_min_size(Pos2::new(tx.max(rect.min.x), ty), size);
-                    p.rect_filled(r, Rounding::same(3.5), with_alpha(tc.card, 238));
-                    p.rect_stroke(r, Rounding::same(3.5), Stroke::new(1.0_f32, color));
+                    p.rect_filled(r, Rounding::same(3.5), with_alpha(tc.card, 242));
+                    p.rect_stroke(r, Rounding::same(3.5), Stroke::new(1.0_f32, pill_border));
                     p.galley(r.min + pad, galley, tc.text_primary);
                 }
             }
@@ -3065,11 +3147,12 @@ fn paint_tile(
     window: TricorderTimeWindow,
     hover_pos: Option<Pos2>,
 ) {
-    let accent_col = themed_hex(accent_hex, tc.is_light, is_custom);
+    let accent_raw = themed_hex(accent_hex, tc.is_light, is_custom);
+    let accent_col = ensure_contrast(accent_raw, tc.card, 4.6);
     let top_bar_col = if edit_mode {
         tc.edit_accent
     } else {
-        accent_col
+        ensure_contrast(accent_raw, tc.card, 2.6)
     };
     let border_col = if edit_mode { tc.border_edit } else { tc.border };
     let card_bg = if is_drag_src {
@@ -3217,16 +3300,24 @@ fn paint_tile(
             hist_cmp,
             ..
         } => {
-            let c0 = if is_custom {
-                accent_col
-            } else {
-                themed_hex(palette[0], tc.is_light, false)
-            };
-            let c1 = if is_custom {
-                accent_col
-            } else {
-                themed_hex(palette[1], tc.is_light, false)
-            };
+            let c0 = ensure_contrast(
+                if is_custom {
+                    accent_raw
+                } else {
+                    themed_hex(palette[0], tc.is_light, false)
+                },
+                tc.card,
+                4.6,
+            );
+            let c1 = ensure_contrast(
+                if is_custom {
+                    accent_raw
+                } else {
+                    themed_hex(palette[1], tc.is_light, false)
+                },
+                tc.card,
+                4.6,
+            );
             let icon_r = Rect::from_center_size(Pos2::new(hdr_left + 6.0, hdr_cy), Vec2::splat(12.0));
             paint_vec_icon(&painter, icon_r, VecIcon::Gamepad, c0);
             paint_clipped_text(
@@ -3258,16 +3349,24 @@ fn paint_tile(
             hist_c0,
             hist_c1,
         } => {
-            let c0 = if is_custom {
-                accent_col
-            } else {
-                themed_hex(palette[1], tc.is_light, false)
-            };
-            let c1 = if is_custom {
-                accent_col
-            } else {
-                themed_hex(palette[2], tc.is_light, false)
-            };
+            let c0 = ensure_contrast(
+                if is_custom {
+                    accent_raw
+                } else {
+                    themed_hex(palette[1], tc.is_light, false)
+                },
+                tc.card,
+                4.6,
+            );
+            let c1 = ensure_contrast(
+                if is_custom {
+                    accent_raw
+                } else {
+                    themed_hex(palette[2], tc.is_light, false)
+                },
+                tc.card,
+                4.6,
+            );
             let icon_r = Rect::from_center_size(Pos2::new(hdr_left + 6.0, hdr_cy), Vec2::splat(12.0));
             paint_vec_icon(&painter, icon_r, VecIcon::Copy, c0);
             paint_clipped_text(
@@ -3298,11 +3397,15 @@ fn paint_tile(
             palette,
             hist_codec,
         } => {
-            let c = if is_custom {
-                accent_col
-            } else {
-                themed_hex(palette[3], tc.is_light, false)
-            };
+            let c = ensure_contrast(
+                if is_custom {
+                    accent_raw
+                } else {
+                    themed_hex(palette[3], tc.is_light, false)
+                },
+                tc.card,
+                4.6,
+            );
             let icon_r = Rect::from_center_size(Pos2::new(hdr_left + 6.0, hdr_cy), Vec2::splat(12.0));
             paint_vec_icon(&painter, icon_r, VecIcon::Film, c);
             paint_clipped_text(
@@ -3338,16 +3441,24 @@ fn paint_tile(
             hist_r,
             hist_w,
         } => {
-            let r_col = if is_custom {
-                accent_col
-            } else {
-                themed_hex(DRIVE_R_COLOR, tc.is_light, false)
-            };
-            let w_col = if is_custom {
-                accent_col
-            } else {
-                themed_hex(DRIVE_W_COLOR, tc.is_light, false)
-            };
+            let r_col = ensure_contrast(
+                if is_custom {
+                    accent_raw
+                } else {
+                    themed_hex(DRIVE_R_COLOR, tc.is_light, false)
+                },
+                tc.card,
+                4.6,
+            );
+            let w_col = ensure_contrast(
+                if is_custom {
+                    accent_raw
+                } else {
+                    themed_hex(DRIVE_W_COLOR, tc.is_light, false)
+                },
+                tc.card,
+                4.6,
+            );
             let peak_txt = format!("↑{}", fmt_mbps(*peak_mbps));
             let peak_g = painter.layout_no_wrap(peak_txt, mono(9.8), tc.text_dim);
             let icon_r = Rect::from_center_size(Pos2::new(hdr_left + 6.0, hdr_cy), Vec2::splat(12.0));
@@ -3773,6 +3884,13 @@ fn paint_core_cell(
     window: TricorderTimeWindow,
     hover_pos: Option<Pos2>,
 ) {
+    let cell_bg = match cell.variant {
+        CoreVariant::Efficiency => tc.card_eff,
+        CoreVariant::Ht => tc.card_ht,
+        CoreVariant::Standard => tc.card,
+    };
+    let cell_text_col = ensure_contrast(cell.color, cell_bg, 4.6);
+    let cell_bar_col = ensure_contrast(cell.color, cell_bg, 3.0);
     match cell.variant {
         CoreVariant::Efficiency => {
             painter.rect_filled(rect, Rounding::same(3.0), tc.card_eff);
@@ -3781,7 +3899,7 @@ fn paint_core_cell(
                 rect.min,
                 Pos2::new(rect.min.x + 3.0, rect.max.y),
             );
-            painter.rect_filled(left_bar, Rounding::same(2.0), cell.color);
+            painter.rect_filled(left_bar, Rounding::same(2.0), cell_bar_col);
         }
         CoreVariant::Ht => {
             painter.rect_filled(rect, Rounding::same(5.0), tc.card_ht);
@@ -3790,7 +3908,7 @@ fn paint_core_cell(
                 Pos2::new(rect.min.x + 1.0, rect.min.y),
                 Pos2::new(rect.max.x - 1.0, rect.min.y + 2.0),
             );
-            painter.rect_filled(top_bar, Rounding::same(2.0), cell.color);
+            painter.rect_filled(top_bar, Rounding::same(2.0), cell_bar_col);
         }
         CoreVariant::Standard => {
             painter.rect_filled(rect, Rounding::same(5.0), tc.card);
@@ -3799,7 +3917,7 @@ fn paint_core_cell(
                 Pos2::new(rect.min.x + 1.0, rect.min.y),
                 Pos2::new(rect.max.x - 1.0, rect.min.y + 3.0),
             );
-            painter.rect_filled(top_bar, Rounding::same(2.0), cell.color);
+            painter.rect_filled(top_bar, Rounding::same(2.0), cell_bar_col);
         }
     }
 
@@ -3831,7 +3949,7 @@ fn paint_core_cell(
             max_tw,
             &label,
             prop(fs),
-            cell.color,
+            cell_text_col,
             true,
         );
     }
@@ -3951,6 +4069,82 @@ enum VecIcon {
     Oscilloscope,
 }
 
+fn tricorder_visuals(tc: &TricorderColors) -> egui::Visuals {
+    let mut visuals = if tc.is_light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    let hover_bg = if tc.is_light {
+        parse_hex_color("#d5dde6")
+    } else {
+        parse_hex_color("#2a2a3e")
+    };
+    let sel_bg = if tc.is_light {
+        parse_hex_color("#d6ebff")
+    } else {
+        parse_hex_color("#1b3554")
+    };
+    let extreme = if tc.is_light {
+        parse_hex_color("#e4eaf1")
+    } else {
+        parse_hex_color("#08080e")
+    };
+    visuals.panel_fill = tc.bg;
+    visuals.faint_bg_color = tc.graph_bg;
+    visuals.extreme_bg_color = extreme;
+    visuals.window_fill = tc.card;
+    visuals.window_stroke = Stroke::new(1.0_f32, tc.border);
+    visuals.override_text_color = Some(tc.text_primary);
+
+    visuals.widgets.noninteractive.bg_fill = tc.card;
+    visuals.widgets.noninteractive.weak_bg_fill = if tc.is_light {
+        Color32::from_rgb(138, 150, 168)
+    } else {
+        tc.btn_bg
+    };
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tc.text_muted);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, tc.border);
+    visuals.widgets.noninteractive.rounding = Rounding::same(5.0);
+
+    visuals.widgets.inactive.bg_fill = tc.btn_bg;
+    visuals.widgets.inactive.weak_bg_fill = tc.btn_bg;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, tc.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, tc.btn_border);
+    visuals.widgets.inactive.rounding = Rounding::same(5.0);
+
+    visuals.widgets.hovered.bg_fill = hover_bg;
+    visuals.widgets.hovered.weak_bg_fill = hover_bg;
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, tc.text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, tc.title_green);
+    visuals.widgets.hovered.rounding = Rounding::same(5.0);
+
+    visuals.widgets.active.bg_fill = sel_bg;
+    visuals.widgets.active.weak_bg_fill = sel_bg;
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, tc.text_primary);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, tc.title_green);
+    visuals.widgets.active.rounding = Rounding::same(5.0);
+
+    visuals.widgets.open.bg_fill = tc.btn_bg;
+    visuals.widgets.open.weak_bg_fill = hover_bg;
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, tc.text_primary);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, tc.title_green);
+    visuals.widgets.open.rounding = Rounding::same(5.0);
+
+    visuals.selection.bg_fill = sel_bg;
+    visuals.selection.stroke = Stroke::new(1.0_f32, tc.text_primary);
+    visuals.hyperlink_color = tc.cpu_header;
+    visuals.window_rounding = Rounding::same(9.0);
+    visuals.menu_rounding = Rounding::same(6.0);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 4.0),
+        blur: 14.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(if tc.is_light { 36 } else { 135 }),
+    };
+    visuals
+}
+
 fn tc_toolbar_button(
     ui: &mut egui::Ui,
     tc: &TricorderColors,
@@ -3959,15 +4153,15 @@ fn tc_toolbar_button(
     icon: VecIcon,
 ) -> egui::Response {
     let has_icon = !matches!(icon, VecIcon::None);
-    let fg = if active {
-        tc.edit_accent
-    } else {
-        tc.text_primary
-    };
     let bg = if active {
-        with_alpha(tc.edit_accent, if tc.is_light { 42 } else { 32 })
+        with_alpha(tc.edit_accent, if tc.is_light { 38 } else { 36 })
     } else {
         tc.btn_bg
+    };
+    let fg = if active && !tc.is_light {
+        ensure_contrast(tc.edit_accent, blend_over(bg, tc.bg), 4.7)
+    } else {
+        tc.text_primary
     };
     let border = if active { tc.edit_accent } else { tc.btn_border };
 
@@ -3984,20 +4178,36 @@ fn tc_toolbar_button(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 24.0), Sense::click());
     let p = ui.painter();
     let fill = if resp.hovered() {
-        with_alpha(if active { tc.edit_accent } else { tc.text_primary }, if tc.is_light { 34 } else { 26 })
+        with_alpha(
+            if active { tc.edit_accent } else { tc.text_primary },
+            if tc.is_light { 38 } else { 30 },
+        )
     } else {
         bg
     };
+    let actual_bg = blend_over(fill, tc.bg);
     p.rect_filled(rect, Rounding::same(5.0), fill);
     p.rect_stroke(
         rect,
         Rounding::same(5.0),
-        Stroke::new(1.0_f32, if resp.hovered() { if active { tc.edit_accent } else { tc.title_green } } else { border }),
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                if active { tc.edit_accent } else { tc.title_green }
+            } else {
+                border
+            },
+        ),
     );
     let mut cx = rect.min.x + pad_x;
     if has_icon {
         let ir = Rect::from_center_size(Pos2::new(cx + 6.0, rect.center().y), Vec2::splat(11.0));
-        paint_vec_icon(p, ir, icon, if active { tc.edit_accent } else { tc.text_muted });
+        let icon_col = if active {
+            ensure_contrast(tc.edit_accent, actual_bg, 4.6)
+        } else {
+            ensure_contrast(tc.text_muted, actual_bg, 4.5)
+        };
+        paint_vec_icon(p, ir, icon, icon_col);
         cx += icon_w + gap;
     }
     if let Some(g) = galley {

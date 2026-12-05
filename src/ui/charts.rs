@@ -7,7 +7,7 @@ use crate::telemetry::history::{
     LogSeriesSnapshot, PlotPoint, ProjectedSeries,
 };
 use crate::types::{GraphStyle, TimeAxisMode};
-use crate::ui::theme::{mono, prop, with_alpha, ThemePalette};
+use crate::ui::theme::{best_text_on, blend_over, ensure_contrast, mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
 
 // ── Human Formatters ────────────────────────────────────────────────────────
@@ -101,16 +101,23 @@ pub fn format_time_hms(epoch_ms: u64) -> String {
 
 pub fn badge_pill(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
     let font = mono(10.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, color);
+    let is_dark = ui.visuals().dark_mode;
+    let fill_a = if is_dark { 36 } else { 22 };
+    let surface = ui.visuals().widgets.noninteractive.bg_fill;
+    let pill_bg = blend_over(with_alpha(color, fill_a), surface);
+    let fg = ensure_contrast(color, pill_bg, 4.6);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
     let pad = Vec2::new(6.0, 2.5);
     let size = galley.size() + pad * 2.0;
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, Rounding::same(4.0), with_alpha(color, 34));
-    p.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, with_alpha(color, 110)));
-    p.galley(rect.min + pad, galley, color);
+    p.rect_filled(rect, Rounding::same(4.0), with_alpha(color, fill_a));
+    p.rect_stroke(
+        rect,
+        Rounding::same(4.0),
+        Stroke::new(1.0_f32, with_alpha(fg, if is_dark { 115 } else { 135 })),
+    );
+    p.galley(rect.min + pad, galley, fg);
     resp
 }
 
@@ -377,17 +384,17 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 fn thermal_color(norm: f32, accent: Color32, is_light: bool) -> Color32 {
     let n = norm.clamp(0.0, 1.0);
     let cool = if is_light {
-        Color32::from_rgb(42, 130, 178)
+        Color32::from_rgb(16, 108, 152)
     } else {
         Color32::from_rgb(20, 120, 170)
     };
     let amber = if is_light {
-        Color32::from_rgb(212, 130, 12)
+        Color32::from_rgb(168, 96, 0)
     } else {
         Color32::from_rgb(255, 190, 56)
     };
     let hot = if is_light {
-        Color32::from_rgb(210, 38, 56)
+        Color32::from_rgb(186, 28, 44)
     } else {
         Color32::from_rgb(255, 68, 92)
     };
@@ -602,9 +609,17 @@ pub fn paint_series_styled(
                         let sc = if is_multi {
                             color
                         } else if seg_frac > 0.84 {
-                            Color32::from_rgb(255, 78, 92)
+                            if opts.is_light {
+                                Color32::from_rgb(186, 28, 44)
+                            } else {
+                                Color32::from_rgb(255, 78, 92)
+                            }
                         } else if seg_frac > 0.64 {
-                            Color32::from_rgb(255, 192, 64)
+                            if opts.is_light {
+                                Color32::from_rgb(168, 96, 0)
+                            } else {
+                                Color32::from_rgb(255, 192, 64)
+                            }
                         } else {
                             color
                         };
@@ -1329,15 +1344,22 @@ pub fn core_tile_styled(
         CoreKind::Efficiency => p.e_core,
         CoreKind::Standard => p.accent,
     };
-    let fill_color = if pct >= 88.0 {
-        with_alpha(p.red, 36)
+    let tint = if pct >= 88.0 {
+        Some(with_alpha(p.red, if p.is_light { 24 } else { 36 }))
     } else if pct >= 60.0 {
-        with_alpha(p.amber, 24)
+        Some(with_alpha(p.amber, if p.is_light { 18 } else { 24 }))
+    } else {
+        None
+    };
+
+    painter.rect_filled(rect, Rounding::same(5.0), p.chart_bg);
+    let tile_bg = if let Some(t) = tint {
+        painter.rect_filled(rect, Rounding::same(5.0), t);
+        blend_over(t, p.chart_bg)
     } else {
         p.chart_bg
     };
-
-    painter.rect_filled(rect, Rounding::same(5.0), fill_color);
+    let label_col = ensure_contrast(color, tile_bg, 4.6);
     painter.rect_stroke(
         rect,
         Rounding::same(5.0),
@@ -1364,7 +1386,7 @@ pub fn core_tile_styled(
         Align2::LEFT_TOP,
         format!("{}{core_idx}", kind.short_label()),
         mono(9.5),
-        color,
+        label_col,
     );
     painter.text(
         Pos2::new(rect.max.x - 6.0, rect.min.y + 4.0),
@@ -1396,30 +1418,46 @@ pub fn segmented_bar(
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(4.0), p.extreme_bg);
     let fw = (rect.width() * fraction.clamp(0.0, 1.0)).max(0.0);
-    if fw > 0.5 {
-        let frect = Rect::from_min_size(rect.min, Vec2::new(fw, rect.height()));
-        painter.rect_filled(frect, Rounding::same(4.0), fill_color);
-    }
+    let frect = if fw > 0.5 {
+        let r = Rect::from_min_size(rect.min, Vec2::new(fw, rect.height()));
+        painter.rect_filled(r, Rounding::same(4.0), fill_color);
+        Some(r)
+    } else {
+        None
+    };
     painter.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, p.border));
 
     if height >= 12.0 {
-        if !left_text.is_empty() {
-            painter.text(
-                Pos2::new(rect.min.x + 7.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                left_text,
-                mono(9.5),
-                p.text,
-            );
-        }
-        if !right_text.is_empty() {
-            painter.text(
-                Pos2::new(rect.max.x - 7.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                right_text,
-                mono(9.5),
-                p.text,
-            );
+        let draw_labels = |pt: &egui::Painter, col: Color32| {
+            if !left_text.is_empty() {
+                pt.text(
+                    Pos2::new(rect.min.x + 7.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    left_text,
+                    mono(9.5),
+                    col,
+                );
+            }
+            if !right_text.is_empty() {
+                pt.text(
+                    Pos2::new(rect.max.x - 7.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    right_text,
+                    mono(9.5),
+                    col,
+                );
+            }
+        };
+        if let Some(fr) = frect {
+            // Dual-pass clipped ink so text remains >= 4.5:1 across both empty & filled halves.
+            let empty_r = Rect::from_min_max(Pos2::new(fr.max.x, rect.min.y), rect.max);
+            if empty_r.width() > 0.5 {
+                draw_labels(&painter.with_clip_rect(empty_r), p.text);
+            }
+            let filled_bg = blend_over(fill_color, p.extreme_bg);
+            draw_labels(&painter.with_clip_rect(fr), best_text_on(filled_bg));
+        } else {
+            draw_labels(painter, p.text);
         }
     }
 }
@@ -1438,14 +1476,15 @@ pub fn heat_bar_cell(
     let f = fraction.clamp(0.0, 1.0);
     if f > 0.005 {
         let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height()));
-        painter.rect_filled(bar, Rounding::same(3.0), with_alpha(color, 52));
+        let alpha = if p.is_light { 36 } else { 52 };
+        painter.rect_filled(bar, Rounding::same(3.0), with_alpha(color, alpha));
     }
     painter.text(
         Pos2::new(rect.max.x - 4.0, rect.center().y),
         Align2::RIGHT_CENTER,
         label,
         mono(11.0),
-        if f > 0.65 { color } else { p.text },
+        p.text,
     );
 }
 
@@ -1521,19 +1560,21 @@ pub fn draw_disk_treemap(
         if r.width() > 68.0 && r.height() > 30.0 {
             let max_chars = ((r.width() - 10.0) / 6.8) as usize;
             let disp: String = item.name.chars().take(max_chars.max(4)).collect();
+            let tile_bg = blend_over(with_alpha(col, alpha), p.chart_bg);
+            let ink = best_text_on(tile_bg);
             painter.text(
                 Pos2::new(r.min.x + 6.0, r.min.y + 5.0),
                 Align2::LEFT_TOP,
                 disp,
                 prop(10.5),
-                if p.is_light { p.text } else { Color32::WHITE },
+                ink,
             );
             painter.text(
                 Pos2::new(r.min.x + 6.0, r.min.y + 18.0),
                 Align2::LEFT_TOP,
                 format_bytes(item.size_bytes),
                 mono(9.5),
-                if p.is_light { p.text } else { Color32::from_white_alpha(220) },
+                ink,
             );
         }
         if resp.clicked() && item.is_dir {
@@ -1967,7 +2008,7 @@ pub fn paint_log_plot_grid(
                         Align2::LEFT_TOP,
                         fmt(val),
                         mono(8.2),
-                        with_alpha(label_color, 185),
+                        label_color,
                     );
                 }
             }
@@ -2164,7 +2205,7 @@ pub fn paint_projected_series_styled(
             cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width + 3.2, with_alpha(color, 68))));
             cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width + 0.5, color)));
             let core = if opts.is_light {
-                lerp_color(color, Color32::WHITE, 0.35)
+                lerp_color(color, Color32::from_rgb(16, 22, 34), 0.25)
             } else {
                 lerp_color(color, Color32::WHITE, 0.72)
             };
@@ -2216,8 +2257,8 @@ pub fn paint_projected_series_styled(
             let seg_pitch = if plot.height() >= 90.0 { 6.0 } else if plot.height() >= 36.0 { 4.2 } else { 3.0 };
             let rows = (plot.height() / seg_pitch).floor().clamp(3.0, 32.0) as usize;
             let seg_h = (plot.height() / rows as f32 - 1.2).max(1.2);
-            let amber = if opts.is_light { Color32::from_rgb(205, 130, 10) } else { Color32::from_rgb(255, 195, 45) };
-            let red = if opts.is_light { Color32::from_rgb(205, 40, 56) } else { Color32::from_rgb(255, 68, 88) };
+            let amber = if opts.is_light { Color32::from_rgb(168, 96, 0) } else { Color32::from_rgb(255, 195, 45) };
+            let red = if opts.is_light { Color32::from_rgb(186, 28, 44) } else { Color32::from_rgb(255, 68, 88) };
             for (i, opt_v) in vals.into_iter().enumerate() {
                 let Some(v) = opt_v else { continue };
                 let norm = (v / max_v).clamp(0.0, 1.0);
@@ -2999,15 +3040,22 @@ pub fn core_tile_log(
         CoreKind::Efficiency => p.e_core,
         CoreKind::Standard => p.accent,
     };
-    let fill_color = if pct >= 88.0 {
-        with_alpha(p.red, 36)
+    let tint = if pct >= 88.0 {
+        Some(with_alpha(p.red, if p.is_light { 24 } else { 36 }))
     } else if pct >= 60.0 {
-        with_alpha(p.amber, 24)
+        Some(with_alpha(p.amber, if p.is_light { 18 } else { 24 }))
+    } else {
+        None
+    };
+
+    painter.rect_filled(rect, Rounding::same(5.0), p.chart_bg);
+    let tile_bg = if let Some(t) = tint {
+        painter.rect_filled(rect, Rounding::same(5.0), t);
+        blend_over(t, p.chart_bg)
     } else {
         p.chart_bg
     };
-
-    painter.rect_filled(rect, Rounding::same(5.0), fill_color);
+    let label_col = ensure_contrast(color, tile_bg, 4.6);
     painter.rect_stroke(
         rect,
         Rounding::same(5.0),
@@ -3038,7 +3086,7 @@ pub fn core_tile_log(
         Align2::LEFT_TOP,
         format!("{}{core_idx}", kind.short_label()),
         mono(9.5),
-        color,
+        label_col,
     );
     if width >= 112.0 && freq_mhz > 0 {
         painter.text(
@@ -3046,7 +3094,7 @@ pub fn core_tile_log(
             Align2::CENTER_TOP,
             format!("{:.1}G", freq_mhz as f32 / 1000.0),
             mono(8.2),
-            p.text_dim,
+            p.text_muted,
         );
     }
     painter.text(

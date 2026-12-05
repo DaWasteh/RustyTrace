@@ -1211,7 +1211,7 @@ impl eframe::App for RustyTraceApp {
                                 egui::Button::new(
                                     egui::RichText::new("Elevate (Admin)")
                                         .size(10.5)
-                                        .color(Color32::BLACK)
+                                        .color(crate::ui::theme::best_text_on(p.amber))
                                         .strong(),
                                 )
                                 .fill(p.amber),
@@ -1933,7 +1933,7 @@ fn sidebar_item(
         egui::Align2::LEFT_CENTER,
         view.glyph(),
         mono(11.0),
-        if active { p.accent } else { p.text_dim },
+        if active { p.accent } else { p.text_muted },
     );
     painter.text(
         egui::pos2(rect.min.x + 28.0, rect.center().y),
@@ -1944,15 +1944,34 @@ fn sidebar_item(
     );
 
     if let Some((txt, col)) = badge {
-        let g = painter.layout_no_wrap(txt, mono(9.0), col);
+        let item_bg = if active {
+            p.row_selected
+        } else if resp.hovered() {
+            p.card_hover
+        } else {
+            p.sidebar
+        };
+        let fill_a = if p.is_light { 24 } else { 36 };
+        let badge_bg = crate::ui::theme::blend_over(with_alpha(col, fill_a), item_bg);
+        let badge_fg = crate::ui::theme::ensure_contrast(col, badge_bg, 4.7);
+        let g = painter.layout_no_wrap(txt, mono(9.0), badge_fg);
         let bw = g.size().x + 8.0;
         let bh = 15.0;
         let br = egui::Rect::from_center_size(
             egui::pos2(rect.max.x - bw * 0.5 - 6.0, rect.center().y),
             Vec2::new(bw, bh),
         );
-        painter.rect_filled(br, Rounding::same(3.5), with_alpha(col, 32));
-        painter.galley(br.min + Vec2::new(4.0, (bh - g.size().y) * 0.5), g, col);
+        painter.rect_filled(br, Rounding::same(3.5), with_alpha(col, fill_a));
+        painter.rect_stroke(
+            br,
+            Rounding::same(3.5),
+            Stroke::new(0.8_f32, with_alpha(badge_fg, 95)),
+        );
+        painter.galley(
+            br.min + Vec2::new(4.0, (bh - g.size().y) * 0.5),
+            g,
+            badge_fg,
+        );
     }
 
     resp.clicked()

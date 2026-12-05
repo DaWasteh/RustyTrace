@@ -9,7 +9,7 @@ use crate::ui::charts::{
 };
 use crate::ui::theme::{mono, with_alpha, ThemePalette};
 use crate::ui::traffic_graph::{quick_block_row, OpenRuleRequest};
-use eframe::egui::{self, Color32, Rounding, Stroke, Vec2};
+use eframe::egui::{self, Rounding, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,9 +298,9 @@ fn render_flat_or_tree(
                         let (depth, pr) = rows[i];
                         let is_sel = state.selected == Some(pr.identity);
                         let bg = if pr.is_self && !is_sel {
-                            with_alpha(p.cyan, 20)
+                            with_alpha(p.cyan, if p.is_light { 14 } else { 20 })
                         } else if pr.has_block_rule && !is_sel {
-                            with_alpha(p.red, 18)
+                            with_alpha(p.red, if p.is_light { 12 } else { 18 })
                         } else {
                             p.row_bg(is_sel, false, i % 2 == 1)
                         };
@@ -738,7 +738,8 @@ fn render_inspector(
                                     egui::Button::new(
                                         egui::RichText::new("Confirm Kill")
                                             .size(10.5)
-                                            .color(Color32::WHITE),
+                                            .color(crate::ui::theme::best_text_on(p.red))
+                                            .strong(),
                                     )
                                     .fill(p.red),
                                 )
@@ -770,7 +771,8 @@ fn render_inspector(
                                     egui::Button::new(
                                         egui::RichText::new("Confirm Tree")
                                             .size(10.5)
-                                            .color(Color32::WHITE),
+                                            .color(crate::ui::theme::best_text_on(p.red))
+                                            .strong(),
                                     )
                                     .fill(p.red),
                                 )
@@ -1117,10 +1119,14 @@ fn draw_affinity_modal(
                             .get(c)
                             .copied()
                             .unwrap_or(CoreKind::Standard);
-                        let col = match kind {
-                            CoreKind::Performance => p.p_core,
-                            CoreKind::Efficiency => p.e_core,
-                            CoreKind::Standard => p.text,
+                        let col = if !allowed {
+                            p.text_muted
+                        } else {
+                            match kind {
+                                CoreKind::Performance => p.p_core,
+                                CoreKind::Efficiency => p.e_core,
+                                CoreKind::Standard => p.text,
+                            }
                         };
                         let lbl = egui::RichText::new(format!("{}{c}", kind.short_label()))
                             .font(mono(10.0))

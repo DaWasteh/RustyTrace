@@ -164,7 +164,7 @@ pub fn render(
     if let Some(tf) = loaded_trace {
         ui.add_space(4.0);
         egui::Frame::none()
-            .fill(with_alpha(p.amber, 28))
+            .fill(with_alpha(p.amber, if p.is_light { 20 } else { 28 }))
             .stroke(Stroke::new(1.0_f32, p.amber))
             .rounding(5.0)
             .inner_margin(6.0)
@@ -175,7 +175,7 @@ pub fn render(
                         tf.metadata.flow_count, tf.metadata.hostname, tf.metadata.created_at
                     ))
                     .size(11.0)
-                    .color(p.amber),
+                    .color(p.text),
                 );
             });
     }
@@ -396,7 +396,14 @@ fn render_flat_table(
                         let is_sel = state.selected_key.as_deref() == Some(c.key.as_str());
                         let is_blocked = c.matched_rule_action == Some(RuleAction::Block);
                         let bg = if is_blocked {
-                            with_alpha(p.red, if is_sel { 52 } else { 24 })
+                            let a = if p.is_light {
+                                if is_sel { 32 } else { 14 }
+                            } else if is_sel {
+                                46
+                            } else {
+                                22
+                            };
+                            with_alpha(p.red, a)
                         } else {
                             p.row_bg(is_sel, false, idx % 2 == 1)
                         };
@@ -612,14 +619,20 @@ fn render_flat_table(
                                                 }
                                             }
                                         } else {
+                                            let blk_fill = if p.is_light {
+                                                p.red
+                                            } else {
+                                                Color32::from_rgb(184, 34, 48)
+                                            };
                                             if ui
                                                 .add(
                                                     egui::Button::new(
                                                         egui::RichText::new("Block")
                                                             .size(9.5)
-                                                            .color(Color32::WHITE),
+                                                            .color(Color32::WHITE)
+                                                            .strong(),
                                                     )
-                                                    .fill(with_alpha(p.red, 205))
+                                                    .fill(blk_fill)
                                                     .min_size(Vec2::new(40.0, 19.0)),
                                                 )
                                                 .on_hover_text(format!(
@@ -642,11 +655,15 @@ fn render_flat_table(
                                                     kill_existing,
                                                 });
                                             }
-                                            ui.menu_button(
-                                                egui::RichText::new("Temp v")
-                                                    .size(9.5)
-                                                    .color(p.amber),
-                                                |ui| {
+                                            ui.scope(|ui| {
+                                                ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                                                    p.card;
+                                                ui.visuals_mut().button_frame = true;
+                                                ui.menu_button(
+                                                    egui::RichText::new("Temp v")
+                                                        .size(9.5)
+                                                        .color(p.amber),
+                                                    |ui| {
                                                     ui.label(
                                                         egui::RichText::new(format!(
                                                             "{} → {}",
@@ -693,7 +710,8 @@ fn render_flat_table(
                                                         ui.close_menu();
                                                     }
                                                 },
-                                            );
+                                                );
+                                            });
                                         }
                                         if c.protocol == ProtocolType::Tcp
                                             && c.state == SocketState::Established

@@ -1218,23 +1218,36 @@ pub fn quick_block_row(
             });
         };
 
+        let perm_fill = if p.is_light {
+            p.red
+        } else {
+            Color32::from_rgb(184, 34, 48)
+        };
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Perm").size(10.0).color(Color32::WHITE))
-                    .fill(with_alpha(p.red, 210))
-                    .min_size(Vec2::new(38.0, 20.0)),
+                egui::Button::new(
+                    egui::RichText::new("Perm")
+                        .size(10.0)
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .fill(perm_fill)
+                .min_size(Vec2::new(38.0, 20.0)),
             )
             .on_hover_text("Block permanently (survives reboot via WFP / saved config)")
             .clicked()
         {
             mk_and_send(None);
         }
+        let tmp_a = if p.is_light { 22 } else { 28 };
+        let tmp_bg = crate::ui::theme::blend_over(with_alpha(p.amber, tmp_a), p.card_alt);
+        let tmp_fg = crate::ui::theme::ensure_contrast(p.amber, tmp_bg, 4.8);
         for (lbl, secs) in [("5m", 300u64), ("15m", 900), ("1h", 3600)] {
             if ui
                 .add(
-                    egui::Button::new(egui::RichText::new(lbl).size(10.0).color(p.amber))
-                        .fill(with_alpha(p.amber, 28))
-                        .stroke(Stroke::new(1.0_f32, with_alpha(p.amber, 110)))
+                    egui::Button::new(egui::RichText::new(lbl).size(10.0).color(tmp_fg))
+                        .fill(with_alpha(p.amber, tmp_a))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(tmp_fg, 130)))
                         .min_size(Vec2::new(28.0, 20.0)),
                 )
                 .on_hover_text(format!("Temporarily block for {lbl} (auto-unblocks)"))

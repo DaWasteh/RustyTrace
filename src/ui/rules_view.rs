@@ -231,7 +231,8 @@ pub fn render(
                         .add(
                             egui::Button::new(
                                 egui::RichText::new("Confirm Purge All")
-                                    .color(Color32::WHITE),
+                                    .color(crate::ui::theme::best_text_on(p.red))
+                                    .strong(),
                             )
                             .fill(p.red),
                         )
@@ -773,12 +774,12 @@ pub fn draw_modal(
             if let Some(ref err) = m.validation_error {
                 ui.add_space(4.0);
                 egui::Frame::none()
-                    .fill(with_alpha(p.red, 30))
+                    .fill(with_alpha(p.red, if p.is_light { 18 } else { 30 }))
                     .stroke(Stroke::new(1.0_f32, p.red))
                     .rounding(Rounding::same(4.0))
                     .inner_margin(6.0)
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(err).color(p.red).size(11.0));
+                        ui.label(egui::RichText::new(err).color(p.text).size(11.0));
                     });
             }
 
@@ -802,7 +803,7 @@ pub fn draw_modal(
                                 } else {
                                     "Apply Rule"
                                 })
-                                .color(Color32::WHITE)
+                                .color(crate::ui::theme::best_text_on(save_col))
                                 .strong(),
                             )
                             .fill(save_col),
