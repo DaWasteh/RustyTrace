@@ -1418,6 +1418,8 @@ impl eframe::App for RustyTraceApp {
                         &mut self.perf_state,
                         &mut self.config.performance_graph_style,
                         &mut self.config.time_axis_mode,
+                        &mut self.config.show_kernel_times,
+                        false,
                     );
                     if res.graph_style_changed {
                         let _ = self.config.save();

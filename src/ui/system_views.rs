@@ -835,13 +835,27 @@ pub fn render_hardware_and_benchmarks(
                         p,
                         "Core Topology",
                         &format!(
-                            "{} physical / {} logical (P: {}, E: {})",
+                            "{} socket(s) · {} physical / {} logical (P: {}, E: {})",
+                            hw.cpu_sockets.max(1),
                             hw.cpu_physical_cores,
                             hw.cpu_logical_cores,
                             hw.p_core_count,
                             hw.e_core_count
                         ),
                     );
+                    if hw.l1_cache_bytes + hw.l2_cache_bytes + hw.l3_cache_bytes > 0 {
+                        kv(
+                            ui,
+                            p,
+                            "CPU Cache",
+                            &format!(
+                                "L1 {} · L2 {} · L3 {}",
+                                format_bytes(hw.l1_cache_bytes),
+                                format_bytes(hw.l2_cache_bytes),
+                                format_bytes(hw.l3_cache_bytes)
+                            ),
+                        );
+                    }
                     kv(
                         ui,
                         p,

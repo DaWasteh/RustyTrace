@@ -12,8 +12,8 @@
 /// - Drive SMART / NVMe Health via hidden PowerShell `Get-PhysicalDisk` / `Get-StorageReliabilityCounter`
 /// - Process Control: Terminate, Suspend/Resume (`ntdll!NtSuspendProcess`), Priority (`SetPriorityClass`)
 use crate::platform::{
-    CoreKind, DriveSmartInfo, GpuMetric, InstalledApp, PowerStatus, ProcessPriority,
-    ServiceAction, ServiceEntry, StartupEntry, UserSession,
+    CoreKind, DriveSmartInfo, GpuMetric, InstalledApp, PhysicalDiskPerf, PowerStatus,
+    ProcessPriority, ServiceAction, ServiceEntry, StartupEntry, SystemPerfCounters, UserSession,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -275,29 +275,52 @@ fn sample_gpu_pdh_utilization() -> HashMap<String, GpuEngineStats> {
     }
 
     // Engine utilization per LUID (`pid_1234_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D`)
+    // Aggregate per `(luid_key, eng_id, category)` first so multi-process load sums within an engine,
+    // then take the MAX across distinct engine instances (e.g. Copy0 vs Copy1 never double-count!).
+    let mut per_engine: HashMap<(String, String, u8), f32> = HashMap::new();
     for (inst, val_d) in read_pdh_double_array(eng_counter) {
         let Some(luid_key) = extract_luid_key(&inst) else {
             continue;
         };
-        let val = val_d as f32;
+        let val = (val_d as f32).max(0.0);
         let eng_type = inst.split("engtype_").nth(1).unwrap_or("");
-        let entry = out.entry(luid_key).or_default();
-        if eng_type.starts_with("3d") {
-            entry.eng_3d = (entry.eng_3d + val).min(100.0);
+        let eng_id = inst
+            .split("_eng_")
+            .nth(1)
+            .and_then(|s| s.split('_').next())
+            .unwrap_or("0")
+            .to_string();
+        let cat = if eng_type.starts_with("3d") {
+            0u8
         } else if eng_type.contains("copy") {
-            entry.eng_copy = (entry.eng_copy + val).min(100.0);
-        } else if eng_type.contains("video") {
-            entry.eng_video = (entry.eng_video + val).min(100.0);
+            1u8
+        } else if eng_type.contains("video")
+            || eng_type.contains("codec")
+            || eng_type.contains("encode")
+            || eng_type.contains("decode")
+            || eng_type.contains("vcn")
+            || eng_type.contains("nvenc")
+            || eng_type.contains("nvdec")
+        {
+            2u8
         } else if eng_type.contains("compute") || eng_type.contains("cuda") {
-            entry.eng_compute = (entry.eng_compute + val).min(100.0);
+            3u8
+        } else {
+            4u8
+        };
+        let slot = per_engine.entry((luid_key, eng_id, cat)).or_insert(0.0);
+        *slot = (*slot + val).min(100.0);
+    }
+    for ((luid_key, _eng_id, cat), val) in per_engine {
+        let entry = out.entry(luid_key).or_default();
+        match cat {
+            0 => entry.eng_3d = entry.eng_3d.max(val),
+            1 => entry.eng_copy = entry.eng_copy.max(val),
+            2 => entry.eng_video = entry.eng_video.max(val),
+            3 => entry.eng_compute = entry.eng_compute.max(val),
+            _ => {}
         }
-        entry.max_any = entry
-            .max_any
-            .max(entry.eng_3d)
-            .max(entry.eng_copy)
-            .max(entry.eng_video)
-            .max(entry.eng_compute)
-            .min(100.0);
+        entry.max_any = entry.max_any.max(val).min(100.0);
     }
 
     // System-wide dedicated VRAM usage per LUID
@@ -653,7 +676,7 @@ pub fn list_services() -> Vec<ServiceEntry> {
                 } else {
                     None
                 };
-                let startup_type = query_service_start_type_from_reg(&name);
+                let (startup_type, description) = query_service_reg_meta(&name);
                 out.push(ServiceEntry {
                     name,
                     display_name,
@@ -661,7 +684,7 @@ pub fn list_services() -> Vec<ServiceEntry> {
                     running,
                     startup_type,
                     pid,
-                    description: String::new(),
+                    description,
                 });
             }
         }
@@ -674,21 +697,55 @@ pub fn list_services() -> Vec<ServiceEntry> {
     out
 }
 
-fn query_service_start_type_from_reg(service_name: &str) -> String {
+fn resolve_indirect_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('@') {
+        return trimmed.to_string();
+    }
+    #[link(name = "shlwapi")]
+    extern "system" {
+        fn SHLoadIndirectString(
+            psz_source: *const u16,
+            psz_out_buf: *mut u16,
+            cch_out_buf: u32,
+            ppv_reserved: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let src = to_wide_null(trimmed);
+    let mut out = vec![0u16; 512];
+    let hr = unsafe {
+        SHLoadIndirectString(
+            src.as_ptr(),
+            out.as_mut_ptr(),
+            out.len() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if hr == 0 {
+        let resolved = wide_slice_to_string(&out);
+        if !resolved.is_empty() {
+            return resolved;
+        }
+    }
+    String::new()
+}
+
+fn query_service_reg_meta(service_name: &str) -> (String, String) {
     let subkey = format!(r"SYSTEM\CurrentControlSet\Services\{service_name}");
     let sub_w = to_wide_null(&subkey);
     let mut hkey = HKEY::default();
     if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hkey) }
         .is_err()
     {
-        return "—".to_string();
+        return ("—".to_string(), String::new());
     }
     let start = read_reg_dword_from_key(hkey, "Start");
     let delayed = read_reg_dword_from_key(hkey, "DelayedAutostart").unwrap_or(0);
+    let raw_desc = read_reg_string_from_key(hkey, "Description").unwrap_or_default();
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    match start {
+    let st = match start {
         Some(0) => "Boot".to_string(),
         Some(1) => "System".to_string(),
         Some(2) if delayed != 0 => "Auto (Delayed)".to_string(),
@@ -696,7 +753,291 @@ fn query_service_start_type_from_reg(service_name: &str) -> String {
         Some(3) => "Manual".to_string(),
         Some(4) => "Disabled".to_string(),
         _ => "—".to_string(),
+    };
+    (st, resolve_indirect_string(&raw_desc))
+}
+
+// ── System Performance Counters (Commit / Pools / Handles / Threads / Kernel CPU %) ──
+
+#[repr(C)]
+struct RawPerformanceInfo {
+    cb: u32,
+    commit_total: usize,
+    commit_limit: usize,
+    commit_peak: usize,
+    physical_total: usize,
+    physical_available: usize,
+    system_cache: usize,
+    kernel_total: usize,
+    kernel_paged: usize,
+    kernel_nonpaged: usize,
+    page_size: usize,
+    handle_count: u32,
+    process_count: u32,
+    thread_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawFileTime {
+    low: u32,
+    high: u32,
+}
+
+impl RawFileTime {
+    #[inline]
+    fn as_u64(self) -> u64 {
+        ((self.high as u64) << 32) | (self.low as u64)
     }
+}
+
+static PREV_SYS_TIMES: LazyLock<Mutex<Option<(u64, u64, u64)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn sample_system_perf_counters() -> SystemPerfCounters {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32GetPerformanceInfo(p: *mut RawPerformanceInfo, cb: u32) -> i32;
+        fn GetSystemTimes(
+            idle: *mut RawFileTime,
+            kernel: *mut RawFileTime,
+            user: *mut RawFileTime,
+        ) -> i32;
+    }
+
+    let mut out = SystemPerfCounters::default();
+    let mut pi: RawPerformanceInfo = unsafe { std::mem::zeroed() };
+    pi.cb = std::mem::size_of::<RawPerformanceInfo>() as u32;
+    if unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) } != 0 {
+        let ps = pi.page_size as u64;
+        out.commit_total_bytes = (pi.commit_total as u64).saturating_mul(ps);
+        out.commit_limit_bytes = (pi.commit_limit as u64).saturating_mul(ps);
+        out.system_cache_bytes = (pi.system_cache as u64).saturating_mul(ps);
+        out.kernel_paged_bytes = (pi.kernel_paged as u64).saturating_mul(ps);
+        out.kernel_nonpaged_bytes = (pi.kernel_nonpaged as u64).saturating_mul(ps);
+        out.handle_count = pi.handle_count;
+        out.process_count = pi.process_count;
+        out.thread_count = pi.thread_count;
+    }
+
+    let (mut ft_idle, mut ft_kern, mut ft_user) =
+        (RawFileTime::default(), RawFileTime::default(), RawFileTime::default());
+    if unsafe { GetSystemTimes(&mut ft_idle, &mut ft_kern, &mut ft_user) } != 0 {
+        let i = ft_idle.as_u64();
+        let k = ft_kern.as_u64();
+        let u = ft_user.as_u64();
+        if let Ok(mut prev) = PREV_SYS_TIMES.lock() {
+            if let Some((pi_t, pk_t, pu_t)) = *prev {
+                let di = i.saturating_sub(pi_t);
+                let dk = k.saturating_sub(pk_t);
+                let du = u.saturating_sub(pu_t);
+                let total = dk.saturating_add(du);
+                // Windows GetSystemTimes `kernel` includes `idle` time!
+                let kern_busy = dk.saturating_sub(di);
+                if total > 0 {
+                    out.kernel_cpu_pct =
+                        Some(((kern_busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32);
+                }
+            }
+            *prev = Some((i, k, u));
+        }
+    }
+    out
+}
+
+/// Read exact physical `(sockets, l1_bytes, l2_bytes, l3_bytes)` via `GetLogicalProcessorInformationEx`.
+pub fn read_cpu_cache_and_sockets() -> (usize, u64, u64, u64) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship: u32,
+            buffer: *mut u8,
+            returned_len: *mut u32,
+        ) -> i32;
+    }
+
+    let query_rel = |rel: u32| -> Vec<u8> {
+        let mut needed = 0u32;
+        unsafe {
+            let _ = GetLogicalProcessorInformationEx(rel, std::ptr::null_mut(), &mut needed);
+        }
+        if needed == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe { GetLogicalProcessorInformationEx(rel, buf.as_mut_ptr(), &mut needed) };
+        if ok != 0 {
+            buf.truncate(needed as usize);
+            buf
+        } else {
+            Vec::new()
+        }
+    };
+
+    // RelationProcessorPackage = 3
+    let pkg_buf = query_rel(3);
+    let mut sockets = 0usize;
+    let mut off = 0usize;
+    while off + 8 <= pkg_buf.len() {
+        let sz = u32::from_ne_bytes(pkg_buf[off + 4..off + 8].try_into().unwrap_or([0; 4])) as usize;
+        if sz < 8 || off + sz > pkg_buf.len() {
+            break;
+        }
+        sockets += 1;
+        off += sz;
+    }
+
+    // RelationCache = 2 (each record is one unique physical cache instance)
+    let cache_buf = query_rel(2);
+    let (mut l1, mut l2, mut l3) = (0u64, 0u64, 0u64);
+    let mut coff = 0usize;
+    while coff + 16 <= cache_buf.len() {
+        let sz =
+            u32::from_ne_bytes(cache_buf[coff + 4..coff + 8].try_into().unwrap_or([0; 4])) as usize;
+        if sz < 16 || coff + sz > cache_buf.len() {
+            break;
+        }
+        let level = cache_buf[coff + 8];
+        let cache_sz = u32::from_ne_bytes(
+            cache_buf[coff + 12..coff + 16]
+                .try_into()
+                .unwrap_or([0; 4]),
+        ) as u64;
+        match level {
+            1 => l1 = l1.saturating_add(cache_sz),
+            2 => l2 = l2.saturating_add(cache_sz),
+            3 => l3 = l3.saturating_add(cache_sz),
+            _ => {}
+        }
+        coff += sz;
+    }
+
+    (sockets.max(1), l1, l2, l3)
+}
+
+// ── Hardware Physical Disk PDH Counters (\PhysicalDisk(*)\...) ──────────────
+
+struct DiskPdhState {
+    query: isize,
+    read_b: isize,
+    write_b: isize,
+    active: Option<isize>,
+    queue: Option<isize>,
+    read_iops: Option<isize>,
+    write_iops: Option<isize>,
+}
+
+static DISK_PDH: LazyLock<Mutex<Option<DiskPdhState>>> = LazyLock::new(|| Mutex::new(None));
+
+pub fn sample_physical_disks() -> Vec<PhysicalDiskPerf> {
+    let Ok(mut guard) = DISK_PDH.lock() else {
+        return Vec::new();
+    };
+    if guard.is_none() {
+        let mut q = PDH_HQUERY(std::ptr::null_mut());
+        if unsafe { PdhOpenQueryW(None, 0, &mut q) } != 0 {
+            return Vec::new();
+        }
+        let add = |path: &str| -> Option<isize> {
+            let w = to_wide_null(path);
+            let mut c = PDH_HCOUNTER(std::ptr::null_mut());
+            (unsafe { PdhAddEnglishCounterW(q, PCWSTR(w.as_ptr()), 0, &mut c) } == 0)
+                .then_some(c.0 as isize)
+        };
+        let (Some(rb), Some(wb)) = (
+            add(r"\PhysicalDisk(*)\Disk Read Bytes/sec"),
+            add(r"\PhysicalDisk(*)\Disk Write Bytes/sec"),
+        ) else {
+            unsafe {
+                let _ = PdhCloseQuery(q);
+            }
+            return Vec::new();
+        };
+        let active = add(r"\PhysicalDisk(*)\% Disk Time");
+        let queue = add(r"\PhysicalDisk(*)\Current Disk Queue Length");
+        let read_iops = add(r"\PhysicalDisk(*)\Disk Reads/sec");
+        let write_iops = add(r"\PhysicalDisk(*)\Disk Writes/sec");
+        unsafe {
+            let _ = PdhCollectQueryData(q);
+        }
+        *guard = Some(DiskPdhState {
+            query: q.0 as isize,
+            read_b: rb,
+            write_b: wb,
+            active,
+            queue,
+            read_iops,
+            write_iops,
+        });
+        return Vec::new();
+    }
+
+    let Some(st) = guard.as_ref() else {
+        return Vec::new();
+    };
+    if unsafe { PdhCollectQueryData(PDH_HQUERY(st.query as *mut _)) } != 0 {
+        return Vec::new();
+    }
+
+    let mut map: std::collections::BTreeMap<String, PhysicalDiskPerf> =
+        std::collections::BTreeMap::new();
+    for (inst, v) in read_pdh_double_array(PDH_HCOUNTER(st.read_b as *mut _)) {
+        map.entry(inst.clone())
+            .or_insert_with(|| PhysicalDiskPerf {
+                instance: inst,
+                ..Default::default()
+            })
+            .read_bps = v.max(0.0);
+    }
+    for (inst, v) in read_pdh_double_array(PDH_HCOUNTER(st.write_b as *mut _)) {
+        map.entry(inst.clone())
+            .or_insert_with(|| PhysicalDiskPerf {
+                instance: inst,
+                ..Default::default()
+            })
+            .write_bps = v.max(0.0);
+    }
+    if let Some(c) = st.active {
+        for (inst, v) in read_pdh_double_array(PDH_HCOUNTER(c as *mut _)) {
+            map.entry(inst.clone())
+                .or_insert_with(|| PhysicalDiskPerf {
+                    instance: inst,
+                    ..Default::default()
+                })
+                .active_pct = (v as f32).clamp(0.0, 100.0);
+        }
+    }
+    if let Some(c) = st.queue {
+        for (inst, v) in read_pdh_double_array(PDH_HCOUNTER(c as *mut _)) {
+            map.entry(inst.clone())
+                .or_insert_with(|| PhysicalDiskPerf {
+                    instance: inst,
+                    ..Default::default()
+                })
+                .queue_depth = (v as f32).max(0.0);
+        }
+    }
+    if let Some(c) = st.read_iops {
+        for (inst, v) in read_pdh_double_array(PDH_HCOUNTER(c as *mut _)) {
+            map.entry(inst.clone())
+                .or_insert_with(|| PhysicalDiskPerf {
+                    instance: inst,
+                    ..Default::default()
+                })
+                .read_iops = (v as f32).max(0.0);
+        }
+    }
+    if let Some(c) = st.write_iops {
+        for (inst, v) in read_pdh_double_array(PDH_HCOUNTER(c as *mut _)) {
+            map.entry(inst.clone())
+                .or_insert_with(|| PhysicalDiskPerf {
+                    instance: inst,
+                    ..Default::default()
+                })
+                .write_iops = (v as f32).max(0.0);
+        }
+    }
+    map.into_values().collect()
 }
 
 pub fn control_service(name: &str, action: ServiceAction) -> Result<String, String> {

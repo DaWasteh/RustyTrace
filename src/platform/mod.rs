@@ -251,6 +251,33 @@ pub struct PowerStatus {
     pub status_label: String,
 }
 
+/// OS-level memory commit, kernel pools, handles/threads & kernel-mode CPU %.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemPerfCounters {
+    pub commit_total_bytes: u64,
+    pub commit_limit_bytes: u64,
+    pub system_cache_bytes: u64,
+    pub kernel_paged_bytes: u64,
+    pub kernel_nonpaged_bytes: u64,
+    pub handle_count: u32,
+    pub thread_count: u32,
+    pub process_count: u32,
+    /// Privileged / kernel-mode CPU utilization (%) — `None` on first sample or unsupported OS.
+    pub kernel_cpu_pct: Option<f32>,
+}
+
+/// Hardware physical disk counters (Windows PDH `\PhysicalDisk(*)`, Linux `/proc/diskstats`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PhysicalDiskPerf {
+    pub instance: String,
+    pub read_bps: f64,
+    pub write_bps: f64,
+    pub active_pct: f32,
+    pub queue_depth: f32,
+    pub read_iops: f32,
+    pub write_iops: f32,
+}
+
 /// Static hardware & OS properties (System Info page).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HardwareInfo {
@@ -260,10 +287,14 @@ pub struct HardwareInfo {
     pub hostname: String,
     pub architecture: String,
     pub cpu_brand: String,
+    pub cpu_sockets: usize,
     pub cpu_physical_cores: usize,
     pub cpu_logical_cores: usize,
     pub p_core_count: usize,
     pub e_core_count: usize,
+    pub l1_cache_bytes: u64,
+    pub l2_cache_bytes: u64,
+    pub l3_cache_bytes: u64,
     pub total_memory_bytes: u64,
     pub total_swap_bytes: u64,
     pub motherboard: String,
@@ -418,6 +449,157 @@ pub fn detect_core_topology_with_physical(
         } else {
             (kinds, p_log, e_log)
         }
+    }
+}
+
+/// Read `(cpu_sockets, l1_cache_bytes, l2_cache_bytes, l3_cache_bytes)`.
+pub fn read_cpu_cache_and_sockets() -> (usize, u64, u64, u64) {
+    #[cfg(windows)]
+    {
+        windows::system_info::read_cpu_cache_and_sockets()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_cpu_cache_and_sockets()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        (1, 0, 0, 0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_cpu_cache_and_sockets() -> (usize, u64, u64, u64) {
+    let mut sockets = std::collections::HashSet::new();
+    let mut seen_caches = std::collections::HashSet::new();
+    let (mut l1, mut l2, mut l3) = (0u64, 0u64, 0u64);
+    if let Ok(rd) = std::fs::read_dir("/sys/devices/system/cpu") {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let base = ent.path();
+            if let Ok(pkg) = std::fs::read_to_string(base.join("topology/physical_package_id")) {
+                sockets.insert(pkg.trim().to_string());
+            }
+            if let Ok(crd) = std::fs::read_dir(base.join("cache")) {
+                for ce in crd.flatten() {
+                    let cp = ce.path();
+                    let lvl: u8 = std::fs::read_to_string(cp.join("level"))
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0);
+                    let ctype = std::fs::read_to_string(cp.join("type"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let shared = std::fs::read_to_string(cp.join("shared_cpu_list"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let sz_s = std::fs::read_to_string(cp.join("size"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let sz = if let Some(k) = sz_s.strip_suffix('K') {
+                        k.parse::<u64>().unwrap_or(0) * 1024
+                    } else if let Some(m) = sz_s.strip_suffix('M') {
+                        m.parse::<u64>().unwrap_or(0) * 1024 * 1024
+                    } else {
+                        sz_s.parse::<u64>().unwrap_or(0)
+                    };
+                    if lvl > 0 && sz > 0 && seen_caches.insert((lvl, ctype, shared)) {
+                        match lvl {
+                            1 => l1 = l1.saturating_add(sz),
+                            2 => l2 = l2.saturating_add(sz),
+                            3 => l3 = l3.saturating_add(sz),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (sockets.len().max(1), l1, l2, l3)
+}
+
+/// Sample OS-level commit charge, kernel pools, handles/threads & kernel-mode CPU %.
+pub fn sample_system_perf_counters() -> SystemPerfCounters {
+    #[cfg(windows)]
+    {
+        windows::system_info::sample_system_perf_counters()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        sample_linux_perf_counters()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        SystemPerfCounters::default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_perf_counters() -> SystemPerfCounters {
+    use std::sync::{LazyLock, Mutex};
+    static PREV_STAT: LazyLock<Mutex<Option<(u64, u64)>>> = LazyLock::new(|| Mutex::new(None));
+    let mut out = SystemPerfCounters::default();
+    if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
+        if let Some(line) = stat.lines().next() {
+            let nums: Vec<u64> = line
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|t| t.parse::<u64>().ok())
+                .collect();
+            if nums.len() >= 4 {
+                let sys_t = nums[2]
+                    + nums.get(5).copied().unwrap_or(0)
+                    + nums.get(6).copied().unwrap_or(0);
+                let total: u64 = nums.iter().sum();
+                if let Ok(mut g) = PREV_STAT.lock() {
+                    if let Some((ps, pt)) = *g {
+                        let dt = total.saturating_sub(pt);
+                        if dt > 0 {
+                            out.kernel_cpu_pct =
+                                Some(((sys_t.saturating_sub(ps)) as f64 / dt as f64 * 100.0).clamp(0.0, 100.0) as f32);
+                        }
+                    }
+                    *g = Some((sys_t, total));
+                }
+            }
+        }
+    }
+    if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
+        let mut cached = 0u64;
+        let mut slab = 0u64;
+        for line in mi.lines() {
+            let mut it = line.split_whitespace();
+            let k = it.next().unwrap_or("");
+            let v = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 1024;
+            match k {
+                "CommitLimit:" => out.commit_limit_bytes = v,
+                "Committed_AS:" => out.commit_total_bytes = v,
+                "Cached:" | "Buffers:" => cached = cached.saturating_add(v),
+                "Slab:" => slab = v,
+                _ => {}
+            }
+        }
+        out.system_cache_bytes = cached;
+        out.kernel_nonpaged_bytes = slab;
+    }
+    out
+}
+
+/// Sample hardware physical disk throughput, active time %, queue depth & IOPS.
+pub fn sample_physical_disks() -> Vec<PhysicalDiskPerf> {
+    #[cfg(windows)]
+    {
+        windows::system_info::sample_physical_disks()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 

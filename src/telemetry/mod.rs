@@ -17,8 +17,8 @@ use crate::core::rule_engine::{AccessRule, FlowQuery, RuleEngine};
 use crate::dns_cache::{self, DnsCacheEntry};
 use crate::platform::{
     self, CoreKind, DriveSmartInfo, GpuMetric, HardwareInfo, InstalledApp, LiveConnection,
-    PowerStatus, ProcessPriority, ServiceAction, ServiceEntry, StartupEntry, ThermalSensor,
-    UserSession,
+    PhysicalDiskPerf, PowerStatus, ProcessPriority, ServiceAction, ServiceEntry, StartupEntry,
+    SystemPerfCounters, ThermalSensor, UserSession,
 };
 use crate::types::{current_timestamp_ms, ProtocolType, RuleAction};
 use flight_recorder::{
@@ -150,6 +150,16 @@ pub struct DiskMetric {
     pub used_bytes: u64,
 }
 
+/// Per-GPU logarithmic peak-preserving engine & VRAM history series (TMOG 4-quadrant GPU view!).
+#[derive(Debug, Clone, Default)]
+pub struct GpuEngineLogs {
+    pub eng_3d: LogSeriesSnapshot,
+    pub eng_copy: LogSeriesSnapshot,
+    pub eng_video: LogSeriesSnapshot,
+    pub eng_compute: LogSeriesSnapshot,
+    pub vram_pct: LogSeriesSnapshot,
+}
+
 /// RustyTrace's own resource footprint (TMOG self-monitoring badge!).
 #[derive(Debug, Clone, Default)]
 pub struct SelfUsage {
@@ -175,13 +185,16 @@ pub struct TelemetrySnapshot {
 
     // CPU
     pub cpu_global_pct: f32,
+    pub cpu_kernel_pct: Option<f32>,
     pub cpu_freq_mhz: u64,
     pub per_core_pct: Vec<f32>,
     pub per_core_freq_mhz: Vec<u64>,
     pub cpu_history: Vec<f32>,
     pub cpu_log: LogSeriesSnapshot,
+    pub cpu_kernel_log: LogSeriesSnapshot,
     pub per_core_history: Vec<Vec<f32>>,
     pub per_core_log: Vec<LogSeriesSnapshot>,
+    pub sys_perf: SystemPerfCounters,
 
     // Memory
     pub ram_used_bytes: u64,
@@ -193,10 +206,11 @@ pub struct TelemetrySnapshot {
     pub ram_history: Vec<f32>,
     pub ram_log: LogSeriesSnapshot,
 
-    // GPUs (multi-GPU!)
+    // GPUs (multi-GPU + 4-engine & VRAM histories!)
     pub gpus: Vec<GpuMetric>,
     pub gpu_util_history: Vec<Vec<f32>>,
     pub gpu_util_log: Vec<LogSeriesSnapshot>,
+    pub gpu_engine_logs: Vec<GpuEngineLogs>,
 
     // Networks (adapters)
     pub nics: Vec<NicMetric>,
@@ -211,8 +225,10 @@ pub struct TelemetrySnapshot {
     pub top_app_timelines: Vec<(String, Vec<f32>)>,
     pub top_app_log: Vec<(String, LogSeriesSnapshot)>,
 
-    // Disks
+    // Disks (hardware PDH \PhysicalDisk when available, fallback to process I/O)
     pub disks: Vec<DiskMetric>,
+    pub physical_disks: Vec<PhysicalDiskPerf>,
+    pub disk_io_is_hardware: bool,
     pub disk_total_read_bps: f64,
     pub disk_total_write_bps: f64,
     pub disk_read_history: Vec<f32>,
@@ -282,13 +298,16 @@ impl Default for TelemetrySnapshot {
             hardware: HardwareInfo::default(),
             core_kinds: Vec::new(),
             cpu_global_pct: 0.0,
+            cpu_kernel_pct: None,
             cpu_freq_mhz: 0,
             per_core_pct: Vec::new(),
             per_core_freq_mhz: Vec::new(),
             cpu_history: Vec::new(),
             cpu_log: LogSeriesSnapshot::default(),
+            cpu_kernel_log: LogSeriesSnapshot::default(),
             per_core_history: Vec::new(),
             per_core_log: Vec::new(),
+            sys_perf: SystemPerfCounters::default(),
             ram_used_bytes: 0,
             ram_total_bytes: 0,
             ram_available_bytes: 0,
@@ -300,6 +319,7 @@ impl Default for TelemetrySnapshot {
             gpus: Vec::new(),
             gpu_util_history: Vec::new(),
             gpu_util_log: Vec::new(),
+            gpu_engine_logs: Vec::new(),
             nics: Vec::new(),
             net_total_rx_bps: 0.0,
             net_total_tx_bps: 0.0,
@@ -312,6 +332,8 @@ impl Default for TelemetrySnapshot {
             top_app_timelines: Vec::new(),
             top_app_log: Vec::new(),
             disks: Vec::new(),
+            physical_disks: Vec::new(),
+            disk_io_is_hardware: false,
             disk_total_read_bps: 0.0,
             disk_total_write_bps: 0.0,
             disk_read_history: Vec::new(),
@@ -524,6 +546,8 @@ fn run_hub_loop(
     let mut flight_recorder =
         FlightRecorder::new(cfg.flight_recorder_seconds, cfg.cpu_spike_threshold);
 
+    let (cpu_sockets, l1_cache_bytes, l2_cache_bytes, l3_cache_bytes) =
+        platform::read_cpu_cache_and_sockets();
     let hostname = System::host_name().unwrap_or_else(|| "localhost".to_string());
     let hardware = HardwareInfo {
         os_name: System::name().unwrap_or_else(|| std::env::consts::OS.to_string()),
@@ -534,10 +558,14 @@ fn run_hub_loop(
         hostname,
         architecture: std::env::consts::ARCH.to_string(),
         cpu_brand,
+        cpu_sockets,
         cpu_physical_cores: physical_cores,
         cpu_logical_cores: logical_cores,
         p_core_count,
         e_core_count,
+        l1_cache_bytes,
+        l2_cache_bytes,
+        l3_cache_bytes,
         total_memory_bytes: sys.total_memory(),
         total_swap_bytes: sys.total_swap(),
         motherboard,
@@ -549,6 +577,7 @@ fn run_hub_loop(
     // Ring buffers (linear legacy slices) + TMOG cascading peak-preserving LogTimeSeries
     let mut cpu_hist = RingSeries::new(HISTORY_LEN);
     let mut cpu_log = LogTimeSeries::tmog_default();
+    let mut cpu_kernel_log = LogTimeSeries::tmog_default();
     let mut per_core_hist: Vec<RingSeries> =
         (0..logical_cores).map(|_| RingSeries::new(60)).collect();
     let mut per_core_log: Vec<LogTimeSeries> =
@@ -565,6 +594,8 @@ fn run_hub_loop(
     let mut disk_w_log = LogTimeSeries::tmog_default();
     let mut gpu_hist: Vec<RingSeries> = Vec::new();
     let mut gpu_log: Vec<LogTimeSeries> = Vec::new();
+    // Per-GPU (3D, Copy, Video, Compute, VRAM %) LogTimeSeries
+    let mut gpu_eng_log: Vec<[LogTimeSeries; 5]> = Vec::new();
     let mut nic_hist: HashMap<String, (RingSeries, RingSeries, LogTimeSeries, LogTimeSeries)> =
         HashMap::new();
     let mut proc_hist: HashMap<
@@ -734,6 +765,11 @@ fn run_hub_loop(
         };
         cpu_hist.push(cpu_global);
         cpu_log.push(now_ms, cpu_global);
+        let sys_perf = platform::sample_system_perf_counters();
+        let cpu_kernel_pct = sys_perf.kernel_cpu_pct.map(|k| k.min(cpu_global));
+        if let Some(kp) = cpu_kernel_pct {
+            cpu_kernel_log.push(now_ms, kp);
+        }
         for (i, &pct) in per_core_pct.iter().enumerate() {
             if let Some(s) = per_core_hist.get_mut(i) {
                 s.push(pct);
@@ -763,6 +799,15 @@ fn run_hub_loop(
         while gpu_log.len() < gpus.len() {
             gpu_log.push(LogTimeSeries::tmog_default());
         }
+        while gpu_eng_log.len() < gpus.len() {
+            gpu_eng_log.push([
+                LogTimeSeries::compact(),
+                LogTimeSeries::compact(),
+                LogTimeSeries::compact(),
+                LogTimeSeries::compact(),
+                LogTimeSeries::compact(),
+            ]);
+        }
         for (i, g) in gpus.iter().enumerate() {
             let u = g.utilization_pct.unwrap_or(0.0);
             if let Some(series) = gpu_hist.get_mut(i) {
@@ -770,6 +815,19 @@ fn run_hub_loop(
             }
             if let Some(lseries) = gpu_log.get_mut(i) {
                 lseries.push(now_ms, u);
+            }
+            if let Some(engs) = gpu_eng_log.get_mut(i) {
+                engs[0].push(now_ms, g.engine_3d_pct.unwrap_or(0.0));
+                engs[1].push(now_ms, g.engine_copy_pct.unwrap_or(0.0));
+                engs[2].push(now_ms, g.engine_video_pct.unwrap_or(0.0));
+                engs[3].push(now_ms, g.engine_compute_pct.unwrap_or(0.0));
+                let vp = if g.vram_total_bytes > 0 {
+                    (g.vram_used_bytes as f64 / g.vram_total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+                        as f32
+                } else {
+                    0.0
+                };
+                engs[4].push(now_ms, vp);
             }
         }
 
@@ -1376,6 +1434,26 @@ fn run_hub_loop(
             });
         }
         proc_hist.retain(|id, _| live_identities.contains(id));
+
+        // Prefer true hardware \PhysicalDisk PDH counters over GetProcessIoCounters (which mixes pipes/sockets)
+        let raw_phys_disks = platform::sample_physical_disks();
+        let mut disk_io_is_hardware = false;
+        let mut physical_disks: Vec<PhysicalDiskPerf> = Vec::new();
+        for pd in raw_phys_disks {
+            if pd.instance.eq_ignore_ascii_case("_total") {
+                disk_total_read_bps = pd.read_bps;
+                disk_total_write_bps = pd.write_bps;
+                disk_io_is_hardware = true;
+            } else {
+                physical_disks.push(pd);
+            }
+        }
+        if !disk_io_is_hardware && !physical_disks.is_empty() {
+            disk_total_read_bps = physical_disks.iter().map(|d| d.read_bps).sum();
+            disk_total_write_bps = physical_disks.iter().map(|d| d.write_bps).sum();
+            disk_io_is_hardware = true;
+        }
+
         disk_r_hist.push(disk_total_read_bps as f32);
         disk_w_hist.push(disk_total_write_bps as f32);
         disk_r_log.push(now_ms, disk_total_read_bps as f32);
@@ -1516,13 +1594,16 @@ fn run_hub_loop(
             hardware: hw,
             core_kinds: core_kinds.clone(),
             cpu_global_pct: cpu_global,
+            cpu_kernel_pct,
             cpu_freq_mhz,
             per_core_pct,
             per_core_freq_mhz: per_core_freq,
             cpu_history: cpu_hist.as_vec(),
             cpu_log: cpu_log.snapshot(),
+            cpu_kernel_log: cpu_kernel_log.snapshot(),
             per_core_history: per_core_hist.iter().map(RingSeries::as_vec).collect(),
             per_core_log: per_core_log.iter().map(LogTimeSeries::snapshot).collect(),
+            sys_perf,
             ram_used_bytes: ram_used,
             ram_total_bytes: ram_total,
             ram_available_bytes: ram_avail,
@@ -1534,6 +1615,16 @@ fn run_hub_loop(
             gpus,
             gpu_util_history: gpu_hist.iter().map(RingSeries::as_vec).collect(),
             gpu_util_log: gpu_log.iter().map(LogTimeSeries::snapshot).collect(),
+            gpu_engine_logs: gpu_eng_log
+                .iter()
+                .map(|a| GpuEngineLogs {
+                    eng_3d: a[0].snapshot(),
+                    eng_copy: a[1].snapshot(),
+                    eng_video: a[2].snapshot(),
+                    eng_compute: a[3].snapshot(),
+                    vram_pct: a[4].snapshot(),
+                })
+                .collect(),
             nics,
             net_total_rx_bps,
             net_total_tx_bps,
@@ -1546,6 +1637,8 @@ fn run_hub_loop(
             top_app_timelines,
             top_app_log,
             disks: disk_list,
+            physical_disks,
+            disk_io_is_hardware,
             disk_total_read_bps,
             disk_total_write_bps,
             disk_read_history: disk_r_hist.as_vec(),

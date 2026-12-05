@@ -45,8 +45,10 @@ impl Default for PerformanceViewState {
 pub struct PerformanceOutcome {
     pub navigate_to: Option<NavView>,
     pub graph_style_changed: bool,
+    pub toggle_summary_view: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -54,6 +56,8 @@ pub fn render(
     state: &mut PerformanceViewState,
     graph_style: &mut GraphStyle,
     time_axis: &mut TimeAxisMode,
+    show_kernel_times: &mut bool,
+    summary_mode: bool,
 ) -> PerformanceOutcome {
     let mut out = PerformanceOutcome::default();
 
@@ -86,6 +90,14 @@ pub fn render(
             let _ = ui.selectable_label(true, format!("Oszilloskop (TMOG · {span_txt})"));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .selectable_label(summary_mode, if summary_mode { "Full View" } else { "Summary" })
+                    .on_hover_text("TMOG Summary View: Sidebar & Chrome ausblenden (oder Doppelklick auf Graph · Esc)")
+                    .clicked()
+                {
+                    out.toggle_summary_view = true;
+                }
+                ui.separator();
                 if graph_style_picker(
                     ui,
                     "perf_graph_style_cb",
@@ -275,12 +287,32 @@ pub fn render(
                 .max_height(detail_h)
                 .show(ui, |ui| match &state.selected {
                     PerfTarget::Cpu => {
-                        render_cpu_detail(ui, p, snap, &mut state.show_all_cores, style, axis)
+                        let (k_chg, dbl) = render_cpu_detail(
+                            ui,
+                            p,
+                            snap,
+                            &mut state.show_all_cores,
+                            show_kernel_times,
+                            style,
+                            axis,
+                        );
+                        out.graph_style_changed |= k_chg;
+                        out.toggle_summary_view |= dbl;
                     }
-                    PerfTarget::Memory => render_memory_detail(ui, p, snap, style, axis),
-                    PerfTarget::Gpu(idx) => render_gpu_detail(ui, p, snap, *idx, style, axis),
-                    PerfTarget::Nic(name) => render_nic_detail(ui, p, snap, name, style, axis),
-                    PerfTarget::DiskIo => render_disk_detail(ui, p, snap, style, axis),
+                    PerfTarget::Memory => {
+                        out.toggle_summary_view |= render_memory_detail(ui, p, snap, style, axis);
+                    }
+                    PerfTarget::Gpu(idx) => {
+                        out.toggle_summary_view |=
+                            render_gpu_detail(ui, p, snap, *idx, style, axis);
+                    }
+                    PerfTarget::Nic(name) => {
+                        out.toggle_summary_view |=
+                            render_nic_detail(ui, p, snap, name, style, axis);
+                    }
+                    PerfTarget::DiskIo => {
+                        out.toggle_summary_view |= render_disk_detail(ui, p, snap, style, axis);
+                    }
                     PerfTarget::PowerThermals => render_power_thermals(ui, p, snap),
                 });
         });
@@ -289,14 +321,18 @@ pub fn render(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_cpu_detail(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
     show_all_cores: &mut bool,
+    show_kernel_times: &mut bool,
     style: GraphStyle,
     axis: TimeAxisMode,
-) {
+) -> (bool, bool) {
+    let mut kernel_changed = false;
+    let mut dbl_clicked = false;
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("CPU").size(18.0).strong());
@@ -307,6 +343,13 @@ fn render_cpu_detail(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.checkbox(show_all_cores, "Per-Core Grid");
+                if ui
+                    .checkbox(show_kernel_times, "Kernel Times")
+                    .on_hover_text("Klassische rote NT-Task-Manager/TMOG-Spur für Kernel-CPU-Zeit einblenden")
+                    .changed()
+                {
+                    kernel_changed = true;
+                }
                 if snap.hardware.p_core_count > 0 && snap.hardware.e_core_count > 0 {
                     badge_pill(
                         ui,
@@ -327,7 +370,9 @@ fn render_cpu_detail(
             TimeAxisMode::Logarithmic => "Overall CPU Utilization (Log · Peak-Preserving)",
             TimeAxisMode::Linear => "Overall CPU Utilization (Linear 120s)",
         };
-        oscilloscope_single_log(
+        let overlay = (*show_kernel_times && !snap.cpu_kernel_log.is_empty())
+            .then_some(("Kernel", &snap.cpu_kernel_log, p.red));
+        let r = oscilloscope_single_log(
             ui,
             p,
             210.0,
@@ -338,12 +383,18 @@ fn render_cpu_detail(
             cpu_title,
             style,
             axis,
-            None,
+            overlay,
         );
+        if r.double_clicked() {
+            dbl_clicked = true;
+        }
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             stat_box(ui, p, "Utilization", &format!("{:.1}%", snap.cpu_global_pct), p.heat_color(snap.cpu_global_pct));
+            if let Some(kp) = snap.cpu_kernel_pct {
+                stat_box(ui, p, "Kernel", &format!("{kp:.1}%"), p.red);
+            }
             stat_box(
                 ui,
                 p,
@@ -361,7 +412,25 @@ fn render_cpu_detail(
                 ),
                 p.cyan,
             );
+            if snap.hardware.cpu_sockets > 0 {
+                stat_box(ui, p, "Sockets", &snap.hardware.cpu_sockets.to_string(), p.text_muted);
+            }
             stat_box(ui, p, "Processes", &snap.processes.len().to_string(), p.text);
+            if snap.sys_perf.thread_count > 0 {
+                stat_box(ui, p, "Threads", &snap.sys_perf.thread_count.to_string(), p.text_muted);
+            }
+            if snap.sys_perf.handle_count > 0 {
+                stat_box(ui, p, "Handles", &snap.sys_perf.handle_count.to_string(), p.text_muted);
+            }
+            if snap.hardware.l1_cache_bytes > 0 {
+                stat_box(ui, p, "L1 Cache", &format_bytes(snap.hardware.l1_cache_bytes), p.text_muted);
+            }
+            if snap.hardware.l2_cache_bytes > 0 {
+                stat_box(ui, p, "L2 Cache", &format_bytes(snap.hardware.l2_cache_bytes), p.text_muted);
+            }
+            if snap.hardware.l3_cache_bytes > 0 {
+                stat_box(ui, p, "L3 Cache", &format_bytes(snap.hardware.l3_cache_bytes), p.text_muted);
+            }
             stat_box(ui, p, "Up time", &format_uptime(snap.uptime_secs), p.green);
         });
 
@@ -410,6 +479,7 @@ fn render_cpu_detail(
             }
         }
     });
+    (kernel_changed, dbl_clicked)
 }
 
 fn render_memory_detail(
@@ -418,7 +488,8 @@ fn render_memory_detail(
     snap: &TelemetrySnapshot,
     style: GraphStyle,
     axis: TimeAxisMode,
-) {
+) -> bool {
+    let mut dbl_clicked = false;
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Memory").size(18.0).strong());
@@ -429,7 +500,7 @@ fn render_memory_detail(
             );
         });
         ui.add_space(8.0);
-        oscilloscope_single_log(
+        if oscilloscope_single_log(
             ui,
             p,
             215.0,
@@ -441,7 +512,11 @@ fn render_memory_detail(
             style,
             axis,
             None,
-        );
+        )
+        .double_clicked()
+        {
+            dbl_clicked = true;
+        }
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Memory Composition").size(11.5).color(p.text_muted));
         segmented_bar(
@@ -453,7 +528,69 @@ fn render_memory_detail(
             &format!("In Use: {} ({:.1}%)", format_bytes(snap.ram_used_bytes), snap.ram_pct),
             &format!("Available: {}", format_bytes(snap.ram_available_bytes)),
         );
-        if snap.swap_total_bytes > 0 {
+        if snap.sys_perf.commit_limit_bytes > 0 {
+            ui.add_space(6.0);
+            let cfrac = (snap.sys_perf.commit_total_bytes as f64
+                / snap.sys_perf.commit_limit_bytes as f64)
+                .clamp(0.0, 1.0) as f32;
+            segmented_bar(
+                ui,
+                p,
+                20.0,
+                cfrac,
+                with_alpha(p.cyan, 175),
+                &format!(
+                    "Committed: {} ({:.1}%)",
+                    format_bytes(snap.sys_perf.commit_total_bytes),
+                    cfrac * 100.0
+                ),
+                &format!("Limit: {}", format_bytes(snap.sys_perf.commit_limit_bytes)),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                stat_box(
+                    ui,
+                    p,
+                    "In Use",
+                    &format_bytes(snap.ram_used_bytes),
+                    p.purple,
+                );
+                stat_box(
+                    ui,
+                    p,
+                    "Available",
+                    &format_bytes(snap.ram_available_bytes),
+                    p.green,
+                );
+                if snap.sys_perf.system_cache_bytes > 0 {
+                    stat_box(
+                        ui,
+                        p,
+                        "Cached",
+                        &format_bytes(snap.sys_perf.system_cache_bytes),
+                        p.cyan,
+                    );
+                }
+                if snap.sys_perf.kernel_paged_bytes > 0 {
+                    stat_box(
+                        ui,
+                        p,
+                        "Paged Pool",
+                        &format_bytes(snap.sys_perf.kernel_paged_bytes),
+                        p.accent,
+                    );
+                }
+                if snap.sys_perf.kernel_nonpaged_bytes > 0 {
+                    stat_box(
+                        ui,
+                        p,
+                        "Non-Paged Pool",
+                        &format_bytes(snap.sys_perf.kernel_nonpaged_bytes),
+                        p.amber,
+                    );
+                }
+            });
+        } else if snap.swap_total_bytes > 0 {
             ui.add_space(6.0);
             let sfrac = snap.swap_used_bytes as f32 / snap.swap_total_bytes as f32;
             segmented_bar(
@@ -462,7 +599,7 @@ fn render_memory_detail(
                 20.0,
                 sfrac,
                 with_alpha(p.amber, 175),
-                &format!("Swap / Pagefile: {}", format_bytes(snap.swap_used_bytes)),
+                &format!("Swap / Commit Surplus: {}", format_bytes(snap.swap_used_bytes)),
                 &format!("Total: {}", format_bytes(snap.swap_total_bytes)),
             );
         }
@@ -497,6 +634,7 @@ fn render_memory_detail(
             });
         }
     });
+    dbl_clicked
 }
 
 fn render_gpu_detail(
@@ -506,13 +644,15 @@ fn render_gpu_detail(
     idx: usize,
     style: GraphStyle,
     axis: TimeAxisMode,
-) {
+) -> bool {
     let Some(g) = snap.gpus.get(idx) else {
         ui.label("GPU not found.");
-        return;
+        return false;
     };
+    let mut dbl_clicked = false;
     let empty = LogSeriesSnapshot::default();
     let hist = snap.gpu_util_log.get(idx).unwrap_or(&empty);
+    let engs = snap.gpu_engine_logs.get(idx);
 
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -521,19 +661,104 @@ fn render_gpu_detail(
             badge_pill(ui, &g.vendor, p.cyan);
         });
         ui.add_space(8.0);
-        oscilloscope_single_log(
+        if oscilloscope_single_log(
             ui,
             p,
-            205.0,
+            165.0,
             hist,
             p.cyan,
             Some(100.0),
             |v| format!("{v:.1}%"),
-            "Peak Engine Utilization (%)",
+            "Overall Peak Engine Utilization (%)",
             style,
             axis,
             None,
-        );
+        )
+        .double_clicked()
+        {
+            dbl_clicked = true;
+        }
+        // Classic 4-Quadrant GPU Engine Multi-Graphs (3D / Copy / Video / Compute)
+        if let Some(el) = engs {
+            ui.add_space(6.0);
+            ui.columns(2, |cols| {
+                oscilloscope_single_log(
+                    &mut cols[0],
+                    p,
+                    108.0,
+                    &el.eng_3d,
+                    p.accent,
+                    Some(100.0),
+                    |v| format!("{v:.0}%"),
+                    "3D Engine",
+                    style,
+                    axis,
+                    None,
+                );
+                oscilloscope_single_log(
+                    &mut cols[1],
+                    p,
+                    108.0,
+                    &el.eng_copy,
+                    p.green,
+                    Some(100.0),
+                    |v| format!("{v:.0}%"),
+                    "Copy Engine",
+                    style,
+                    axis,
+                    None,
+                );
+            });
+            ui.add_space(6.0);
+            ui.columns(2, |cols| {
+                oscilloscope_single_log(
+                    &mut cols[0],
+                    p,
+                    108.0,
+                    &el.eng_video,
+                    p.purple,
+                    Some(100.0),
+                    |v| format!("{v:.0}%"),
+                    "Video Decode / Encode",
+                    style,
+                    axis,
+                    None,
+                );
+                oscilloscope_single_log(
+                    &mut cols[1],
+                    p,
+                    108.0,
+                    &el.eng_compute,
+                    p.amber,
+                    Some(100.0),
+                    |v| format!("{v:.0}%"),
+                    "Compute / CUDA",
+                    style,
+                    axis,
+                    None,
+                );
+            });
+            if g.vram_total_bytes > 0 {
+                ui.add_space(6.0);
+                oscilloscope_single_log(
+                    ui,
+                    p,
+                    98.0,
+                    &el.vram_pct,
+                    p.cyan,
+                    Some(100.0),
+                    |v| format!("{v:.0}%"),
+                    &format!(
+                        "Dedicated GPU Memory ({} / {})",
+                        format_bytes(g.vram_used_bytes),
+                        format_bytes(g.vram_total_bytes)
+                    ),
+                    style,
+                    axis,
+                    None,
+                );
+            }
+        }
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             stat_box(
@@ -626,6 +851,7 @@ fn render_gpu_detail(
                 .color(p.text_dim),
         );
     });
+    dbl_clicked
 }
 
 fn render_nic_detail(
@@ -635,11 +861,12 @@ fn render_nic_detail(
     name: &str,
     style: GraphStyle,
     axis: TimeAxisMode,
-) {
+) -> bool {
     let Some(nic) = snap.nics.iter().find(|n| n.name == name) else {
         ui.label("Adapter no longer present.");
-        return;
+        return false;
     };
+    let mut dbl_clicked = false;
     p.card_frame().show(ui, |ui| {
         ui.label(egui::RichText::new(&nic.name).size(17.0).strong());
         ui.label(
@@ -656,7 +883,7 @@ fn render_nic_detail(
             .color(p.text_muted),
         );
         ui.add_space(8.0);
-        oscilloscope_dual_log(
+        if oscilloscope_dual_log(
             ui,
             p,
             225.0,
@@ -670,7 +897,11 @@ fn render_nic_detail(
             |v| format_rate(v as f64),
             style,
             axis,
-        );
+        )
+        .double_clicked()
+        {
+            dbl_clicked = true;
+        }
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             stat_box(ui, p, "Receive Rate", &format_rate(nic.rx_rate_bps), p.green);
@@ -693,6 +924,7 @@ fn render_nic_detail(
             );
         });
     });
+    dbl_clicked
 }
 
 fn render_disk_detail(
@@ -701,11 +933,27 @@ fn render_disk_detail(
     snap: &TelemetrySnapshot,
     style: GraphStyle,
     axis: TimeAxisMode,
-) {
+) -> bool {
+    let mut dbl_clicked = false;
     p.card_frame().show(ui, |ui| {
-        ui.label(egui::RichText::new("Aggregate Process Disk I/O").size(17.0).strong());
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(if snap.disk_io_is_hardware {
+                    "Physical Disk I/O (Hardware PDH)"
+                } else {
+                    "Aggregate Process Disk I/O (Fallback)"
+                })
+                .size(17.0)
+                .strong(),
+            );
+            badge_pill(
+                ui,
+                if snap.disk_io_is_hardware { "HARDWARE" } else { "PROCESS IO" },
+                if snap.disk_io_is_hardware { p.green } else { p.amber },
+            );
+        });
         ui.add_space(8.0);
-        oscilloscope_dual_log(
+        if oscilloscope_dual_log(
             ui,
             p,
             215.0,
@@ -719,7 +967,51 @@ fn render_disk_detail(
             |v| format_rate(v as f64),
             style,
             axis,
-        );
+        )
+        .double_clicked()
+        {
+            dbl_clicked = true;
+        }
+        if !snap.physical_disks.is_empty() {
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Per-Physical-Disk Live Counters").strong().size(12.5));
+            ui.add_space(4.0);
+            for pd in &snap.physical_disks {
+                egui::Frame::none()
+                    .fill(p.card_alt)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(Rounding::same(5.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Disk {}", pd.instance))
+                                    .font(mono(11.0))
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            badge_pill(
+                                ui,
+                                &format!("Active {:.0}%", pd.active_pct),
+                                p.heat_color(pd.active_pct),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "R {}  ·  W {}  ·  IOPS {:.0}R/{:.0}W  ·  Queue {:.1}",
+                                    format_rate(pd.read_bps),
+                                    format_rate(pd.write_bps),
+                                    pd.read_iops,
+                                    pd.write_iops,
+                                    pd.queue_depth
+                                ))
+                                .font(mono(10.0))
+                                .color(p.text_muted),
+                            );
+                        });
+                    });
+                ui.add_space(3.0);
+            }
+        }
         ui.add_space(12.0);
         ui.label(egui::RichText::new("Mounted Volumes").strong().size(13.0));
         ui.add_space(4.0);
@@ -748,6 +1040,7 @@ fn render_disk_detail(
             ui.add_space(6.0);
         }
     });
+    dbl_clicked
 }
 
 fn render_power_thermals(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySnapshot) {
