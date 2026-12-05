@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 /// RustyTrace OG — Main Entry Point
 ///
 /// Pure Rust cross-platform network monitoring, per-app & per-IP firewall control
@@ -22,14 +23,17 @@ use tracing::{error, info};
 use tracing_subscriber::{fmt::Layer, prelude::__tracing_subscriber_SubscriberExt, EnvFilter};
 
 fn main() -> error::Result<()> {
+    let args: Vec<String> = env::args().collect();
+
+    #[cfg(windows)]
+    maybe_attach_parent_console(&args);
+
     let subscriber = tracing_subscriber::registry()
         .with(Layer::default().with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339()))
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")));
     let _ = tracing::subscriber::set_global_default(subscriber);
 
     info!("RustyTrace OG v{} starting...", env!("CARGO_PKG_VERSION"));
-
-    let args: Vec<String> = env::args().collect();
 
     if args.len() > 1 {
         match args[1].as_str() {
@@ -421,8 +425,50 @@ fn run_verify_firewall_cli() -> error::Result<()> {
 }
 
 #[cfg(windows)]
+fn maybe_attach_parent_console(args: &[String]) {
+    let wants_cli_output = args.get(1).is_some_and(|a| {
+        matches!(
+            a.as_str(),
+            "--help"
+                | "help"
+                | "-h"
+                | "--snapshot"
+                | "--cleanup-firewall"
+                | "--verify-firewall"
+                | "--install-svc"
+                | "--uninstall-svc"
+                | "--install-assoc"
+                | "install-assoc"
+                | "--uninstall-assoc"
+                | "uninstall-assoc"
+                | "--capture-tour"
+        )
+    });
+    if !wants_cli_output {
+        return;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+    }
+    unsafe {
+        // Preserve piped/redirected stdout handles; only attach to an interactive parent console
+        // when no stdout handle is inherited (standard for IMAGE_SUBSYSTEM_WINDOWS_GUI).
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h == 0 || h == -1 {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn install_file_association() {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe_path = env::current_exe().expect("Failed to get executable path");
     let exe_escaped = exe_path.to_string_lossy().replace('\\', "\\\\");
     let reg_script = format!(
@@ -439,6 +485,7 @@ fn install_file_association() {
     if std::fs::write(&tmp, reg_script).is_ok() {
         let out = Command::new("reg.exe")
             .args(["import", tmp.to_str().unwrap_or("")])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         match out {
             Ok(o) if o.status.success() => println!("Installed .rtrace file association."),
@@ -456,7 +503,9 @@ fn install_file_association() {
 
 #[cfg(windows)]
 fn uninstall_file_association() {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let reg_script = "Windows Registry Editor Version 5.00\r\n\r\n\
 [-HKEY_CURRENT_USER\\Software\\Classes\\.rtrace]\r\n\
 [-HKEY_CURRENT_USER\\Software\\Classes\\RustyTrace.Trace]\r\n";
@@ -464,6 +513,7 @@ fn uninstall_file_association() {
     if std::fs::write(&tmp, reg_script).is_ok() {
         let _ = Command::new("reg.exe")
             .args(["import", tmp.to_str().unwrap_or("")])
+            .creation_flags(CREATE_NO_WINDOW)
             .output();
         let _ = std::fs::remove_file(&tmp);
         println!("Removed .rtrace file association.");

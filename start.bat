@@ -10,26 +10,26 @@ echo   RustyTrace - Starting...
 echo ============================================
 echo.
 
+REM Locate executable (prefer release build)
+set "EXE="
+if exist "%~dp0target\release\rustytrace.exe" (
+    set "EXE=%~dp0target\release\rustytrace.exe"
+) else if exist "%~dp0target\debug\rustytrace.exe" (
+    set "EXE=%~dp0target\debug\rustytrace.exe"
+) else (
+    echo [ERROR] No build found. Run 'cargo build --release' first.
+    pause
+    exit /b 1
+)
+
 REM Check if running as admin
 net session >nul 2>&1
 if %errorLevel% equ 0 (
-    echo [OK] Running as Administrator
+    echo [OK] Launching RustyTrace detached...
+    start "" "%EXE%"
+    exit /b 0
 ) else (
-    echo [!] Not running as Administrator — launching with UAC elevation...
-    echo.
-    powershell -Command "Start-Process '%~dp0target\release\rustytrace.exe' -Verb RunAs"
-    exit /b
-)
-
-REM Run the release build
-if exist "target\release\rustytrace.exe" (
-    echo [OK] Launching release build...
-    target\release\rustytrace.exe
-) else if exist "target\debug\rustytrace.exe" (
-    echo [OK] Launching debug build...
-    target\debug\rustytrace.exe
-) else (
-    echo [ERROR] No build found. Run 'cargo build' first.
-    pause
-    exit /b 1
+    echo [!] Launching with UAC elevation...
+    powershell -NoProfile -WindowStyle Hidden -Command "Start-Process '%EXE%' -ArgumentList '--elevated' -Verb RunAs"
+    exit /b 0
 )

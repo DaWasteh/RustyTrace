@@ -37,17 +37,22 @@ pub fn install_service() -> crate::error::Result<()> {
     let exe_path = std::env::current_exe()?;
     let exe_path_str = exe_path.to_string_lossy();
 
-    // Use sc.exe to install the service
-    let output = std::process::Command::new("sc.exe")
-        .args([
-            "create",
-            "NetTracer",
-            "binPath=",
-            &format!("\"{}\"", exe_path_str),
-            "start=",
-            "auto",
-        ])
-        .output();
+    // Use sc.exe to install the service without flashing a console window
+    let mut cmd = std::process::Command::new("sc.exe");
+    cmd.args([
+        "create",
+        "NetTracer",
+        "binPath=",
+        &format!("\"{}\"", exe_path_str),
+        "start=",
+        "auto",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output();
 
     match output {
         Ok(out) if out.status.success() => {
@@ -76,9 +81,14 @@ pub fn install_service() -> crate::error::Result<()> {
 pub fn uninstall_service() -> crate::error::Result<()> {
     tracing::info!("Uninstalling Windows Service");
 
-    let output = std::process::Command::new("sc.exe")
-        .args(["delete", "NetTracer"])
-        .output();
+    let mut cmd = std::process::Command::new("sc.exe");
+    cmd.args(["delete", "NetTracer"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output();
 
     match output {
         Ok(out) if out.status.success() => {
