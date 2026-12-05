@@ -26,7 +26,8 @@ pub struct DiskScanProgress {
 
 pub struct DiskAnalyzer {
     state: Arc<Mutex<DiskScanProgress>>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Mutex<Arc<AtomicBool>>>,
+    generation: Arc<AtomicU64>,
     files_counter: Arc<AtomicU64>,
     bytes_counter: Arc<AtomicU64>,
 }
@@ -35,19 +36,33 @@ impl DiskAnalyzer {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(DiskScanProgress::default())),
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
+            generation: Arc::new(AtomicU64::new(0)),
             files_counter: Arc::new(AtomicU64::new(0)),
             bytes_counter: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(tok) = self.cancel.lock() {
+            tok.store(true, Ordering::SeqCst);
+        }
+        if let Ok(mut g) = self.state.lock() {
+            if g.running {
+                g.running = false;
+                g.error = Some("Scan cancelled".to_string());
+            }
+        }
     }
 
     pub fn start_scan(&self, root: PathBuf) {
-        self.cancel.store(true, Ordering::SeqCst);
         let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut prev) = self.cancel.lock() {
+            prev.store(true, Ordering::SeqCst);
+            *prev = Arc::clone(&cancel);
+        }
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_ref = Arc::clone(&self.generation);
         let state = Arc::clone(&self.state);
         let files_c = Arc::clone(&self.files_counter);
         let bytes_c = Arc::clone(&self.bytes_counter);
@@ -71,20 +86,28 @@ impl DiskAnalyzer {
             .spawn(move || {
                 let start = std::time::Instant::now();
                 if !root.exists() {
-                    if let Ok(mut g) = state.lock() {
-                        g.running = false;
-                        g.error = Some(format!("Path does not exist: {}", root.display()));
+                    if gen_ref.load(Ordering::SeqCst) == my_gen {
+                        if let Ok(mut g) = state.lock() {
+                            g.running = false;
+                            g.error = Some(format!("Path does not exist: {}", root.display()));
+                        }
                     }
                     return;
                 }
                 let node = scan_dir(&root, 0, 2, &cancel, &files_c, &bytes_c);
+                let was_cancelled = cancel.load(Ordering::SeqCst);
                 let elapsed = start.elapsed().as_millis() as u64;
-                if let Ok(mut g) = state.lock() {
-                    g.running = false;
-                    g.files_scanned = files_c.load(Ordering::Relaxed);
-                    g.bytes_scanned = bytes_c.load(Ordering::Relaxed);
-                    g.elapsed_ms = elapsed;
-                    g.result = Some(node);
+                if gen_ref.load(Ordering::SeqCst) == my_gen {
+                    if let Ok(mut g) = state.lock() {
+                        g.running = false;
+                        g.files_scanned = files_c.load(Ordering::Relaxed);
+                        g.bytes_scanned = bytes_c.load(Ordering::Relaxed);
+                        g.elapsed_ms = elapsed;
+                        if was_cancelled {
+                            g.error = Some("Scan cancelled (partial result)".to_string());
+                        }
+                        g.result = Some(node);
+                    }
                 }
             });
     }

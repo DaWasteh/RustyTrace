@@ -1463,13 +1463,12 @@ pub fn draw_disk_treemap(
     painter.rect_filled(rect, Rounding::same(6.0), p.chart_bg);
     painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, p.border));
 
-    let items: Vec<&DiskItem> = root
+    let positive: Vec<&DiskItem> = root
         .children
         .iter()
         .filter(|c| c.size_bytes > 0)
-        .take(24)
         .collect();
-    if items.is_empty() {
+    if positive.is_empty() {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -1478,6 +1477,28 @@ pub fn draw_disk_treemap(
             p.text_muted,
         );
         return None;
+    }
+
+    let top_n = 24usize;
+    let shown_bytes: u64 = positive.iter().take(top_n).map(|c| c.size_bytes).sum();
+    let tail_count = positive.len().saturating_sub(top_n);
+    let tail_files: u64 = positive.iter().skip(top_n).map(|c| c.file_count).sum();
+    let other_bytes = root.size_bytes.saturating_sub(shown_bytes);
+    let other_bucket = (other_bytes > 0).then(|| DiskItem {
+        name: if tail_count > 0 {
+            format!("Other ({tail_count}+ items)")
+        } else {
+            "Other (smaller items)".to_string()
+        },
+        path: root.path.clone(),
+        size_bytes: other_bytes,
+        file_count: tail_files,
+        is_dir: false,
+        children: Vec::new(),
+    });
+    let mut items: Vec<&DiskItem> = positive.into_iter().take(top_n).collect();
+    if let Some(ref ob) = other_bucket {
+        items.push(ob);
     }
 
     let mut rects = Vec::with_capacity(items.len());

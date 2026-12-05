@@ -356,7 +356,7 @@ fn render_cpu_detail(
                 p,
                 "Cores / Threads",
                 &format!(
-                    "{}P / {}L",
+                    "{}C / {}T",
                     snap.hardware.cpu_physical_cores, snap.hardware.cpu_logical_cores
                 ),
                 p.cyan,

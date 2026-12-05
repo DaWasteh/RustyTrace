@@ -505,17 +505,17 @@ fn run_hub_loop(
     let mut components = Components::new_with_refreshed_list();
     let mut users = Users::new_with_refreshed_list();
 
+    let cpu_brand = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown CPU".to_string());
+
     let logical_cores = sys.cpus().len().max(1);
     let physical_cores = sys.physical_core_count().unwrap_or(logical_cores);
-    let core_kinds = platform::detect_core_topology(logical_cores);
-    let p_core_count = core_kinds
-        .iter()
-        .filter(|&&k| k == CoreKind::Performance)
-        .count();
-    let e_core_count = core_kinds
-        .iter()
-        .filter(|&&k| k == CoreKind::Efficiency)
-        .count();
+    let (core_kinds, p_core_count, e_core_count) =
+        platform::detect_core_topology_with_physical(logical_cores, physical_cores, &cpu_brand);
     let (motherboard, bios) = platform::read_board_bios();
 
     let mut firewall = FirewallManager::new(RuleEngine::global());
@@ -523,13 +523,6 @@ fn run_hub_loop(
     let mut app_history = AppHistoryTracker::load_default();
     let mut flight_recorder =
         FlightRecorder::new(cfg.flight_recorder_seconds, cfg.cpu_spike_threshold);
-
-    let cpu_brand = sys
-        .cpus()
-        .first()
-        .map(|c| c.brand().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Unknown CPU".to_string());
 
     let hostname = System::host_name().unwrap_or_else(|| "localhost".to_string());
     let hardware = HardwareInfo {
@@ -586,16 +579,18 @@ fn run_hub_loop(
     let mut net_session_rx: u64 = 0;
     let mut net_session_tx: u64 = 0;
 
-    // On-demand cached slow OS views
-    let mut services_cache: Vec<ServiceEntry> = Vec::new();
-    let mut services_loaded = false;
-    let mut startup_cache: Vec<StartupEntry> = Vec::new();
-    let mut startup_loaded = false;
-    let mut installed_cache: Vec<InstalledApp> = Vec::new();
-    let mut installed_loaded = false;
+    // On-demand slow OS views executed asynchronously on worker threads (NEVER stall telemetry!)
+    // Tuple: `(in_flight, loaded, entries)`
+    let services_shared: Arc<RwLock<(bool, bool, Vec<ServiceEntry>)>> =
+        Arc::new(RwLock::new((false, false, Vec::new())));
+    let startup_shared: Arc<RwLock<(bool, bool, Vec<StartupEntry>)>> =
+        Arc::new(RwLock::new((false, false, Vec::new())));
+    let installed_shared: Arc<RwLock<(bool, bool, Vec<InstalledApp>)>> =
+        Arc::new(RwLock::new((false, false, Vec::new())));
     let mut user_sessions_cache: Vec<UserSession> = platform::list_user_sessions();
     let smart_shared: Arc<RwLock<(bool, Vec<DriveSmartInfo>)>> =
         Arc::new(RwLock::new((false, Vec::new())));
+    let async_feedback: Arc<RwLock<Option<(u64, bool, String)>>> = Arc::new(RwLock::new(None));
 
     // Initial DNS refresh on warm-up
     dns_cache::refresh_dns_cache();
@@ -609,7 +604,8 @@ fn run_hub_loop(
         let interval = Duration::from_millis(cfg.refresh_interval_ms.clamp(250, 5000));
         let wait_until = last_tick_instant + interval;
 
-        // Drain UI commands responsively (~40ms polling so rule clicks feel instant!)
+        // Drain UI commands responsively (~50ms polling so rule clicks feel instant!)
+        // WITHOUT forcing out-of-cadence telemetry samples (preserves exact rate & LogTimeSeries timing!).
         loop {
             if stop.load(Ordering::Relaxed) {
                 let _ = app_history.save();
@@ -628,23 +624,51 @@ fn run_hub_loop(
                         &mut cfg,
                         &mut firewall,
                         &mut conn_state,
-                        &mut services_cache,
-                        &mut services_loaded,
-                        &mut startup_cache,
-                        &mut startup_loaded,
-                        &mut installed_cache,
-                        &mut installed_loaded,
+                        &services_shared,
+                        &startup_shared,
+                        &installed_shared,
                         &mut user_sessions_cache,
                         &smart_shared,
+                        &async_feedback,
                         &mut app_history,
                         &mut flight_recorder,
                     );
                     if let Some((ok, msg)) = fb {
                         last_feedback = Some((current_timestamp_ms(), ok, msg));
                     }
-                    force_immediate_sample = true;
+                    // Immediately mirror rule/flight/feedback updates into `shared_snap`
+                    // without advancing `tick` or injecting skewed sub-interval samples!
+                    if tick > 0 {
+                        let cur = shared_snap.read().ok().map(|g| (**g).clone());
+                        if let Some(mut patched) = cur {
+                            let fw_sum = firewall.summary();
+                            patched.rules = firewall.engine.get_rules();
+                            patched.rule_states = firewall.all_states();
+                            patched.firewall_events = firewall.events();
+                            patched.firewall_summary = fw_sum;
+                            patched.sockets_killed = firewall.sockets_killed;
+                            patched.flight_recording = flight_recorder.recording;
+                            patched.flight_capacity = flight_recorder.capacity();
+                            patched.flight_frames = flight_recorder.snapshot_frames();
+                            patched.refresh_interval_ms = cfg.refresh_interval_ms;
+                            patched.user_sessions = user_sessions_cache.clone();
+                            let (hist_since, hist_entries) = app_history.snapshot();
+                            patched.app_history_since_ms = hist_since;
+                            patched.app_history = hist_entries;
+                            if let Some(af) = async_feedback.write().ok().and_then(|mut g| g.take()) {
+                                last_feedback = Some(af);
+                            }
+                            patched.last_feedback = last_feedback.clone();
+                            if let Ok(mut w) = shared_snap.write() {
+                                *w = Arc::new(patched);
+                            }
+                        }
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(af) = async_feedback.write().ok().and_then(|mut g| g.take()) {
+                        last_feedback = Some(af);
+                    }
                     if force_immediate_sample || Instant::now() >= wait_until {
                         break;
                     }
@@ -1460,6 +1484,22 @@ fn run_hub_loop(
             .map(|g| g.clone())
             .unwrap_or((false, Vec::new()));
 
+        let (_, services_loaded, services_list) = services_shared
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or((false, false, Vec::new()));
+        let (_, startup_loaded, startup_list) = startup_shared
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or((false, false, Vec::new()));
+        let (_, installed_loaded, installed_list) = installed_shared
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or((false, false, Vec::new()));
+        if let Some(af) = async_feedback.write().ok().and_then(|mut g| g.take()) {
+            last_feedback = Some(af);
+        }
+
         let fw_summary = firewall.summary();
         let mut hw = hardware.clone();
         hw.network_telemetry_mode = net_mon.mode_label();
@@ -1541,11 +1581,11 @@ fn run_hub_loop(
             flight_frames: flight_recorder.snapshot_frames(),
             flight_recording: flight_recorder.recording,
             flight_capacity: flight_recorder.capacity(),
-            services: services_cache.clone(),
+            services: services_list,
             services_loaded,
-            startup_apps: startup_cache.clone(),
+            startup_apps: startup_list,
             startup_loaded,
-            installed_apps: installed_cache.clone(),
+            installed_apps: installed_list,
             installed_loaded,
             user_sessions: user_sessions_cache.clone(),
             drive_smart: smart_list,
@@ -1566,14 +1606,12 @@ fn handle_command(
     cfg: &mut AppConfig,
     firewall: &mut FirewallManager,
     conn_state: &mut HashMap<String, PrevConnState>,
-    services_cache: &mut Vec<ServiceEntry>,
-    services_loaded: &mut bool,
-    startup_cache: &mut Vec<StartupEntry>,
-    startup_loaded: &mut bool,
-    installed_cache: &mut Vec<InstalledApp>,
-    installed_loaded: &mut bool,
+    services_shared: &Arc<RwLock<(bool, bool, Vec<ServiceEntry>)>>,
+    startup_shared: &Arc<RwLock<(bool, bool, Vec<StartupEntry>)>>,
+    installed_shared: &Arc<RwLock<(bool, bool, Vec<InstalledApp>)>>,
     user_sessions_cache: &mut Vec<UserSession>,
     smart_shared: &Arc<RwLock<(bool, Vec<DriveSmartInfo>)>>,
+    async_feedback: &Arc<RwLock<Option<(u64, bool, String)>>>,
     app_history: &mut AppHistoryTracker,
     flight_recorder: &mut FlightRecorder,
 ) -> Option<(bool, String)> {
@@ -1643,36 +1681,109 @@ fn handle_command(
             ))
         }
         HubCommand::RefreshServices => {
-            *services_cache = platform::list_services();
-            *services_loaded = true;
+            let busy = services_shared.read().map(|g| g.0).unwrap_or(false);
+            if !busy {
+                if let Ok(mut w) = services_shared.write() {
+                    w.0 = true;
+                }
+                let ss = Arc::clone(services_shared);
+                let _ = std::thread::Builder::new()
+                    .name("rt-services".to_string())
+                    .spawn(move || {
+                        let list = platform::list_services();
+                        if let Ok(mut w) = ss.write() {
+                            w.0 = false;
+                            w.1 = true;
+                            w.2 = list;
+                        }
+                    });
+            }
             None
         }
         HubCommand::ControlService { name, action } => {
-            let res = platform::control_service(&name, action);
-            *services_cache = platform::list_services();
-            *services_loaded = true;
-            match res {
-                Ok(m) => Some((true, m)),
-                Err(e) => Some((false, e)),
-            }
+            let ss = Arc::clone(services_shared);
+            let fb = Arc::clone(async_feedback);
+            let _ = std::thread::Builder::new()
+                .name("rt-svc-ctrl".to_string())
+                .spawn(move || {
+                    let res = platform::control_service(&name, action);
+                    let list = platform::list_services();
+                    if let Ok(mut w) = ss.write() {
+                        w.0 = false;
+                        w.1 = true;
+                        w.2 = list;
+                    }
+                    let msg = match res {
+                        Ok(m) => (current_timestamp_ms(), true, m),
+                        Err(e) => (current_timestamp_ms(), false, e),
+                    };
+                    if let Ok(mut w) = fb.write() {
+                        *w = Some(msg);
+                    }
+                });
+            None
         }
         HubCommand::RefreshStartup => {
-            *startup_cache = platform::list_startup_apps();
-            *startup_loaded = true;
+            let busy = startup_shared.read().map(|g| g.0).unwrap_or(false);
+            if !busy {
+                if let Ok(mut w) = startup_shared.write() {
+                    w.0 = true;
+                }
+                let ss = Arc::clone(startup_shared);
+                let _ = std::thread::Builder::new()
+                    .name("rt-startup".to_string())
+                    .spawn(move || {
+                        let list = platform::list_startup_apps();
+                        if let Ok(mut w) = ss.write() {
+                            w.0 = false;
+                            w.1 = true;
+                            w.2 = list;
+                        }
+                    });
+            }
             None
         }
         HubCommand::ToggleStartup { entry, enable } => {
-            let res = platform::toggle_startup_app(&entry, enable);
-            *startup_cache = platform::list_startup_apps();
-            *startup_loaded = true;
-            match res {
-                Ok(m) => Some((true, m)),
-                Err(e) => Some((false, e)),
-            }
+            let ss = Arc::clone(startup_shared);
+            let fb = Arc::clone(async_feedback);
+            let _ = std::thread::Builder::new()
+                .name("rt-startup-tgl".to_string())
+                .spawn(move || {
+                    let res = platform::toggle_startup_app(&entry, enable);
+                    let list = platform::list_startup_apps();
+                    if let Ok(mut w) = ss.write() {
+                        w.0 = false;
+                        w.1 = true;
+                        w.2 = list;
+                    }
+                    let msg = match res {
+                        Ok(m) => (current_timestamp_ms(), true, m),
+                        Err(e) => (current_timestamp_ms(), false, e),
+                    };
+                    if let Ok(mut w) = fb.write() {
+                        *w = Some(msg);
+                    }
+                });
+            None
         }
         HubCommand::RefreshInstalledApps => {
-            *installed_cache = platform::list_installed_apps();
-            *installed_loaded = true;
+            let busy = installed_shared.read().map(|g| g.0).unwrap_or(false);
+            if !busy {
+                if let Ok(mut w) = installed_shared.write() {
+                    w.0 = true;
+                }
+                let ss = Arc::clone(installed_shared);
+                let _ = std::thread::Builder::new()
+                    .name("rt-apps".to_string())
+                    .spawn(move || {
+                        let list = platform::list_installed_apps();
+                        if let Ok(mut w) = ss.write() {
+                            w.0 = false;
+                            w.1 = true;
+                            w.2 = list;
+                        }
+                    });
+            }
             None
         }
         HubCommand::RefreshSmart => {

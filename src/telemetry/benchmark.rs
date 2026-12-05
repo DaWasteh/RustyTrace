@@ -159,7 +159,7 @@ impl BenchmarkRunner {
             g.running = true;
             g.progress = 0.1;
             g.last_error = None;
-            g.current_label = "Running Memory Bandwidth Benchmark (128 MB)...".to_string();
+            g.current_label = "Running Memory Bandwidth Benchmark (256 MB, DRAM)...".to_string();
         }
         let state = Arc::clone(&self.state);
         let hpath = self.history_path.clone();
@@ -168,7 +168,8 @@ impl BenchmarkRunner {
             .name("rt-bench-mem".to_string())
             .spawn(move || {
                 let start_all = Instant::now();
-                let bytes: usize = 128 * 1024 * 1024;
+                // 256 MB per buffer (512 MB total working set) exceeds modern L3 / 3D V-Cache
+                let bytes: usize = 256 * 1024 * 1024;
                 let count = bytes / 8;
                 let mut src = vec![0u64; count];
                 let mut dst = vec![0u64; count];
@@ -212,11 +213,11 @@ impl BenchmarkRunner {
 
                 let res = BenchmarkResult {
                     timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                    kind: "Memory (128 MB)".to_string(),
+                    kind: "Memory (256 MB 1T)".to_string(),
                     primary_value: format!("{copy_gbps:.2} GB/s copy"),
                     score: (copy_gbps * 1000.0) as u64,
                     detail: format!(
-                        "Write: {write_gbps:.2} GB/s | Read: {read_gbps:.2} GB/s | Copy: {copy_gbps:.2} GB/s"
+                        "256 MB working set (1T) · Write: {write_gbps:.2} GB/s | Read: {read_gbps:.2} GB/s | Copy: {copy_gbps:.2} GB/s"
                     ),
                     duration_ms: start_all.elapsed().as_millis() as u64,
                 };
@@ -251,39 +252,106 @@ impl BenchmarkRunner {
                 let start_all = Instant::now();
                 let file_path = dir.join(format!("rustytrace_bench_{}.tmp", uuid::Uuid::new_v4()));
                 let total_bytes: usize = 64 * 1024 * 1024;
-                let block = vec![0xA5u8; 1024 * 1024];
+                // 4096-byte page-aligned 1 MB buffer required by Windows FILE_FLAG_NO_BUFFERING
+                #[repr(align(4096))]
+                struct AlignedPage(#[allow(dead_code)] [u8; 4096]);
+                let pages = 256usize; // 256 * 4096 = 1 MiB
+                let mut w_pages: Vec<AlignedPage> = (0..pages)
+                    .map(|_| AlignedPage([0xA5u8; 4096]))
+                    .collect();
+                let block: &[u8] = unsafe {
+                    std::slice::from_raw_parts(
+                        w_pages.as_mut_ptr() as *const u8,
+                        pages * 4096,
+                    )
+                };
 
-                let outcome: std::io::Result<(f64, f64)> = (|| {
+                let outcome: std::io::Result<(f64, f64, bool)> = (|| {
+                    #[allow(unused_mut)]
+                    let mut unbuffered = false;
                     let tw = Instant::now();
                     {
+                        #[cfg(windows)]
+                        let mut f = {
+                            use std::os::windows::fs::OpenOptionsExt;
+                            const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+                            const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+                            match std::fs::OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .truncate(true)
+                                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)
+                                .open(&file_path)
+                            {
+                                Ok(fh) => {
+                                    unbuffered = true;
+                                    fh
+                                }
+                                Err(_) => std::fs::File::create(&file_path)?,
+                            }
+                        };
+                        #[cfg(not(windows))]
                         let mut f = std::fs::File::create(&file_path)?;
+
                         for _ in 0..64 {
-                            f.write_all(&block)?;
+                            f.write_all(block)?;
                         }
-                        f.sync_all()?;
+                        if !unbuffered {
+                            f.sync_all()?;
+                        }
                     }
-                    let write_mbps = (total_bytes as f64 / tw.elapsed().as_secs_f64()) / (1024.0 * 1024.0);
+                    let write_mbps =
+                        (total_bytes as f64 / tw.elapsed().as_secs_f64()) / (1024.0 * 1024.0);
 
                     if let Ok(mut g) = state.lock() {
                         g.progress = 0.6;
                     }
 
+                    let mut r_pages: Vec<AlignedPage> = (0..pages)
+                        .map(|_| AlignedPage([0u8; 4096]))
+                        .collect();
+                    let rbuf: &mut [u8] = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            r_pages.as_mut_ptr() as *mut u8,
+                            pages * 4096,
+                        )
+                    };
+                    #[allow(unused_mut)]
+                    let mut read_unbuffered = false;
                     let tr = Instant::now();
-                    let mut rbuf = vec![0u8; 1024 * 1024];
                     let mut read_total = 0usize;
                     {
+                        #[cfg(windows)]
+                        let mut f = {
+                            use std::os::windows::fs::OpenOptionsExt;
+                            const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+                            match std::fs::OpenOptions::new()
+                                .read(true)
+                                .custom_flags(FILE_FLAG_NO_BUFFERING)
+                                .open(&file_path)
+                            {
+                                Ok(fh) => {
+                                    read_unbuffered = true;
+                                    fh
+                                }
+                                Err(_) => std::fs::File::open(&file_path)?,
+                            }
+                        };
+                        #[cfg(not(windows))]
                         let mut f = std::fs::File::open(&file_path)?;
+
                         loop {
-                            let n = f.read(&mut rbuf)?;
+                            let n = f.read(rbuf)?;
                             if n == 0 {
                                 break;
                             }
                             read_total += n;
                         }
                     }
-                    std::hint::black_box(&rbuf);
-                    let read_mbps = (read_total as f64 / tr.elapsed().as_secs_f64()) / (1024.0 * 1024.0);
-                    Ok((write_mbps, read_mbps))
+                    std::hint::black_box(&r_pages);
+                    let read_mbps =
+                        (read_total as f64 / tr.elapsed().as_secs_f64()) / (1024.0 * 1024.0);
+                    Ok((write_mbps, read_mbps, unbuffered && read_unbuffered))
                 })();
 
                 let _ = std::fs::remove_file(&file_path);
@@ -292,7 +360,12 @@ impl BenchmarkRunner {
                     g.running = false;
                     g.progress = 1.0;
                     match outcome {
-                        Ok((w, r)) => {
+                        Ok((w, r, direct)) => {
+                            let mode_lbl = if direct {
+                                "direct unbuffered I/O"
+                            } else {
+                                "OS-cached buffered I/O"
+                            };
                             g.current_label = "Completed".to_string();
                             g.history.insert(
                                 0,
@@ -304,7 +377,7 @@ impl BenchmarkRunner {
                                     primary_value: format!("W {w:.0} / R {r:.0} MB/s"),
                                     score: ((w + r) * 5.0) as u64,
                                     detail: format!(
-                                        "64 MB sequential sync write: {w:.1} MB/s | cached/seq read: {r:.1} MB/s"
+                                        "64 MB sequential ({mode_lbl}) · Write: {w:.1} MB/s | Read: {r:.1} MB/s"
                                     ),
                                     duration_ms: start_all.elapsed().as_millis() as u64,
                                 },

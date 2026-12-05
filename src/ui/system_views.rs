@@ -24,6 +24,10 @@ pub struct SystemViewsState {
     pub apps_search: String,
     pub scan_path: String,
     pub bench_dir: String,
+    svc_requested: bool,
+    startup_requested: bool,
+    apps_requested: bool,
+    smart_requested: bool,
 }
 
 impl Default for SystemViewsState {
@@ -42,6 +46,10 @@ impl Default for SystemViewsState {
             apps_search: String::new(),
             scan_path: default_scan,
             bench_dir: default_bench,
+            svc_requested: false,
+            startup_requested: false,
+            apps_requested: false,
+            smart_requested: false,
         }
     }
 }
@@ -166,7 +174,8 @@ pub fn render_services(
     hub: &TelemetryHub,
     state: &mut SystemViewsState,
 ) {
-    if !snap.services_loaded {
+    if !snap.services_loaded && !state.svc_requested {
+        state.svc_requested = true;
         hub.send(HubCommand::RefreshServices);
     }
 
@@ -316,7 +325,8 @@ pub fn render_startup_apps(
     hub: &TelemetryHub,
     state: &mut SystemViewsState,
 ) {
-    if !snap.startup_loaded {
+    if !snap.startup_loaded && !state.startup_requested {
+        state.startup_requested = true;
         hub.send(HubCommand::RefreshStartup);
     }
 
@@ -427,7 +437,8 @@ pub fn render_storage_smart(
     hub: &TelemetryHub,
     state: &mut SystemViewsState,
 ) {
-    if snap.drive_smart.is_empty() && !snap.smart_loading {
+    if snap.drive_smart.is_empty() && !snap.smart_loading && !state.smart_requested {
+        state.smart_requested = true;
         hub.send(HubCommand::RefreshSmart);
     }
 
@@ -650,7 +661,8 @@ pub fn render_users_and_apps(
     hub: &TelemetryHub,
     state: &mut SystemViewsState,
 ) {
-    if !snap.installed_loaded && !state.apps_tab_users {
+    if !snap.installed_loaded && !state.apps_tab_users && !state.apps_requested {
+        state.apps_requested = true;
         hub.send(HubCommand::RefreshInstalledApps);
     }
 

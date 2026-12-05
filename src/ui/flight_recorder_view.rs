@@ -12,6 +12,8 @@ use eframe::egui;
 pub struct FlightRecorderViewState {
     pub follow_live: bool,
     pub selected_idx: usize,
+    /// Pins paused replay to a specific `FlightFrame::seq` so rolling eviction never drifts the frame.
+    pub selected_seq: Option<u64>,
     pub status_msg: Option<String>,
 }
 
@@ -20,6 +22,7 @@ impl Default for FlightRecorderViewState {
         Self {
             follow_live: true,
             selected_idx: 0,
+            selected_seq: None,
             status_msg: None,
         }
     }
@@ -45,8 +48,19 @@ pub fn render(
 
     if state.follow_live {
         state.selected_idx = frames.len() - 1;
+        state.selected_seq = frames.last().map(|f| f.seq);
+    } else if let Some(target_seq) = state.selected_seq {
+        // Resolve by immutable `seq` so rolling `pop_front()` never drifts the inspected frame!
+        if let Some(pos) = frames.iter().position(|f| f.seq == target_seq) {
+            state.selected_idx = pos;
+        } else {
+            // Frame aged out of the ring buffer -> pin to oldest remaining frame
+            state.selected_idx = 0;
+            state.selected_seq = frames.first().map(|f| f.seq);
+        }
     } else {
         state.selected_idx = state.selected_idx.min(frames.len() - 1);
+        state.selected_seq = Some(frames[state.selected_idx].seq);
     }
 
     let spike_indices: Vec<usize> = frames
@@ -84,18 +98,22 @@ pub fn render(
             if ui.small_button("◀◀ -10").clicked() {
                 state.follow_live = false;
                 state.selected_idx = state.selected_idx.saturating_sub(10);
+                state.selected_seq = Some(frames[state.selected_idx].seq);
             }
             if ui.small_button("◀ -1").clicked() {
                 state.follow_live = false;
                 state.selected_idx = state.selected_idx.saturating_sub(1);
+                state.selected_seq = Some(frames[state.selected_idx].seq);
             }
             if ui.small_button("+1 ▶").clicked() {
                 state.follow_live = false;
                 state.selected_idx = (state.selected_idx + 1).min(frames.len() - 1);
+                state.selected_seq = Some(frames[state.selected_idx].seq);
             }
             if ui.small_button("+10 ▶▶").clicked() {
                 state.follow_live = false;
                 state.selected_idx = (state.selected_idx + 10).min(frames.len() - 1);
+                state.selected_seq = Some(frames[state.selected_idx].seq);
             }
             if ui
                 .selectable_label(state.follow_live, "Follow Live")
@@ -103,6 +121,7 @@ pub fn render(
             {
                 state.follow_live = true;
                 state.selected_idx = frames.len() - 1;
+                state.selected_seq = Some(frames[state.selected_idx].seq);
             }
             ui.separator();
 
@@ -113,6 +132,7 @@ pub fn render(
                 if let Some(&idx) = spike_indices.iter().rev().find(|&&i| i < state.selected_idx) {
                     state.follow_live = false;
                     state.selected_idx = idx;
+                    state.selected_seq = Some(frames[state.selected_idx].seq);
                 }
             }
             if ui
@@ -122,6 +142,7 @@ pub fn render(
                 if let Some(&idx) = spike_indices.iter().find(|&&i| i > state.selected_idx) {
                     state.follow_live = false;
                     state.selected_idx = idx;
+                    state.selected_seq = Some(frames[state.selected_idx].seq);
                 }
             }
             badge_pill(
@@ -194,6 +215,7 @@ pub fn render(
             *time_axis,
         ) {
             state.follow_live = false;
+            state.selected_seq = frames.get(state.selected_idx).map(|f| f.seq);
         }
     });
 

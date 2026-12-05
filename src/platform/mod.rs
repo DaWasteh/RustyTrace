@@ -393,6 +393,34 @@ pub fn detect_core_topology(logical_count: usize) -> Vec<CoreKind> {
     }
 }
 
+/// Detect per-logical-core topology plus **physical** `(p_core_count, e_core_count)`.
+pub fn detect_core_topology_with_physical(
+    logical_count: usize,
+    physical_count: usize,
+    cpu_brand: &str,
+) -> (Vec<CoreKind>, usize, usize) {
+    #[cfg(windows)]
+    {
+        let _ = physical_count;
+        windows::system_info::detect_core_topology_with_physical(logical_count, cpu_brand)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cpu_brand;
+        let kinds = detect_core_topology(logical_count);
+        let p_log = kinds.iter().filter(|&&k| k == CoreKind::Performance).count();
+        let e_log = kinds.iter().filter(|&&k| k == CoreKind::Efficiency).count();
+        // On non-Windows HT hybrid CPUs (where E-cores lack SMT), `p_log - e_extra = p_phys`.
+        if p_log > 0 && e_log > 0 && physical_count < logical_count {
+            let smt_threads = logical_count.saturating_sub(physical_count);
+            let p_phys = p_log.saturating_sub(smt_threads).max(1);
+            (kinds, p_phys, e_log)
+        } else {
+            (kinds, p_log, e_log)
+        }
+    }
+}
+
 /// Sample all GPUs (multi-GPU aware).
 pub fn sample_gpus() -> Vec<GpuMetric> {
     #[cfg(windows)]

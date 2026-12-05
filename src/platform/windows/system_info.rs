@@ -51,13 +51,26 @@ fn wide_slice_to_string(slice: &[u16]) -> String {
 // ── CPU P-Core / E-Core Topology ────────────────────────────────────────────
 
 pub fn detect_core_topology(logical_count: usize) -> Vec<CoreKind> {
+    detect_core_topology_with_physical(logical_count, "").0
+}
+
+/// Detect per-logical-core topology (multi-group aware, ignores homogeneous AMD CPUs)
+/// AND return exact **physical** `(p_core_count, e_core_count)` by deduplicating `(Group, CoreIndex)`.
+pub fn detect_core_topology_with_physical(
+    logical_count: usize,
+    cpu_brand: &str,
+) -> (Vec<CoreKind>, usize, usize) {
     let mut result = vec![CoreKind::Standard; logical_count];
+    if cpu_brand.to_ascii_lowercase().contains("amd") {
+        // Guard against Zen CPUs without true hybrid P/E architectures exposing varying scheduler scores
+        return (result, 0, 0);
+    }
     let mut needed = 0u32;
     unsafe {
         let _ = GetSystemCpuSetInformation(None, 0, &mut needed, None, Some(0));
     }
     if needed == 0 {
-        return result;
+        return (result, 0, 0);
     }
     let mut buf = vec![0u8; needed as usize];
     let ok = unsafe {
@@ -71,10 +84,12 @@ pub fn detect_core_topology(logical_count: usize) -> Vec<CoreKind> {
         .as_bool()
     };
     if !ok {
-        return result;
+        return (result, 0, 0);
     }
 
-    let mut classes: Vec<(usize, u8)> = Vec::new();
+    // Tuple: (group, logical_idx_in_group, core_idx_in_group, efficiency_class)
+    let mut entries: Vec<(u16, usize, u8, u8)> = Vec::new();
+    let mut group_max_idx: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
     let mut offset = 0usize;
     while offset + 8 <= needed as usize {
         let info = unsafe { &*(buf.as_ptr().add(offset) as *const SYSTEM_CPU_SET_INFORMATION) };
@@ -84,31 +99,48 @@ pub fn detect_core_topology(logical_count: usize) -> Vec<CoreKind> {
         // CpuSetInformation == 0
         if info.Type.0 == 0 {
             let cs = unsafe { &info.Anonymous.CpuSet };
-            let idx = cs.LogicalProcessorIndex as usize;
-            let eff = cs.EfficiencyClass;
-            if idx < logical_count {
-                classes.push((idx, eff));
-            }
+            let grp = cs.Group;
+            let lidx = cs.LogicalProcessorIndex as usize;
+            let e = group_max_idx.entry(grp).or_insert(0);
+            *e = (*e).max(lidx + 1);
+            entries.push((grp, lidx, cs.CoreIndex, cs.EfficiencyClass));
         }
         offset += info.Size as usize;
     }
 
-    if classes.is_empty() {
-        return result;
+    if entries.is_empty() {
+        return (result, 0, 0);
     }
-    let min_eff = classes.iter().map(|(_, e)| *e).min().unwrap_or(0);
-    let max_eff = classes.iter().map(|(_, e)| *e).max().unwrap_or(0);
+    let min_eff = entries.iter().map(|t| t.3).min().unwrap_or(0);
+    let max_eff = entries.iter().map(|t| t.3).max().unwrap_or(0);
     if min_eff == max_eff {
-        return result; // Homogeneous CPU (all Standard cores)
+        return (result, 0, 0); // Homogeneous CPU (all Standard cores)
     }
-    for (idx, eff) in classes {
-        result[idx] = if eff == max_eff {
+
+    // Build deterministic per-group linear offsets for >64-thread multi-group CPUs
+    let mut group_offsets: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+    let mut running = 0usize;
+    for (grp, count) in group_max_idx {
+        group_offsets.insert(grp, running);
+        running += count;
+    }
+
+    let mut p_phys: std::collections::HashSet<(u16, u8)> = std::collections::HashSet::new();
+    let mut e_phys: std::collections::HashSet<(u16, u8)> = std::collections::HashSet::new();
+    for (grp, lidx, cidx, eff) in entries {
+        let global_idx = group_offsets.get(&grp).copied().unwrap_or(0) + lidx;
+        let kind = if eff == max_eff {
+            p_phys.insert((grp, cidx));
             CoreKind::Performance
         } else {
+            e_phys.insert((grp, cidx));
             CoreKind::Efficiency
         };
+        if global_idx < logical_count {
+            result[global_idx] = kind;
+        }
     }
-    result
+    (result, p_phys.len(), e_phys.len())
 }
 
 // ── Multi-GPU Telemetry (DXGI + PDH GPU Engine Counters) ────────────────────
