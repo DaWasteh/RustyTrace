@@ -254,6 +254,7 @@ pub fn set_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), S
         ProcessPriority::Normal => 0,
         ProcessPriority::AboveNormal => -5,
         ProcessPriority::High => -10,
+        ProcessPriority::Realtime => -20,
     };
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) } == 0 {
         Ok(())

@@ -1,5 +1,5 @@
 //! TMOG-style Precision Process Manager (Persistent Identity + Flat / Tree / Grouped + Inspector Drawer).
-use crate::platform::ProcessPriority;
+use crate::platform::{CoreKind, ProcessPriority};
 use crate::telemetry::{HubCommand, ProcessIdentity, RichProcess, TelemetryHub, TelemetrySnapshot};
 use crate::types::{GraphStyle, TimeAxisMode};
 use crate::ui::charts::{
@@ -32,6 +32,13 @@ pub enum ProcSortCol {
     Uptime,
 }
 
+pub struct AffinityModal {
+    pub pid: u32,
+    pub name: String,
+    pub mask: u64,
+    pub sys_mask: u64,
+}
+
 pub struct ProcessesViewState {
     pub mode: ProcViewMode,
     pub search: String,
@@ -41,6 +48,8 @@ pub struct ProcessesViewState {
     pub selected: Option<ProcessIdentity>,
     pub cached_priority: Option<(u32, Option<ProcessPriority>)>,
     pub confirm_kill_pid: Option<u32>,
+    pub confirm_tree_pid: Option<u32>,
+    pub affinity_modal: Option<AffinityModal>,
 }
 
 impl Default for ProcessesViewState {
@@ -54,12 +63,15 @@ impl Default for ProcessesViewState {
             selected: None,
             cached_priority: None,
             confirm_kill_pid: None,
+            confirm_tree_pid: None,
+            affinity_modal: None,
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render(
+    ctx: &egui::Context,
     ui: &mut egui::Ui,
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
@@ -68,6 +80,7 @@ pub fn render(
     kill_existing: bool,
     graph_style: &mut GraphStyle,
     time_axis: TimeAxisMode,
+    open_run_dialog: &mut bool,
 ) -> (Option<OpenRuleRequest>, bool) {
     let mut open_rule = None;
     let mut style_changed = false;
@@ -91,6 +104,13 @@ pub fn render(
             ui.checkbox(&mut state.network_only, "With Network");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Run Task...")
+                    .on_hover_text("Neuen Prozess / Befehl starten (Ctrl+Shift+R)")
+                    .clicked()
+                {
+                    *open_run_dialog = true;
+                }
                 badge_pill(
                     ui,
                     &format!(
@@ -157,9 +177,32 @@ pub fn render(
         if state.sort_asc { ord } else { ord.reverse() }
     });
 
-    // Build flattened display list (with indent depth for Tree mode)
-    let tree_rows: Vec<(usize, &RichProcess)> = if state.mode == ProcViewMode::Tree && q.is_empty() {
-        build_process_tree(&filtered)
+    // Build flattened display list (Tree mode preserves full ancestor chain even while searching!)
+    let tree_rows: Vec<(usize, &RichProcess)> = if state.mode == ProcViewMode::Tree {
+        if q.is_empty() {
+            build_process_tree(&filtered)
+        } else {
+            let by_pid: HashMap<u32, &RichProcess> =
+                snap.processes.iter().map(|pr| (pr.pid, pr)).collect();
+            let mut keep: HashSet<u32> = HashSet::new();
+            for pr in &filtered {
+                let mut cur = Some(pr.pid);
+                let mut hops = 0usize;
+                while let Some(pid) = cur {
+                    if !keep.insert(pid) || hops > 64 {
+                        break;
+                    }
+                    hops += 1;
+                    cur = by_pid.get(&pid).and_then(|node| node.parent_pid);
+                }
+            }
+            let with_ancestors: Vec<&RichProcess> = snap
+                .processes
+                .iter()
+                .filter(|pr| keep.contains(&pr.pid))
+                .collect();
+            build_process_tree(&with_ancestors)
+        }
     } else {
         filtered.iter().map(|&pr| (0, pr)).collect()
     };
@@ -204,6 +247,7 @@ pub fn render(
         }
     });
 
+    draw_affinity_modal(ctx, p, snap, hub, state);
     (open_rule, style_changed)
 }
 
@@ -545,14 +589,19 @@ fn render_inspector(
             .max_height((view_h - 68.0).max(160.0))
             .show(ui, |ui| {
                 ui.label(egui::RichText::new(&pr.name).size(15.5).strong());
-                ui.label(
-                    egui::RichText::new(format!(
-                        "PID {}  ·  StartID {}  ·  {}",
-                        pr.pid, pr.identity.start_time, pr.status
-                    ))
-                    .font(mono(9.5))
-                    .color(p.text_muted),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "PID {}  ·  StartID {}  ·  {}",
+                            pr.pid, pr.identity.start_time, pr.status
+                        ))
+                        .font(mono(9.5))
+                        .color(p.text_muted),
+                    );
+                    if pr.status == "Suspended" {
+                        badge_pill(ui, "SUSPENDED", p.amber);
+                    }
+                });
                 if !pr.exe_path.is_empty() {
                     ui.add_space(3.0);
                     ui.label(
@@ -713,17 +762,45 @@ fn render_inspector(
                             .clicked()
                         {
                             state.confirm_kill_pid = Some(pr.pid);
+                            state.confirm_tree_pid = None;
                         }
-                        if ui.small_button("Suspend").clicked() {
+                        if state.confirm_tree_pid == Some(pr.pid) {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Confirm Tree")
+                                            .size(10.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(p.red),
+                                )
+                                .clicked()
+                            {
+                                hub.send(HubCommand::ProcessTerminateTree { pid: pr.pid });
+                                state.confirm_tree_pid = None;
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                state.confirm_tree_pid = None;
+                            }
+                        } else if ui
+                            .small_button("End Tree")
+                            .on_hover_text("Prozess und alle Kindprozesse rekursiv beenden")
+                            .clicked()
+                        {
+                            state.confirm_tree_pid = Some(pr.pid);
+                            state.confirm_kill_pid = None;
+                        }
+                        if pr.status == "Suspended" {
+                            if ui.small_button("Resume").clicked() {
+                                hub.send(HubCommand::ProcessSuspend {
+                                    pid: pr.pid,
+                                    suspend: false,
+                                });
+                            }
+                        } else if ui.small_button("Suspend").clicked() {
                             hub.send(HubCommand::ProcessSuspend {
                                 pid: pr.pid,
                                 suspend: true,
-                            });
-                        }
-                        if ui.small_button("Resume").clicked() {
-                            hub.send(HubCommand::ProcessSuspend {
-                                pid: pr.pid,
-                                suspend: false,
                             });
                         }
                     }
@@ -733,10 +810,11 @@ fn render_inspector(
                 });
 
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Priority:").size(10.5).color(p.text_muted));
                     egui::ComboBox::from_id_salt("proc_prio_cb")
                         .selected_text(cur_prio.map(|x| x.label()).unwrap_or("Unknown"))
+                        .width(105.0)
                         .show_ui(ui, |ui| {
                             for &prio in ProcessPriority::ALL {
                                 if ui.selectable_label(cur_prio == Some(prio), prio.label()).clicked()
@@ -749,6 +827,54 @@ fn render_inspector(
                                 }
                             }
                         });
+                    if ui
+                        .small_button("Affinity...")
+                        .on_hover_text("CPU-Kern-Affinität (P/E-Cores) festlegen")
+                        .clicked()
+                    {
+                        if let Some((pm, sm)) = crate::platform::get_process_affinity(pr.pid) {
+                            state.affinity_modal = Some(AffinityModal {
+                                pid: pr.pid,
+                                name: pr.name.clone(),
+                                mask: pm,
+                                sys_mask: sm,
+                            });
+                        } else {
+                            let n = snap.hardware.cpu_logical_cores.min(64);
+                            let all = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+                            state.affinity_modal = Some(AffinityModal {
+                                pid: pr.pid,
+                                name: pr.name.clone(),
+                                mask: all,
+                                sys_mask: all,
+                            });
+                        }
+                    }
+                    #[cfg(windows)]
+                    if !pr.is_self {
+                        if ui
+                            .small_button("EcoQoS On")
+                            .on_hover_text("Windows Efficiency Mode (EcoQoS + Idle Priority) aktivieren")
+                            .clicked()
+                        {
+                            hub.send(HubCommand::ProcessSetEfficiency {
+                                pid: pr.pid,
+                                enabled: true,
+                            });
+                            state.cached_priority = Some((pr.pid, Some(ProcessPriority::Idle)));
+                        }
+                        if ui
+                            .small_button("Eco Off")
+                            .on_hover_text("Efficiency Mode deaktivieren (Normal QoS)")
+                            .clicked()
+                        {
+                            hub.send(HubCommand::ProcessSetEfficiency {
+                                pid: pr.pid,
+                                enabled: false,
+                            });
+                            state.cached_priority = Some((pr.pid, Some(ProcessPriority::Normal)));
+                        }
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -831,6 +957,9 @@ fn render_inspector(
                     ui.add_space(8.0);
                     ui.separator();
                     ui.collapsing("Command Line", |ui| {
+                        if ui.small_button("Copy").clicked() {
+                            ui.output_mut(|o| o.copied_text = pr.cmdline.clone());
+                        }
                         ui.label(
                             egui::RichText::new(&pr.cmdline)
                                 .font(mono(9.0))
@@ -906,7 +1035,7 @@ fn build_process_tree<'a>(procs: &[&'a RichProcess]) -> Vec<(usize, &'a RichProc
         visited: &mut HashSet<u32>,
         out: &mut Vec<(usize, &'a RichProcess)>,
     ) {
-        if !visited.insert(node.pid) || depth > 16 {
+        if !visited.insert(node.pid) || depth > 64 {
             return;
         }
         out.push((depth, node));
@@ -920,4 +1049,121 @@ fn build_process_tree<'a>(procs: &[&'a RichProcess]) -> Vec<(usize, &'a RichProc
         dfs(r, 0, &children, &mut visited, &mut out);
     }
     out
+}
+
+fn draw_affinity_modal(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    hub: &TelemetryHub,
+    state: &mut ProcessesViewState,
+) {
+    let Some(mut modal) = state.affinity_modal.take() else {
+        return;
+    };
+    let mut keep_open = true;
+    let mut cancel = false;
+    let mut apply = false;
+    let max_cores = snap.hardware.cpu_logical_cores.clamp(1, 64);
+
+    egui::Window::new(format!("CPU Affinity — {} (PID {})", modal.name, modal.pid))
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .min_width(360.0)
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("All Cores").clicked() {
+                    modal.mask = modal.sys_mask;
+                }
+                if snap.hardware.p_core_count > 0 && snap.hardware.e_core_count > 0 {
+                    if ui.small_button("P-Cores Only").clicked() {
+                        let mut m = 0u64;
+                        for c in 0..max_cores {
+                            if snap.core_kinds.get(c) == Some(&CoreKind::Performance) {
+                                m |= 1u64 << c;
+                            }
+                        }
+                        if (m & modal.sys_mask) != 0 {
+                            modal.mask = m & modal.sys_mask;
+                        }
+                    }
+                    if ui.small_button("E-Cores Only").clicked() {
+                        let mut m = 0u64;
+                        for c in 0..max_cores {
+                            if snap.core_kinds.get(c) == Some(&CoreKind::Efficiency) {
+                                m |= 1u64 << c;
+                            }
+                        }
+                        if (m & modal.sys_mask) != 0 {
+                            modal.mask = m & modal.sys_mask;
+                        }
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let cols = if max_cores <= 8 { 4 } else { 6 };
+            egui::Grid::new("proc_affinity_grid")
+                .num_columns(cols)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    for c in 0..max_cores {
+                        let bit = 1u64 << c;
+                        let allowed = (modal.sys_mask & bit) != 0;
+                        let mut checked = (modal.mask & bit) != 0;
+                        let kind = snap
+                            .core_kinds
+                            .get(c)
+                            .copied()
+                            .unwrap_or(CoreKind::Standard);
+                        let col = match kind {
+                            CoreKind::Performance => p.p_core,
+                            CoreKind::Efficiency => p.e_core,
+                            CoreKind::Standard => p.text,
+                        };
+                        let lbl = egui::RichText::new(format!("{}{c}", kind.short_label()))
+                            .font(mono(10.0))
+                            .color(col);
+                        if ui.add_enabled(allowed, egui::Checkbox::new(&mut checked, lbl)).changed()
+                        {
+                            if checked {
+                                modal.mask |= bit;
+                            } else {
+                                modal.mask &= !bit;
+                            }
+                        }
+                        if (c + 1) % cols == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!("Bitmask: 0x{:X}", modal.mask))
+                    .font(mono(9.5))
+                    .color(p.text_dim),
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(modal.mask != 0, egui::Button::new("Apply"))
+                    .clicked()
+                {
+                    apply = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if apply && modal.mask != 0 {
+        hub.send(HubCommand::ProcessSetAffinity {
+            pid: modal.pid,
+            mask: modal.mask,
+        });
+    } else if keep_open && !cancel {
+        state.affinity_modal = Some(modal);
+    }
 }

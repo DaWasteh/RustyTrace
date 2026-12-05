@@ -151,9 +151,16 @@ pub struct RustyTraceApp {
     last_window_rect: Option<(Option<f32>, Option<f32>, f32, f32, bool)>,
     frame_counter: u64,
 
-    // Shell modals / mini-mode
+    // Shell modals / mini-mode / TMOG window modes
     show_settings: bool,
     mini_mode: bool,
+    perf_summary_mode: bool,
+    paused_ui: bool,
+    frozen_snap: Option<std::sync::Arc<crate::telemetry::TelemetrySnapshot>>,
+    show_run_task: bool,
+    run_task_input: String,
+    run_task_elevated: bool,
+    last_always_on_top: Option<bool>,
     saved_window_size: Vec2,
     dismissed_feedback_ts: u64,
     local_toast: Option<(Instant, bool, String)>,
@@ -282,6 +289,13 @@ impl RustyTraceApp {
             frame_counter: 0,
             show_settings: false,
             mini_mode: false,
+            perf_summary_mode: false,
+            paused_ui: false,
+            frozen_snap: None,
+            show_run_task: false,
+            run_task_input: String::new(),
+            run_task_elevated: false,
+            last_always_on_top: None,
             saved_window_size: Vec2::new(1440.0, 900.0),
             dismissed_feedback_ts: 0,
             local_toast: None,
@@ -304,8 +318,13 @@ impl RustyTraceApp {
             }
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                egui::WindowLevel::Normal,
+                if self.config.always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                },
             ));
+            self.last_always_on_top = Some(self.config.always_on_top);
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(640.0, 360.0)));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.saved_window_size));
         }
@@ -325,6 +344,8 @@ impl RustyTraceApp {
                     toggle_mini = true;
                 } else if i.key_pressed(egui::Key::N) {
                     new_rule = true;
+                } else if i.key_pressed(egui::Key::R) && i.modifiers.shift {
+                    self.show_run_task = true;
                 } else if i.key_pressed(egui::Key::T) {
                     self.active_view = NavView::Tricorder;
                 } else if i.key_pressed(egui::Key::Num1) {
@@ -370,6 +391,9 @@ impl RustyTraceApp {
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
             self.tricorder_state.set_focus_mode(false);
+        }
+        if self.perf_summary_mode && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.perf_summary_mode = false;
         }
     }
 
@@ -637,6 +661,35 @@ impl RustyTraceApp {
                             &mut self.config.mini_mode_always_on_top,
                             "Keep Mini-Mode floating widget always on top",
                         );
+                        if ui
+                            .checkbox(
+                                &mut self.config.always_on_top,
+                                "Keep main window Always on Top (TMOG classic)",
+                            )
+                            .changed()
+                        {
+                            let _ = self.config.save();
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.tricorder_state.config.minimize_to_tray,
+                                "Minimize to system tray",
+                            )
+                            .changed()
+                        {
+                            tc_graph_dirty = true;
+                            self.sync_tray_visibility();
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.tricorder_state.config.close_to_tray,
+                                "Close (×) minimizes to system tray",
+                            )
+                            .changed()
+                        {
+                            tc_graph_dirty = true;
+                            self.sync_tray_visibility();
+                        }
 
                         ui.add_space(8.0);
                         ui.separator();
@@ -883,18 +936,34 @@ impl eframe::App for RustyTraceApp {
             return;
         }
 
-        let snap = self.hub.snapshot();
+        // Sync main-window Always-on-Top state whenever not in Mini-Mode
+        if !self.mini_mode && self.last_always_on_top != Some(self.config.always_on_top) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                if self.config.always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                },
+            ));
+            self.last_always_on_top = Some(self.config.always_on_top);
+        }
+
+        let live_snap = self.hub.snapshot();
+        let snap = if self.paused_ui {
+            self.frozen_snap
+                .get_or_insert_with(|| std::sync::Arc::clone(&live_snap))
+                .clone()
+        } else {
+            self.frozen_snap = None;
+            live_snap
+        };
         let p = self.palette;
 
-        // Smooth 60Hz repaint on Traffic Graph, crisp 30 FPS on System Tricorder, adaptive elsewhere!
+        // Crisp 30 FPS on System Tricorder; true up-to-60 Hz on TMOG & Traffic Graph views!
         if is_tricorder && !self.mini_mode {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
-            let fps = if self.active_view == NavView::TrafficGraph {
-                self.config.target_fps.clamp(15, 60)
-            } else {
-                self.config.target_fps.clamp(4, 30)
-            };
+            let fps = self.config.target_fps.clamp(4, 60);
             ctx.request_repaint_after(Duration::from_millis((1000 / fps.max(1)) as u64));
         }
 
@@ -941,6 +1010,36 @@ impl eframe::App for RustyTraceApp {
             return;
         }
 
+        // ── Classic TMOG Performance Summary View (double-click graph / Esc) ─
+        if self.active_view == NavView::Performance && self.perf_summary_mode {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(p.bg).inner_margin(egui::Margin::same(8.0)))
+                .show(ctx, |ui| {
+                    let res = crate::ui::performance_view::render(
+                        ui,
+                        &p,
+                        &snap,
+                        &mut self.perf_state,
+                        &mut self.config.performance_graph_style,
+                        &mut self.config.time_axis_mode,
+                        &mut self.config.show_kernel_times,
+                        true,
+                    );
+                    if res.graph_style_changed {
+                        let _ = self.config.save();
+                    }
+                    if res.toggle_summary_view {
+                        self.perf_summary_mode = false;
+                    }
+                    if let Some(next) = res.navigate_to {
+                        self.perf_summary_mode = false;
+                        self.active_view = next;
+                    }
+                });
+            self.step_capture_tour(ctx, snap.tick);
+            return;
+        }
+
         // ── Top Bar ─────────────────────────────────────────────────────────
         egui::TopBottomPanel::top("rt_top_bar")
             .frame(
@@ -968,11 +1067,95 @@ impl eframe::App for RustyTraceApp {
                             self.show_settings = true;
                         }
                         if ui
+                            .selectable_label(self.config.always_on_top, "Pin")
+                            .on_hover_text("Immer im Vordergrund (Always on Top)")
+                            .clicked()
+                        {
+                            self.config.always_on_top = !self.config.always_on_top;
+                            let _ = self.config.save();
+                        }
+                        if ui
                             .small_button("Mini")
                             .on_hover_text("Toggle floating Winamp-style Mini-Mode (Ctrl+M)")
                             .clicked()
                         {
                             self.toggle_mini_mode(ctx);
+                        }
+
+                        // Quick TMOG Update Speed / Freeze selector (High / Normal / Low / Paused)
+                        let speed_lbl = if self.paused_ui {
+                            "Paused"
+                        } else if self.config.refresh_interval_ms <= 350 {
+                            "High"
+                        } else if self.config.refresh_interval_ms <= 1250 {
+                            "Normal"
+                        } else {
+                            "Low"
+                        };
+                        let mut new_ms: Option<u64> = None;
+                        let mut set_pause: Option<bool> = None;
+                        egui::ComboBox::from_id_salt("top_speed_cb")
+                            .selected_text(egui::RichText::new(speed_lbl).size(10.5))
+                            .width(64.0)
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(148.0);
+                                if ui
+                                    .selectable_label(
+                                        !self.paused_ui && self.config.refresh_interval_ms <= 350,
+                                        "High (250 ms)",
+                                    )
+                                    .clicked()
+                                {
+                                    new_ms = Some(250);
+                                    set_pause = Some(false);
+                                }
+                                if ui
+                                    .selectable_label(
+                                        !self.paused_ui
+                                            && self.config.refresh_interval_ms > 350
+                                            && self.config.refresh_interval_ms <= 1250,
+                                        "Normal (1000 ms)",
+                                    )
+                                    .clicked()
+                                {
+                                    new_ms = Some(1000);
+                                    set_pause = Some(false);
+                                }
+                                if ui
+                                    .selectable_label(
+                                        !self.paused_ui && self.config.refresh_interval_ms > 1250,
+                                        "Low (2500 ms)",
+                                    )
+                                    .clicked()
+                                {
+                                    new_ms = Some(2500);
+                                    set_pause = Some(false);
+                                }
+                                ui.separator();
+                                if ui.selectable_label(self.paused_ui, "Pause / Freeze UI").clicked()
+                                {
+                                    set_pause = Some(!self.paused_ui);
+                                }
+                            })
+                            .response
+                            .on_hover_text("TMOG Update-Geschwindigkeit / Ansicht einfrieren");
+                        if let Some(p_on) = set_pause {
+                            self.paused_ui = p_on;
+                            if p_on {
+                                self.frozen_snap = Some(std::sync::Arc::clone(&snap));
+                            } else {
+                                self.frozen_snap = None;
+                            }
+                        }
+                        if let Some(ms) = new_ms {
+                            self.config.refresh_interval_ms = ms;
+                            let _ = self.config.save();
+                            self.hub.send(HubCommand::UpdateConfig {
+                                refresh_ms: ms,
+                                reverse_dns: self.config.reverse_dns_enabled,
+                                flight_seconds: self.config.flight_recorder_seconds,
+                                cpu_spike_threshold: self.config.cpu_spike_threshold,
+                            });
                         }
 
                         // Quick Theme Switcher
@@ -1394,6 +1577,7 @@ impl eframe::App for RustyTraceApp {
                 }
                 NavView::Processes => {
                     let (req, style_changed) = crate::ui::processes_view::render(
+                        ctx,
                         ui,
                         &p,
                         &snap,
@@ -1402,6 +1586,7 @@ impl eframe::App for RustyTraceApp {
                         kill_existing,
                         &mut self.config.processes_graph_style,
                         self.config.time_axis_mode,
+                        &mut self.show_run_task,
                     );
                     if style_changed {
                         let _ = self.config.save();
@@ -1419,10 +1604,13 @@ impl eframe::App for RustyTraceApp {
                         &mut self.config.performance_graph_style,
                         &mut self.config.time_axis_mode,
                         &mut self.config.show_kernel_times,
-                        false,
+                        self.perf_summary_mode,
                     );
                     if res.graph_style_changed {
                         let _ = self.config.save();
+                    }
+                    if res.toggle_summary_view {
+                        self.perf_summary_mode = !self.perf_summary_mode;
                     }
                     if let Some(next) = res.navigate_to {
                         self.active_view = next;
@@ -1500,6 +1688,7 @@ impl eframe::App for RustyTraceApp {
         // ── Modals ──────────────────────────────────────────────────────────
         crate::ui::rules_view::draw_modal(ctx, &p, &snap, &self.hub, &mut self.rule_modal);
         self.draw_settings_modal(ctx);
+        self.draw_run_task_modal(ctx);
         if self.active_view != NavView::Tricorder {
             let ev = self.tricorder_state.render_detached_modals(ctx, &p);
             if ev.tray_config_changed {
@@ -1516,6 +1705,74 @@ impl eframe::App for RustyTraceApp {
 }
 
 impl RustyTraceApp {
+    fn draw_run_task_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_run_task {
+            return;
+        }
+        let mut open = true;
+        let mut cancel = false;
+        let mut run_now = false;
+        egui::Window::new("Create New Task — RustyTrace OG")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(390.0)
+            .show(ctx, |ui| {
+                ui.label("Programm, Ordner, Dokument oder Befehl ausführen:");
+                ui.add_space(4.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.run_task_input)
+                        .hint_text("z. B. notepad.exe, wt.exe, services.msc ...")
+                        .desired_width(360.0),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    run_now = true;
+                }
+                #[cfg(windows)]
+                {
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.run_task_elevated,
+                        "Mit Administratorrechten starten (UAC)",
+                    );
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.run_task_input.trim().is_empty(),
+                            egui::Button::new("OK"),
+                        )
+                        .clicked()
+                    {
+                        run_now = true;
+                    }
+                    if ui.button("Abbrechen").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if run_now {
+            match crate::platform::launch_new_task(&self.run_task_input, self.run_task_elevated) {
+                Ok(()) => {
+                    self.local_toast = Some((
+                        Instant::now(),
+                        true,
+                        format!("Started task: {}", self.run_task_input.trim()),
+                    ));
+                    self.run_task_input.clear();
+                    open = false;
+                }
+                Err(e) => {
+                    self.local_toast = Some((Instant::now(), false, e));
+                }
+            }
+        }
+        self.show_run_task = open && !cancel;
+    }
+
     fn step_capture_tour(&mut self, ctx: &egui::Context, tick: u64) {
         let Some(ref mut tour) = self.capture_tour else {
             return;

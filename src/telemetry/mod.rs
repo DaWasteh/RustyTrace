@@ -430,6 +430,9 @@ pub enum HubCommand {
         pid: u32,
         force: bool,
     },
+    ProcessTerminateTree {
+        pid: u32,
+    },
     ProcessSuspend {
         pid: u32,
         suspend: bool,
@@ -437,6 +440,14 @@ pub enum HubCommand {
     ProcessSetPriority {
         pid: u32,
         priority: ProcessPriority,
+    },
+    ProcessSetAffinity {
+        pid: u32,
+        mask: u64,
+    },
+    ProcessSetEfficiency {
+        pid: u32,
+        enabled: bool,
     },
     ClearDnsCache,
 }
@@ -621,6 +632,8 @@ fn run_hub_loop(
     let mut user_sessions_cache: Vec<UserSession> = platform::list_user_sessions();
     let smart_shared: Arc<RwLock<(bool, Vec<DriveSmartInfo>)>> =
         Arc::new(RwLock::new((false, Vec::new())));
+    let mut suspended_pids: HashSet<u32> = HashSet::new();
+    let mut last_pid_parents: Vec<(u32, Option<u32>)> = Vec::new();
     let async_feedback: Arc<RwLock<Option<(u64, bool, String)>>> = Arc::new(RwLock::new(None));
 
     // Initial DNS refresh on warm-up
@@ -661,6 +674,8 @@ fn run_hub_loop(
                         &mut user_sessions_cache,
                         &smart_shared,
                         &async_feedback,
+                        &mut suspended_pids,
+                        &last_pid_parents,
                         &mut app_history,
                         &mut flight_recorder,
                     );
@@ -690,6 +705,11 @@ fn run_hub_loop(
                                 last_feedback = Some(af);
                             }
                             patched.last_feedback = last_feedback.clone();
+                            for pr in &mut patched.processes {
+                                if suspended_pids.contains(&pr.pid) {
+                                    pr.status = "Suspended".to_string();
+                                }
+                            }
                             if let Ok(mut w) = shared_snap.write() {
                                 *w = Arc::new(patched);
                             }
@@ -1408,7 +1428,11 @@ fn run_hub_loop(
                 exe_path,
                 cmdline,
                 user: user_name,
-                status: format!("{:?}", p.status()),
+                status: if suspended_pids.contains(&pid_u) {
+                    "Suspended".to_string()
+                } else {
+                    format!("{:?}", p.status())
+                },
                 cpu_pct,
                 memory_bytes: mem,
                 virtual_memory_bytes: p.virtual_memory(),
@@ -1434,6 +1458,12 @@ fn run_hub_loop(
             });
         }
         proc_hist.retain(|id, _| live_identities.contains(id));
+        let live_pid_set: HashSet<u32> = processes.iter().map(|pr| pr.pid).collect();
+        suspended_pids.retain(|pid| live_pid_set.contains(pid));
+        last_pid_parents = processes
+            .iter()
+            .map(|pr| (pr.pid, pr.parent_pid))
+            .collect();
 
         // Prefer true hardware \PhysicalDisk PDH counters over GetProcessIoCounters (which mixes pipes/sockets)
         let raw_phys_disks = platform::sample_physical_disks();
@@ -1705,6 +1735,8 @@ fn handle_command(
     user_sessions_cache: &mut Vec<UserSession>,
     smart_shared: &Arc<RwLock<(bool, Vec<DriveSmartInfo>)>>,
     async_feedback: &Arc<RwLock<Option<(u64, bool, String)>>>,
+    suspended_pids: &mut HashSet<u32>,
+    last_pid_parents: &[(u32, Option<u32>)],
     app_history: &mut AppHistoryTracker,
     flight_recorder: &mut FlightRecorder,
 ) -> Option<(bool, String)> {
@@ -1945,21 +1977,109 @@ fn handle_command(
             None
         }
         HubCommand::ProcessTerminate { pid, force } => match platform::terminate_process(pid, force) {
-            Ok(()) => Some((true, format!("Terminated PID {pid}"))),
+            Ok(()) => {
+                suspended_pids.remove(&pid);
+                Some((true, format!("Terminated PID {pid}")))
+            }
             Err(e) => Some((false, e)),
         },
+        HubCommand::ProcessTerminateTree { pid } => {
+            let self_pid = std::process::id();
+            if pid == 0 || pid == 4 || pid == self_pid {
+                return Some((false, "Refusing to terminate System or RustyTrace itself".to_string()));
+            }
+            // Collect descendants bottom-up (children terminated before parents)
+            let mut order = Vec::new();
+            let mut visited = HashSet::new();
+            fn collect_desc(
+                cur: u32,
+                edges: &[(u32, Option<u32>)],
+                visited: &mut HashSet<u32>,
+                out: &mut Vec<u32>,
+            ) {
+                if !visited.insert(cur) {
+                    return;
+                }
+                for &(child, ppid) in edges {
+                    if ppid == Some(cur) && child != cur {
+                        collect_desc(child, edges, visited, out);
+                    }
+                }
+                out.push(cur);
+            }
+            collect_desc(pid, last_pid_parents, &mut visited, &mut order);
+            let mut killed = 0usize;
+            let mut first_err: Option<String> = None;
+            for target in order {
+                if target == 0 || target == 4 || target == self_pid {
+                    continue;
+                }
+                match platform::terminate_process(target, true) {
+                    Ok(()) => {
+                        suspended_pids.remove(&target);
+                        killed += 1;
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if killed > 0 && first_err.is_none() {
+                Some((true, format!("Terminated process tree for PID {pid} ({killed} proc)")))
+            } else if killed > 0 {
+                Some((
+                    true,
+                    format!(
+                        "Terminated {killed} proc(s) in tree for PID {pid} (partial: {})",
+                        first_err.unwrap_or_default()
+                    ),
+                ))
+            } else {
+                Some((
+                    false,
+                    first_err.unwrap_or_else(|| format!("Failed to terminate tree for PID {pid}")),
+                ))
+            }
+        }
         HubCommand::ProcessSuspend { pid, suspend } => {
             match platform::set_process_suspended(pid, suspend) {
-                Ok(()) => Some((
-                    true,
-                    format!("{} PID {pid}", if suspend { "Suspended" } else { "Resumed" }),
-                )),
+                Ok(()) => {
+                    if suspend {
+                        suspended_pids.insert(pid);
+                    } else {
+                        suspended_pids.remove(&pid);
+                    }
+                    Some((
+                        true,
+                        format!("{} PID {pid}", if suspend { "Suspended" } else { "Resumed" }),
+                    ))
+                }
                 Err(e) => Some((false, e)),
             }
         }
         HubCommand::ProcessSetPriority { pid, priority } => {
             match platform::set_process_priority(pid, priority) {
                 Ok(()) => Some((true, format!("Set PID {pid} priority -> {}", priority.label()))),
+                Err(e) => Some((false, e)),
+            }
+        }
+        HubCommand::ProcessSetAffinity { pid, mask } => {
+            match platform::set_process_affinity(pid, mask) {
+                Ok(()) => Some((true, format!("Set PID {pid} CPU affinity -> 0x{mask:X}"))),
+                Err(e) => Some((false, e)),
+            }
+        }
+        HubCommand::ProcessSetEfficiency { pid, enabled } => {
+            match platform::set_process_efficiency_mode(pid, enabled) {
+                Ok(()) => Some((
+                    true,
+                    format!(
+                        "{} Efficiency Mode (EcoQoS) for PID {pid}",
+                        if enabled { "Enabled" } else { "Disabled" }
+                    ),
+                )),
                 Err(e) => Some((false, e)),
             }
         }

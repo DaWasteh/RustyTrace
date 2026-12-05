@@ -1578,6 +1578,7 @@ pub fn set_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), S
         ProcessPriority::Normal => NORMAL_PRIORITY_CLASS,
         ProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
         ProcessPriority::High => HIGH_PRIORITY_CLASS,
+        ProcessPriority::Realtime => REALTIME_PRIORITY_CLASS,
     };
     let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
         .map_err(|e| format!("OpenProcess({pid}) failed: {e}"))?;
@@ -1599,7 +1600,154 @@ pub fn get_process_priority(pid: u32) -> Option<ProcessPriority> {
         BELOW_NORMAL_PRIORITY_CLASS => Some(ProcessPriority::BelowNormal),
         NORMAL_PRIORITY_CLASS => Some(ProcessPriority::Normal),
         ABOVE_NORMAL_PRIORITY_CLASS => Some(ProcessPriority::AboveNormal),
-        HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS => Some(ProcessPriority::High),
+        HIGH_PRIORITY_CLASS => Some(ProcessPriority::High),
+        REALTIME_PRIORITY_CLASS => Some(ProcessPriority::Realtime),
         _ => None,
+    }
+}
+
+pub fn get_process_affinity(pid: u32) -> Option<(u64, u64)> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetProcessAffinityMask(
+            h_process: *mut std::ffi::c_void,
+            proc_mask: *mut usize,
+            sys_mask: *mut usize,
+        ) -> i32;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let (mut pm, mut sm) = (0usize, 0usize);
+    let ok = unsafe { GetProcessAffinityMask(handle.0, &mut pm, &mut sm) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    (ok != 0).then_some((pm as u64, sm as u64))
+}
+
+pub fn set_process_affinity(pid: u32, mask: u64) -> Result<(), String> {
+    if pid == 0 || pid == 4 {
+        return Err("Cannot alter affinity of System process".to_string());
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetProcessAffinityMask(h_process: *mut std::ffi::c_void, mask: usize) -> i32;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
+        .map_err(|e| format!("OpenProcess({pid}) failed: {e}"))?;
+    let ok = unsafe { SetProcessAffinityMask(handle.0, mask as usize) };
+    let err = std::io::Error::last_os_error();
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(format!("SetProcessAffinityMask({pid}) failed: {err}"))
+    }
+}
+
+pub fn set_process_efficiency_mode(pid: u32, enabled: bool) -> Result<(), String> {
+    if pid == 0 || pid == 4 {
+        return Err("Cannot toggle Efficiency Mode on System process".to_string());
+    }
+    #[repr(C)]
+    struct PowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetProcessInformation(
+            h_process: *mut std::ffi::c_void,
+            info_class: i32,
+            info: *const std::ffi::c_void,
+            info_size: u32,
+        ) -> i32;
+    }
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const CURRENT_VERSION: u32 = 1;
+    const EXECUTION_SPEED: u32 = 0x1;
+
+    let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }
+        .map_err(|e| format!("OpenProcess({pid}) failed: {e}"))?;
+    let state = PowerThrottlingState {
+        version: CURRENT_VERSION,
+        control_mask: EXECUTION_SPEED,
+        state_mask: if enabled { EXECUTION_SPEED } else { 0 },
+    };
+    let ok = unsafe {
+        SetProcessInformation(
+            handle.0,
+            PROCESS_POWER_THROTTLING,
+            &state as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<PowerThrottlingState>() as u32,
+        )
+    };
+    let err = std::io::Error::last_os_error();
+    if ok != 0 {
+        // Match Windows 11 Task Manager EcoQoS: pair throttling with Idle / Normal priority class
+        let _ = unsafe {
+            SetPriorityClass(
+                handle,
+                if enabled {
+                    IDLE_PRIORITY_CLASS
+                } else {
+                    NORMAL_PRIORITY_CLASS
+                },
+            )
+        };
+    }
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(format!("SetProcessInformation(EcoQoS) failed: {err}"))
+    }
+}
+
+pub fn launch_new_task(command_line: &str, elevated: bool) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // Split `"path with spaces" args...` or `program args...`
+    let (file_part, args_part) = if let Some(rest) = command_line.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            (&rest[..end], rest[end + 1..].trim())
+        } else {
+            (command_line, "")
+        }
+    } else if let Some(sp) = command_line.find(char::is_whitespace) {
+        (&command_line[..sp], command_line[sp..].trim())
+    } else {
+        (command_line, "")
+    };
+
+    let verb = to_wide_null(if elevated { "runas" } else { "open" });
+    let file = to_wide_null(file_part);
+    let params = to_wide_null(args_part);
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            if args_part.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params.as_ptr())
+            },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Could not launch '{}' (ShellExecuteW code {})",
+            file_part, hinst.0 as isize
+        ))
     }
 }

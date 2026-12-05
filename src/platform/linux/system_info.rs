@@ -496,6 +496,7 @@ pub fn set_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), S
         ProcessPriority::Normal => 0,
         ProcessPriority::AboveNormal => -5,
         ProcessPriority::High => -10,
+        ProcessPriority::Realtime => -20,
     };
     let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
     if rc == 0 {
@@ -514,6 +515,7 @@ pub fn get_process_priority(pid: u32) -> Option<ProcessPriority> {
         5..=14 => ProcessPriority::BelowNormal,
         -2..=4 => ProcessPriority::Normal,
         -8..=-3 => ProcessPriority::AboveNormal,
-        _ => ProcessPriority::High,
+        -15..=-9 => ProcessPriority::High,
+        _ => ProcessPriority::Realtime,
     })
 }

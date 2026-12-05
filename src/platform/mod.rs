@@ -311,6 +311,7 @@ pub enum ProcessPriority {
     Normal,
     AboveNormal,
     High,
+    Realtime,
 }
 
 impl ProcessPriority {
@@ -320,6 +321,7 @@ impl ProcessPriority {
         ProcessPriority::Normal,
         ProcessPriority::AboveNormal,
         ProcessPriority::High,
+        ProcessPriority::Realtime,
     ];
 
     pub fn label(self) -> &'static str {
@@ -329,6 +331,7 @@ impl ProcessPriority {
             ProcessPriority::Normal => "Normal",
             ProcessPriority::AboveNormal => "Above Normal",
             ProcessPriority::High => "High",
+            ProcessPriority::Realtime => "Realtime",
         }
     }
 }
@@ -805,6 +808,69 @@ pub fn list_drive_smart() -> Vec<DriveSmartInfo> {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Vec::new()
+    }
+}
+
+/// Query `(process_affinity_mask, system_affinity_mask)` for `pid` (up to 64 logical CPUs in group 0).
+pub fn get_process_affinity(pid: u32) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        windows::system_info::get_process_affinity(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Set CPU affinity bitmask for `pid` (must have at least one valid bit set).
+pub fn set_process_affinity(pid: u32, mask: u64) -> Result<(), String> {
+    if mask == 0 {
+        return Err("Affinity mask must include at least one CPU core".to_string());
+    }
+    #[cfg(windows)]
+    {
+        windows::system_info::set_process_affinity(pid, mask)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, mask);
+        Err("CPU affinity editing is currently implemented on Windows".to_string())
+    }
+}
+
+/// Toggle Efficiency Mode / EcoQoS for `pid` (Windows 11 `ProcessPowerThrottling`).
+pub fn set_process_efficiency_mode(pid: u32, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::system_info::set_process_efficiency_mode(pid, enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, enabled);
+        Err("Efficiency Mode (EcoQoS) is Windows-only".to_string())
+    }
+}
+
+/// Launch a new command / executable (classic Task Manager "Run new task" dialog).
+pub fn launch_new_task(command_line: &str, elevated: bool) -> Result<(), String> {
+    let trimmed = command_line.trim();
+    if trimmed.is_empty() {
+        return Err("Please enter a program, folder, or command to run".to_string());
+    }
+    #[cfg(windows)]
+    {
+        windows::system_info::launch_new_task(trimmed, elevated)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = elevated;
+        std::process::Command::new("sh")
+            .args(["-c", trimmed])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to start '{trimmed}': {e}"))
     }
 }
 
