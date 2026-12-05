@@ -1961,11 +1961,14 @@ fn sidebar_item(
             egui::pos2(rect.max.x - bw * 0.5 - 6.0, rect.center().y),
             Vec2::new(bw, bh),
         );
-        painter.rect_filled(br, Rounding::same(3.5), with_alpha(col, fill_a));
+        painter.rect_filled(br, Rounding::same(3.5), badge_bg);
         painter.rect_stroke(
             br,
             Rounding::same(3.5),
-            Stroke::new(0.8_f32, with_alpha(badge_fg, 95)),
+            Stroke::new(
+                0.8_f32,
+                crate::ui::theme::blend_over(with_alpha(badge_fg, 90), item_bg),
+            ),
         );
         painter.galley(
             br.min + Vec2::new(4.0, (bh - g.size().y) * 0.5),

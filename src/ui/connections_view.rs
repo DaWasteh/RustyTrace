@@ -395,17 +395,18 @@ fn render_flat_table(
                         let c = rows[idx];
                         let is_sel = state.selected_key.as_deref() == Some(c.key.as_str());
                         let is_blocked = c.matched_rule_action == Some(RuleAction::Block);
+                        let base_row = p.row_bg(is_sel, false, idx % 2 == 1);
                         let bg = if is_blocked {
                             let a = if p.is_light {
-                                if is_sel { 32 } else { 14 }
+                                if is_sel { 36 } else { 18 }
                             } else if is_sel {
-                                46
+                                48
                             } else {
-                                22
+                                24
                             };
-                            with_alpha(p.red, a)
+                            crate::ui::theme::blend_over(with_alpha(p.red, a), base_row)
                         } else {
-                            p.row_bg(is_sel, false, idx % 2 == 1)
+                            base_row
                         };
 
                         egui::Frame::none()

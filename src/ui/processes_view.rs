@@ -297,12 +297,19 @@ fn render_flat_or_tree(
                     for i in range {
                         let (depth, pr) = rows[i];
                         let is_sel = state.selected == Some(pr.identity);
+                        let base_row = p.row_bg(is_sel, false, i % 2 == 1);
                         let bg = if pr.is_self && !is_sel {
-                            with_alpha(p.cyan, if p.is_light { 14 } else { 20 })
+                            crate::ui::theme::blend_over(
+                                with_alpha(p.cyan, if p.is_light { 22 } else { 24 }),
+                                base_row,
+                            )
                         } else if pr.has_block_rule && !is_sel {
-                            with_alpha(p.red, if p.is_light { 12 } else { 18 })
+                            crate::ui::theme::blend_over(
+                                with_alpha(p.red, if p.is_light { 18 } else { 24 }),
+                                base_row,
+                            )
                         } else {
-                            p.row_bg(is_sel, false, i % 2 == 1)
+                            base_row
                         };
 
                         let resp = egui::Frame::none()

@@ -38,11 +38,11 @@ Massive thanks and credit to **Dave Plummer** ([tmog.org](https://tmog.org/) · 
 
 | Feature Area | Inspired by TMOG |
 |---|---|
-| **Processes** | Persistent `(pid, start_time)` process identity across PID reuse, Flat/Tree/Grouped views, Inspector drawer & self-monitoring footprint badge |
-| **Performance Oscilloscopes** | Classic left sparkline selector strip, hybrid **P-Core vs E-Core** colour-coded core grid, per-GPU & per-adapter oscilloscopes |
-| **Flight Recorder** | Continuous background ring buffer with automatic CPU/RAM/Network/Connection spike markers, pause/rewind/step & JSON export |
-| **App History & Management** | Cumulative multi-session per-app resource totals, Services, non-destructive Startup Apps, Users & Installed Apps |
-| **Storage, Benchmarks & UI** | SMART health + interactive Disk-Space Treemap, built-in CPU/RAM/Disk benchmarks, 5 precision/CRT themes & Winamp-style floating Mini-Mode |
+| **Processes** | Persistent `(pid, start_time)` identity across PID reuse, Flat/Tree (ancestor-preserving search)/Grouped views, CPU Affinity modal (P/E-core grid), End Process Tree, EcoQoS Efficiency Mode, `Realtime` priority, Inspector drawer & self-monitoring footprint badge |
+| **Performance Oscilloscopes** | **Logarithmic peak-preserving time axis** (compresses older history toward the left so brief spikes remain visible over hours/days, toggleable `[ Log \| Lin ]`), **Kernel Times** red overlay, classic left sparkline strip, **P-Core vs E-Core** core grid (`C / T` + GHz), **2×2 4-quadrant GPU engine + VRAM** charts, hardware `\PhysicalDisk` counters, commit/cache/pools & L1/L2/L3 specs |
+| **Flight Recorder** | Continuous background ring buffer with automatic CPU/RAM/Network/Connection spike markers, logarithmic timeline scrubber, immutable frame-locked pause/rewind/step & JSON export |
+| **App History & Management** | Cumulative multi-session per-app resource totals, async Services (with OS descriptions), non-destructive Startup Apps, Users & Installed Apps, **Run New Task (`Ctrl+Shift+R`)** |
+| **Storage, Benchmarks & UI** | SMART health + interactive Disk-Space Treemap (with accurate `Other` remainder & cancellable scans), direct unbuffered Disk & 512 MB RAM benchmarks, **5 WCAG-AA precision/CRT themes**, **Summary View** (double-click graph), **Update Speed / Freeze UI**, **Always on Top (`Pin`)** & Winamp-style floating Mini-Mode |
 
 *Note: RustyTrace OG is an independent, clean-room pure Rust implementation inspired by TMOG's concepts and is not affiliated with or endorsed by Dave Plummer or TMOG.*
 
@@ -74,8 +74,8 @@ The integrated **System Tricorder** tab is a complete pure-Rust port of [System 
 - **Dedicated Non-Blocking Sensor Threads** — heavy/driver-backed sensors (ADLX, NVML, Energy Meter, GPU adapter memory, physical disk I/O) run on independent background pollers with stale-data expiry (`2 s` / `5 s`) and a lock-protected latest-value slot so a stalling GPU driver never freezes the UI. Drops automatically to low-overhead polling on other tabs and pauses completely when hidden in the system tray.
 - **Scale-to-Fit Layout** — fits all active tile rows and the CPU thread topology simultaneously inside the viewport (compact `640×360` minimum floor, no scrollbars unless rows shrink below readability).
 - **Focus Mode (`⛶` / `Esc`)** — hides the RustyTrace sidebar, top bar, and status bar for a pure full-window System Tricorder experience.
-- **Darkmode / Lightmode / App-Theme** — live switcher right in the Tricorder header with native Windows DWM dark/light titlebar synchronization and automatic Lightmode protection for user-chosen custom RGB/HEX tile colours.
-- **Multi-Style Graphs, 4 Simultaneous Time Windows & Hover Crosshair** — live header controls for **10 pure-vector graph styles** (default: `Tricorder Classic`), **4 parallel ring buffers** (`3s` @ 30 FPS default, `30s` @ 6 FPS, `120s` @ 1 Hz matching TMOG, `5m` @ 0.5 Hz — switching preserves history instantly), interactive **hover crosshair** with exact unit & relative-time readout (`%`, `W`, `GB`, `MB/s`), and a **1-click `TMOG` view toggle** directly to the Performance Oscilloscope.
+- **Darkmode / Lightmode / App-Theme** — live switcher right in the Tricorder header with native Windows DWM dark/light titlebar synchronization, theme-scoped dropdown popups/tooltips/modals (so Dark-in-Light and Light-in-Dark stay crisp), stored custom RGB/HEX tile colours preserved on disk, and automatic WCAG contrast adjustment at render time so e.g. `#ffffff` drive tiles or bright yellow GPU labels remain legible on light cards.
+- **Multi-Style Graphs, 5 Simultaneous Time Windows & Hover Crosshair** — live header controls for **10 pure-vector graph styles** (default: `Tricorder Classic`), **5 parallel timestamp-accurate histories** (`3s` @ 30 FPS default, `30s`, `120s`, `5m`, and **`Log (TMOG · Gesamt)`** logarithmic peak-preserving multi-tier axis — off-tab idle polling never stretches axes and decaying peaks never distort hover readouts), interactive **hover crosshair** (`%`, `W`, `GB`, `MB/s`, plus `Peak` & `Avg` on compressed buckets), and a **1-click `TMOG` view toggle** directly to the Performance Oscilloscope.
 - **Responsive Live Clock & Date** — switches smoothly between inline (`≥ 1300 px`), stacked (`900–1299 px`), and time-only (`< 900 px`).
 - **System Tray, Autostart & In-App Update Check** — click **Optionen** for `minimize_to_tray`, `close_to_tray`, per-user login autostart (`Windows HKCU\...\Run`, Linux XDG `.desktop`, macOS `LaunchAgents`) with configurable start mode (`Normal`, `Maximiert`, `Minimiert`) and optional `--view tricorder`, plus `~/.tricorder_layout.json` import/export. Click **Update** for a non-blocking Git checkout update check (`git fetch` + optional `git pull --ff-only --autostash`).
 
@@ -113,19 +113,21 @@ The integrated **System Tricorder** tab is a complete pure-Rust port of [System 
 - **Single-thread cores** — uniform responsive grid.
 
 ### 3. System Monitor (TMOG-Inspired)
-- **Processes (`Ctrl+5`)** — persistent identity `(pid, start_time)`, Flat / Tree / Grouped views, CPU & RAM heat bars, live per-process network rates, self-monitoring pill, Process Inspector drawer (cmdline, sparklines, open sockets with per-IP block, End Task, Suspend/Resume, Priority, Open Folder).
-- **Performance Oscilloscope (`Ctrl+6`)** — left sparkline selector strip for CPU (with P-Core vs E-Core grid), Memory, every GPU separately (dedicated & shared VRAM + engine utilisation), Network Adapters, Disk I/O, and Power & Thermals (`120 s` window, interactive hover crosshair).
-- **Flight Recorder (`Ctrl+7`)** — continuous background ring buffer with automatic CPU/RAM/Network/Connection spike detection, pause/rewind/step/jump-to-spike timeline scrubber, historical process & destination snapshots, and `.rtflight.json` export.
+- **Logarithmic Peak-Preserving Time Axis (`[ Log | Lin ]`)** — cascading 15-tier power-of-2 `LogTimeSeries` (>24 days @ 1 Hz in ~25 KB per series) compresses older frames logarithmically toward the left instead of scrolling them off. Brief 1-second spikes are merged via exact `max` (never averaged away!), rendered with a translucent `avg..max` peak-envelope ribbon and non-overlapping logarithmic grid ticks (`-1h` … `-10s` · `jetzt`). Default is `Log` across all TMOG views, with instant `[ Log | Lin ]` toggling everywhere.
+- **Processes (`Ctrl+5`)** — persistent identity `(pid, start_time)`, Flat / Tree (full ancestor chain preserved while filtering) / Grouped views, CPU & RAM heat bars, live per-process network rates, self-monitoring pill, Process Inspector drawer (cmdline with **Copy**, sparklines, open sockets with per-IP block, End Task, **End Tree** with confirmation, Suspend/Resume with `Suspended` badge, Priority incl. **`Realtime`**, **CPU Affinity…** modal with P/E-core colour grid & `All`/`P-Cores`/`E-Cores` presets, Windows 11 **EcoQoS Efficiency Mode**, Open Folder) and **Run Task… (`Ctrl+Shift+R`)**.
+- **Performance Oscilloscope (`Ctrl+6`)** — left sparkline selector strip for **CPU** (`Kernel Times` red overlay toggle, Sockets/Threads/Handles/L1/L2/L3 cache boxes, hybrid P-Core vs E-Core grid with `C / T` and live GHz), **Memory** (Committed bar, Cached, Paged & Non-Paged Pools), **every GPU separately** (**2×2 4-quadrant 3D / Copy / Video Codec / Compute engine charts** + dedicated VRAM chart), **Network Adapters**, **Disk I/O** (native Windows PDH `\PhysicalDisk` Active % / IOPS / Queue counters with hardware badge), and **Power & Thermals** (interactive hover crosshairs + double-click any graph for **TMOG Summary View**).
+- **Flight Recorder (`Ctrl+7`)** — continuous background ring buffer with automatic CPU/RAM/Network/Connection spike detection, logarithmic timeline scrubber, immutable frame-locked pause/rewind/step/jump-to-spike replay, historical process & destination snapshots, and `.rtflight.json` export.
 - **App History** — cumulative persistent per-application CPU time, peak RAM, Disk R/W, Network Sent/Recv, and unique remote IPs contacted.
-- **Services (`Ctrl+8`)** — background OS services (`Start` / `Stop` / `Restart` via Windows SCM, Linux `systemd`, macOS `launchctl`).
-- **Startup Apps** — official non-destructive `StartupApproved` toggle on Windows, XDG `.desktop` on Linux, `LaunchAgents` on macOS.
-- **Storage & SMART (`Ctrl+9`)** — mounted volumes, SMART/NVMe health counters, and asynchronous interactive Disk-Space Treemap Analyzer.
-- **Users & Installed Apps** — active OS sessions and installed software/package inventory.
-- **Info & Benchmarks** — motherboard/BIOS/CPU specs and built-in CPU (1T/MT), Memory bandwidth, and Disk sequential R/W benchmarks.
-- **5 Precision Themes** — `Obsidian Dark`, `Phosphor Green (CRT)`, `Amber CRT (OG)`, `Blueprint Blue`, `Daylight Light`.
+- **Services (`Ctrl+8`)** — asynchronous background OS service scan (`Start` / `Stop` / `Restart` via Windows SCM with indirect Registry descriptions, Linux `systemd`, macOS `launchctl`).
+- **Startup Apps** — non-blocking official `StartupApproved` toggle on Windows, XDG `.desktop` on Linux, `LaunchAgents` on macOS.
+- **Storage & SMART (`Ctrl+9`)** — mounted volumes, SMART/NVMe health counters, and cancellable asynchronous interactive Disk-Space Treemap Analyzer (with exact `Other` remainder bucket).
+- **Users & Installed Apps** — active OS sessions and asynchronous installed software/package inventory.
+- **Info & Benchmarks** — motherboard/BIOS/CPU sockets & L1/L2/L3 cache specs and built-in CPU (1T/MT), 256 MB (512 MB working set) Memory bandwidth, and aligned direct unbuffered Disk sequential R/W benchmarks (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH` on Windows).
+- **5 WCAG-AA Precision Themes** — `Obsidian Dark`, `Phosphor Green (CRT)`, `Amber CRT (OG)`, `Blueprint Blue`, `Daylight Light` — verified against WCAG 2.1 AA contrast ratios (`≥ 4.5:1`) across surfaces, selected rows, hover tooltips, open dropdown popups, buttons, dual-pass segmented bars, and hint texts.
 - **10 Switchable Graph Display Styles (Everywhere)** — every view with charts (System Tricorder, Dashboard, Performance Oscilloscope, Flight Recorder Timeline, Traffic Graph Bandwidth Charts, Processes Inspector, Mini-Mode, and Sidebar CPU sparkline via right-click) supports live switching across **`Oszilloskop (TMOG)`**, **`Tricorder Classic`**, **`Smooth (Kurve)`**, **`Stufen (Digital)`**, **`Linie (Pur)`**, **`Neon Glow`**, **`Balken (Histogramm)`**, **`LED-Meter`**, **`Heatmap`**, and **`Impulse / Dots`**. Each view stores its own preference and keeps its authentic standard default (`Tricorder Classic` for System Tricorder, `Oszilloskop (TMOG)` for all TMOG views); Settings also provides **Apply to All** and **Reset Defaults**.
-- **1-Click View Switching (`Tricorder ↔ TMOG`)** — jump seamlessly between the 30 FPS customisable tile grid and the 120 s Performance Oscilloscope directly from either header bar.
+- **Update Speed / Freeze UI, Summary View & Always on Top** — top-bar quick selector for `High (250 ms)`, `Normal (1000 ms)`, `Low (2500 ms)`, or `Pause / Freeze UI`, **Always on Top (`Pin`)** button, **double-click Summary View**, and **1-click `Tricorder ↔ TMOG`** view switching.
 - **Floating Mini-Mode (`Ctrl+M`)** — Winamp-style compact always-on-top live telemetry widget with built-in graph style switcher.
+- **Silent Native Windows GUI Launch** — built with `windows_subsystem = "windows"` (`PE_SUBSYSTEM = WINDOWS_GUI`) and `CREATE_NO_WINDOW` on all helper subprocesses so **no terminal window stays open** on GUI startup (`AttachConsole` attaches only for explicit CLI flags like `--help` or `--snapshot`).
 
 ---
 
@@ -237,8 +239,9 @@ rustytrace --help             Show usage
 |---|---|
 | `Ctrl+1..9` | Switch views (`Dashboard`, `Traffic Graph`, `Connections`, `Rules`, `Processes`, `Performance`, `Flight Recorder`, `Services`, `Storage & SMART`) |
 | `Ctrl+T` | Open **System Tricorder** tab |
-| `Esc` | Exit Tricorder Focus Mode / cancel active tile drag |
+| `Esc` | Exit Tricorder Focus Mode / TMOG Summary View / cancel active tile drag |
 | `Ctrl+N` | Open new firewall rule dialog |
+| `Ctrl+Shift+R` | Open Run New Task dialog (with optional Run as Administrator) |
 | `Ctrl+M` | Toggle floating Mini-Mode widget |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset UI zoom scale |
 

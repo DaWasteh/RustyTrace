@@ -1246,8 +1246,11 @@ pub fn quick_block_row(
             if ui
                 .add(
                     egui::Button::new(egui::RichText::new(lbl).size(10.0).color(tmp_fg))
-                        .fill(with_alpha(p.amber, tmp_a))
-                        .stroke(Stroke::new(1.0_f32, with_alpha(tmp_fg, 130)))
+                        .fill(tmp_bg)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            crate::ui::theme::blend_over(with_alpha(tmp_fg, 120), p.card_alt),
+                        ))
                         .min_size(Vec2::new(28.0, 20.0)),
                 )
                 .on_hover_text(format!("Temporarily block for {lbl} (auto-unblocks)"))

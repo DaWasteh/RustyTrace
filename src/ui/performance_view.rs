@@ -1180,13 +1180,24 @@ fn selector_tile(
 }
 
 fn stat_box(ui: &mut egui::Ui, p: &ThemePalette, label: &str, val: &str, color: Color32) {
-    egui::Frame::none()
-        .fill(p.card_alt)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .rounding(Rounding::same(5.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(label.to_uppercase()).size(9.5).color(p.text_dim));
-            ui.label(egui::RichText::new(val).font(mono(13.5)).color(color));
-        });
+    let lg = ui
+        .painter()
+        .layout_no_wrap(label.to_uppercase(), prop(8.8), p.text_dim);
+    let vg = ui
+        .painter()
+        .layout_no_wrap(val.to_string(), mono(12.8), color);
+    let pad_x = 10.0_f32;
+    let pad_y = 5.5_f32;
+    let gap = 1.5_f32;
+    let w = (lg.size().x.max(vg.size().x) + pad_x * 2.0).max(62.0);
+    let h = lg.size().y + vg.size().y + pad_y * 2.0 + gap;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, Rounding::same(5.0), p.card_alt);
+    painter.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, p.border));
+    let lx = rect.min.x + pad_x;
+    let ly = rect.min.y + pad_y;
+    let lh = lg.size().y;
+    painter.galley(Pos2::new(lx, ly), lg, p.text_dim);
+    painter.galley(Pos2::new(lx, ly + lh + gap), vg, color);
 }

@@ -583,4 +583,80 @@ fn graph_styles_and_time_windows_roundtrip_and_defaults() {
     let san_bad = sanitize_config(&raw_bad);
     assert_eq!(san_bad.graph_style, GraphStyle::TricorderClassic);
     assert_eq!(san_bad.time_window, TricorderTimeWindow::Live3s);
+
+    // TMOG AppConfig defaults (authentic logarithmic axis, kernel overlay off, unpinned)
+    assert_eq!(app_def.time_axis_mode, TimeAxisMode::Logarithmic);
+    assert!(!app_def.show_kernel_times);
+    assert!(!app_def.always_on_top);
+
+    // LogAll round-trip through TricorderConfig sanitizer
+    let san_log = sanitize_config(&serde_json::json!({ "time_window": "log" }));
+    assert_eq!(san_log.time_window, TricorderTimeWindow::LogAll);
+    assert_eq!(san_log.to_json_value()["time_window"], "log");
+}
+
+#[test]
+fn disk_analyzer_cancel_aborts_and_blocks_stale_overwrite() {
+    use rustytrace::telemetry::disk_analyzer::DiskAnalyzer;
+    let dir = std::env::temp_dir().join(format!("rt_disk_cancel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..80 {
+        let sub = dir.join(format!("d{i}"));
+        let _ = std::fs::create_dir(&sub);
+        let _ = std::fs::write(sub.join("f.bin"), vec![7u8; 512]);
+    }
+    let analyzer = DiskAnalyzer::new();
+    analyzer.start_scan(dir.clone());
+    analyzer.cancel();
+    let p1 = analyzer.snapshot();
+    assert!(!p1.running);
+    std::thread::sleep(Duration::from_millis(120));
+    let p2 = analyzer.snapshot();
+    assert!(!p2.running);
+    // Starting a clean new scan completes cleanly with positive bytes
+    analyzer.start_scan(dir.clone());
+    for _ in 0..50 {
+        if !analyzer.snapshot().running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let done = analyzer.snapshot();
+    assert!(!done.running);
+    assert!(done.error.is_none(), "unexpected error: {:?}", done.error);
+    assert!(done.result.as_ref().is_some_and(|r| r.size_bytes >= 80 * 512));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wcag_contrast_guarantees_custom_drive_colors_and_themes() {
+    use eframe::egui::Color32;
+    use rustytrace::types::ThemeKind;
+    use rustytrace::ui::theme::{best_text_on, contrast_ratio, ensure_contrast, ThemePalette};
+
+    // Invisible #ffffff custom drive color on Tricorder Lightmode #ffffff card becomes legible
+    let white_fixed = ensure_contrast(Color32::WHITE, Color32::WHITE, 4.6);
+    assert!(contrast_ratio(white_fixed, Color32::WHITE) >= 4.6);
+    // Faint GPU amber #ffaa00 on #ffffff card becomes readable ochre
+    let amber_fixed = ensure_contrast(parse_hex_color("#ffaa00"), Color32::WHITE, 4.6);
+    assert!(contrast_ratio(amber_fixed, Color32::WHITE) >= 4.6);
+    // best_text_on hits >= 4.5:1 on every theme's accent, red, green, amber
+    for kind in [
+        ThemeKind::ObsidianDark,
+        ThemeKind::PhosphorGreen,
+        ThemeKind::AmberCrt,
+        ThemeKind::BlueprintBlue,
+        ThemeKind::DaylightLight,
+    ] {
+        let p = ThemePalette::from_kind(kind);
+        for bg in [p.accent, p.red, p.green, p.amber, p.orange, p.purple] {
+            let ink = best_text_on(bg);
+            assert!(
+                contrast_ratio(ink, bg) >= 4.5,
+                "{kind:?}: best_text_on({bg:?}) = {ink:?} ratio {:.2}",
+                contrast_ratio(ink, bg)
+            );
+        }
+    }
 }

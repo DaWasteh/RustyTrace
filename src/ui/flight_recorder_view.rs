@@ -85,9 +85,14 @@ pub fn render(
             );
             if ui
                 .button(if snap.flight_recording {
-                    "Pause Recording"
+                    "Pause"
                 } else {
-                    "Resume Recording"
+                    "Resume"
+                })
+                .on_hover_text(if snap.flight_recording {
+                    "Pause Flight Recorder ring buffer"
+                } else {
+                    "Resume live Flight Recorder capture"
                 })
                 .clicked()
             {
@@ -126,7 +131,8 @@ pub fn render(
             ui.separator();
 
             if ui
-                .add_enabled(!spike_indices.is_empty(), egui::Button::new("◀ Prev Spike"))
+                .add_enabled(!spike_indices.is_empty(), egui::Button::new("◀ Spike"))
+                .on_hover_text("Jump to previous detected spike")
                 .clicked()
             {
                 if let Some(&idx) = spike_indices.iter().rev().find(|&&i| i < state.selected_idx) {
@@ -136,7 +142,8 @@ pub fn render(
                 }
             }
             if ui
-                .add_enabled(!spike_indices.is_empty(), egui::Button::new("Next Spike ▶"))
+                .add_enabled(!spike_indices.is_empty(), egui::Button::new("Spike ▶"))
+                .on_hover_text("Jump to next detected spike")
                 .clicked()
             {
                 if let Some(&idx) = spike_indices.iter().find(|&&i| i > state.selected_idx) {
@@ -157,7 +164,11 @@ pub fn render(
                     state.selected_idx = 0;
                     state.follow_live = true;
                 }
-                if ui.small_button("Export JSON").clicked() {
+                if ui
+                    .small_button("Export")
+                    .on_hover_text("Export Flight Recorder history as .rtflight.json")
+                    .clicked()
+                {
                     let mut path = dirs::download_dir()
                         .or_else(dirs::home_dir)
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
@@ -185,15 +196,16 @@ pub fn render(
                     style_changed = true;
                 }
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Frame {}/{} (cap {})",
-                        state.selected_idx + 1,
-                        frames.len(),
-                        snap.flight_capacity
-                    ))
-                    .font(mono(10.0))
-                    .color(p.text_muted),
-                );
+                    egui::RichText::new(format!("{}/{}", state.selected_idx + 1, frames.len()))
+                        .font(mono(10.0))
+                        .color(p.text_muted),
+                )
+                .on_hover_text(format!(
+                    "Frame {} of {} (ring capacity: {} frames)",
+                    state.selected_idx + 1,
+                    frames.len(),
+                    snap.flight_capacity
+                ));
             });
         });
         if let Some(ref msg) = state.status_msg {

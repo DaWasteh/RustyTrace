@@ -111,11 +111,11 @@ pub fn badge_pill(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Respo
     let size = galley.size() + pad * 2.0;
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, Rounding::same(4.0), with_alpha(color, fill_a));
+    p.rect_filled(rect, Rounding::same(4.0), pill_bg);
     p.rect_stroke(
         rect,
         Rounding::same(4.0),
-        Stroke::new(1.0_f32, with_alpha(fg, if is_dark { 115 } else { 135 })),
+        Stroke::new(1.0_f32, blend_over(with_alpha(fg, if is_dark { 105 } else { 130 }), surface)),
     );
     p.galley(rect.min + pad, galley, fg);
     resp
@@ -1418,9 +1418,11 @@ pub fn segmented_bar(
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(4.0), p.extreme_bg);
     let fw = (rect.width() * fraction.clamp(0.0, 1.0)).max(0.0);
+    let filled_bg = blend_over(fill_color, p.extreme_bg);
     let frect = if fw > 0.5 {
         let r = Rect::from_min_size(rect.min, Vec2::new(fw, rect.height()));
-        painter.rect_filled(r, Rounding::same(4.0), fill_color);
+        // Paint pre-composited opaque sRGB fill so GPU framebuffer matches WCAG luminance math.
+        painter.rect_filled(r, Rounding::same(4.0), filled_bg);
         Some(r)
     } else {
         None
@@ -1454,7 +1456,6 @@ pub fn segmented_bar(
             if empty_r.width() > 0.5 {
                 draw_labels(&painter.with_clip_rect(empty_r), p.text);
             }
-            let filled_bg = blend_over(fill_color, p.extreme_bg);
             draw_labels(&painter.with_clip_rect(fr), best_text_on(filled_bg));
         } else {
             draw_labels(painter, p.text);
@@ -1476,8 +1477,9 @@ pub fn heat_bar_cell(
     let f = fraction.clamp(0.0, 1.0);
     if f > 0.005 {
         let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height()));
-        let alpha = if p.is_light { 36 } else { 52 };
-        painter.rect_filled(bar, Rounding::same(3.0), with_alpha(color, alpha));
+        let alpha = if p.is_light { 36 } else { 44 };
+        let bar_col = blend_over(with_alpha(color, alpha), p.row_base);
+        painter.rect_filled(bar, Rounding::same(3.0), bar_col);
     }
     painter.text(
         Pos2::new(rect.max.x - 4.0, rect.center().y),
@@ -1551,7 +1553,8 @@ pub fn draw_disk_treemap(
         let col = p.series_color(idx);
         let resp = ui.interact(r, ui.id().with(("tm", idx, &item.name)), Sense::click());
         let alpha = if resp.hovered() { 155 } else { 95 };
-        painter.rect_filled(r.shrink(1.0), Rounding::same(3.0), with_alpha(col, alpha));
+        let tile_bg = blend_over(with_alpha(col, alpha), p.chart_bg);
+        painter.rect_filled(r.shrink(1.0), Rounding::same(3.0), tile_bg);
         painter.rect_stroke(
             r.shrink(1.0),
             Rounding::same(3.0),
@@ -1560,7 +1563,6 @@ pub fn draw_disk_treemap(
         if r.width() > 68.0 && r.height() > 30.0 {
             let max_chars = ((r.width() - 10.0) / 6.8) as usize;
             let disp: String = item.name.chars().take(max_chars.max(4)).collect();
-            let tile_bg = blend_over(with_alpha(col, alpha), p.chart_bg);
             let ink = best_text_on(tile_bg);
             painter.text(
                 Pos2::new(r.min.x + 6.0, r.min.y + 5.0),
