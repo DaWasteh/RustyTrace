@@ -137,7 +137,7 @@ pub fn render(
             ui.selectable_value(&mut state.mode, ProcViewMode::Grouped, "Grouped");
             ui.separator();
             ui.checkbox(&mut state.network_only, "With Network");
-            ui.menu_button("Columns ▾", |ui| {
+            ui.menu_button(egui::RichText::new("Columns ▼").font(mono(10.0)), |ui| {
                 ui.checkbox(&mut state.show_threads, "Threads");
                 ui.checkbox(&mut state.show_handles, "Handles / FDs");
                 ui.checkbox(&mut state.split_disk_rw, "Split Disk Read / Write");

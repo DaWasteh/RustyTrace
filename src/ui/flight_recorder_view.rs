@@ -177,20 +177,6 @@ pub fn render(
                 &format!("{} spikes/marks", spike_indices.len()),
                 if spike_indices.is_empty() { p.text_dim } else { p.amber },
             );
-            ui.separator();
-            ui.add(
-                egui::TextEdit::singleline(&mut state.marker_input)
-                    .hint_text("Bookmark note...")
-                    .desired_width(115.0),
-            );
-            if ui
-                .small_button("Drop Marker")
-                .on_hover_text("Bookmark the newest frame in the Flight Recorder timeline")
-                .clicked()
-            {
-                let note = std::mem::take(&mut state.marker_input);
-                hub.send(HubCommand::DropFlightMarker(note));
-            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Clear").clicked() {
@@ -244,6 +230,30 @@ pub fn render(
                         Err(e) => state.status_msg = Some(format!("Export failed: {e}")),
                     }
                 }
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.marker_input)
+                    .hint_text("Bookmark note...")
+                    .desired_width(180.0),
+            );
+            if ui
+                .small_button("Drop Marker")
+                .on_hover_text("Bookmark the newest frame in the Flight Recorder timeline")
+                .clicked()
+            {
+                let note = std::mem::take(&mut state.marker_input);
+                hub.send(HubCommand::DropFlightMarker(note));
+            }
+            ui.label(
+                egui::RichText::new("Keys: ←/→ step (Shift ±10) · Space pause")
+                    .font(mono(9.5))
+                    .color(p.text_dim),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if graph_style_picker(
                     ui,
                     "flight_graph_style_cb",

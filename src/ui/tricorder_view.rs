@@ -3443,7 +3443,7 @@ fn paint_tile(
             } else {
                 *peak_watts
             };
-            let scale_str = format!("Skala {eff_scale:.0} W");
+            let scale_str = format!("Scale {eff_scale:.0} W");
             let scale_g = painter.layout_no_wrap(scale_str, mono(9.5), tc.text_dim);
             let show_scale = (hdr_right - hdr_left) > (val_g.size().x + scale_g.size().x + 95.0);
             let reserved_r = val_g.size().x + if show_scale { scale_g.size().x + 12.0 } else { 6.0 };
@@ -3827,7 +3827,7 @@ fn tile_tooltip(entry: &TileEntry) -> String {
             last_watts,
             ..
         } => match *last_watts {
-            Some(w) => format!("{title}: {w:.1} W\nSkala: {peak_watts:.0} W"),
+            Some(w) => format!("{title}: {w:.1} W\nScale: {peak_watts:.0} W"),
             None => format!("{title}: N/A (sensor unavailable on this system)"),
         },
         TileKind::Gpu3dCompute {
@@ -3843,7 +3843,7 @@ fn tile_tooltip(entry: &TileEntry) -> String {
             if source_note.is_empty() {
                 String::new()
             } else {
-                format!("\nQuelle: {source_note}")
+                format!("\nSource: {source_note}")
             }
         ),
         TileKind::GpuCopy {
@@ -3868,7 +3868,7 @@ fn tile_tooltip(entry: &TileEntry) -> String {
             last_write,
             ..
         } => format!(
-            "Drive {label}\nRead:  {}\nWrite: {}\nSkala: ↑{}",
+            "Drive {label}\nRead:  {}\nWrite: {}\nScale: ↑{}",
             fmt_mbps(*last_read),
             fmt_mbps(*last_write),
             fmt_mbps(*peak_mbps)

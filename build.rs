@@ -47,7 +47,7 @@ fn main() {
     let ico_rc_path = ico_path.to_string_lossy().replace('\\', "/");
 
     for (bin_name, file_desc, orig_name) in [
-        ("rustytrace", "RustyTrace — Network & System Monitor", "rustytrace.exe"),
+        ("rustytrace", "RustyTrace - Network & System Monitor", "rustytrace.exe"),
         ("rustytrace-launcher", "RustyTrace Launcher", "RustyTrace.exe"),
     ] {
         let rc_file = out_dir.join(format!("{bin_name}_res.rc"));

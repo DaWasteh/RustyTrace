@@ -441,17 +441,22 @@ fn render_connections_tab(
         ui.selectable_value(&mut state.proto_filter, Some(ProtocolType::Tcp), "TCP");
         ui.selectable_value(&mut state.proto_filter, Some(ProtocolType::Udp), "UDP");
         ui.separator();
-        ui.selectable_value(&mut state.dir_filter, ConnDirectionFilter::All, "↕");
+        ui.selectable_value(
+            &mut state.dir_filter,
+            ConnDirectionFilter::All,
+            egui::RichText::new("↕").font(mono(10.5)),
+        )
+        .on_hover_text("All directions (outbound & inbound)");
         ui.selectable_value(
             &mut state.dir_filter,
             ConnDirectionFilter::Outbound,
-            format!("↑{}", snap.outbound_count),
+            egui::RichText::new(format!("↑{}", snap.outbound_count)).font(mono(10.0)),
         )
         .on_hover_text("Outbound connections");
         ui.selectable_value(
             &mut state.dir_filter,
             ConnDirectionFilter::Inbound,
-            format!("↓{}", snap.inbound_count),
+            egui::RichText::new(format!("↓{}", snap.inbound_count)).font(mono(10.0)),
         )
         .on_hover_text("Inbound connections (matched against active listeners)");
 
@@ -655,22 +660,26 @@ fn render_connections_tab(
     let avail_h = ui.available_height().max(240.0);
 
     ui.horizontal_top(|ui| {
-        ui.allocate_ui(Vec2::new(table_w, avail_h), |ui| {
-            let or = match state.group_mode {
-                ConnGroupMode::Flat => {
-                    render_flat_table(ui, p, &filtered, hub, state, kill_existing, snap.elevated, actions)
+        ui.allocate_ui_with_layout(
+            Vec2::new(table_w, avail_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                let or = match state.group_mode {
+                    ConnGroupMode::Flat => {
+                        render_flat_table(ui, p, &filtered, hub, state, kill_existing, snap.elevated, actions)
+                    }
+                    ConnGroupMode::ByApp => {
+                        render_grouped_by_app(ui, p, &filtered, hub, kill_existing)
+                    }
+                    ConnGroupMode::ByIp => {
+                        render_grouped_by_ip(ui, p, &filtered, hub, kill_existing)
+                    }
+                };
+                if or.is_some() {
+                    actions.open_rule = or;
                 }
-                ConnGroupMode::ByApp => {
-                    render_grouped_by_app(ui, p, &filtered, hub, kill_existing)
-                }
-                ConnGroupMode::ByIp => {
-                    render_grouped_by_ip(ui, p, &filtered, hub, kill_existing)
-                }
-            };
-            if or.is_some() {
-                actions.open_rule = or;
-            }
-        });
+            },
+        );
         if let Some(ref sel) = selected_conn {
             if show_drawer {
                 ui.add_space(4.0);
@@ -775,20 +784,29 @@ fn render_flat_table(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                                    // App + PID + Direction arrow
+                                    // App + PID + Direction arrow (mono arrow avoids missing glyph in proportional font)
                                     let dir_sym = if c.direction == Direction::Inbound {
                                         "↓"
                                     } else {
                                         "↑"
                                     };
                                     let app_lbl = if dup_count > 1 {
-                                        format!("{dir_sym} {} ({}) ×{dup_count}", c.process_name, c.pid)
+                                        format!("{} ({}) ×{dup_count}", c.process_name, c.pid)
                                     } else {
-                                        format!("{dir_sym} {} ({})", c.process_name, c.pid)
+                                        format!("{} ({})", c.process_name, c.pid)
                                     };
+                                    ui.label(
+                                        egui::RichText::new(dir_sym)
+                                            .font(mono(10.0))
+                                            .color(if c.direction == Direction::Inbound {
+                                                p.amber
+                                            } else {
+                                                p.cyan
+                                            }),
+                                    );
                                     let app_resp = ui
                                         .add_sized(
-                                            [140.0, 20.0],
+                                            [128.0, 20.0],
                                             egui::Label::new(
                                                 egui::RichText::new(app_lbl)
                                                     .size(11.0)
@@ -1112,8 +1130,8 @@ fn render_flat_table(
                                                     p.card;
                                                 ui.visuals_mut().button_frame = true;
                                                 ui.menu_button(
-                                                    egui::RichText::new("Temp ▾")
-                                                        .size(9.5)
+                                                    egui::RichText::new("Temp ▼")
+                                                        .font(mono(9.0))
                                                         .color(p.amber),
                                                     |ui| {
                                                     ui.label(
@@ -1785,7 +1803,10 @@ fn render_connection_inspector(
     height: f32,
     actions: &mut ConnectionsViewAction,
 ) {
-    ui.allocate_ui(Vec2::new(width, height), |ui| {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
         p.card_frame_compact().show(ui, |ui| {
             ui.set_width((width - 14.0).max(200.0));
             ui.set_min_height((height - 14.0).max(200.0));
@@ -1913,7 +1934,10 @@ fn render_connection_inspector(
                         }
                         if !c.is_local && c.remote_port != 0 {
                             let url = format!("https://ipinfo.io/{}", c.remote_ip);
-                            ui.hyperlink_to("ipinfo.io ↗", url)
+                            ui.hyperlink_to(
+                                egui::RichText::new("ipinfo.io ↗").font(mono(10.0)),
+                                url,
+                            )
                                 .on_hover_text("Open IP lookup in your browser (manual click only)");
                         }
                     });

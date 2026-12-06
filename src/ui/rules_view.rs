@@ -277,7 +277,7 @@ pub fn render(
                     state.import_open = true;
                     state.import_status = None;
                 }
-                ui.menu_button("Export ▾", |ui| {
+                ui.menu_button(egui::RichText::new("Export ▼").font(mono(10.0)), |ui| {
                     if ui.button("Export TOML backup...").clicked() {
                         state.status_msg = match export_rules_toml(&snap.rules) {
                             Ok(path) => Some((true, format!("Exported {} rule(s) to {path}", snap.rules.len()))),
@@ -483,8 +483,8 @@ pub fn render(
                                         .map(|gr| gr.rule_id);
                                     let up_btn = ui.add_enabled(
                                         prev_id.is_some(),
-                                        egui::Button::new(egui::RichText::new("▲").size(9.0))
-                                            .min_size(Vec2::new(18.0, 18.0)),
+                                        egui::Button::new(egui::RichText::new("▲").font(mono(9.0)))
+                                            .min_size(Vec2::new(20.0, 18.0)),
                                     );
                                     if let Some(pid) = prev_id {
                                         if up_btn
@@ -501,8 +501,8 @@ pub fn render(
                                     }
                                     let dn_btn = ui.add_enabled(
                                         next_id.is_some(),
-                                        egui::Button::new(egui::RichText::new("▼").size(9.0))
-                                            .min_size(Vec2::new(18.0, 18.0)),
+                                        egui::Button::new(egui::RichText::new("▼").font(mono(9.0)))
+                                            .min_size(Vec2::new(20.0, 18.0)),
                                     );
                                     if let Some(nid) = next_id {
                                         if dn_btn
