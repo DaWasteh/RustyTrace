@@ -15,8 +15,10 @@
 //!   Focus (full-Tricorder) toggle, Options modal (System Tray, Autostart, `~/.tricorder_layout.json`
 //!   import/export), and non-blocking in-app Update modal.
 
+#[cfg(windows)]
+use crate::tricorder::autostart::is_path_in_protected_windows_dir;
 use crate::tricorder::autostart::{
-    autostart_platform_label, is_os_autostart_enabled, set_os_autostart_ex,
+    autostart_platform_label, detect_os_autostart_kind, set_os_autostart_full, AutostartKind,
     MAX_AUTOSTART_DELAY_SECS,
 };
 use crate::tricorder::config::{
@@ -34,7 +36,6 @@ use crate::tricorder::telemetry::{
     format_cpu_hint, TricorderEngine, TricorderHardware, TricorderSample,
 };
 use crate::tricorder::tray::is_system_tray_available;
-use crate::tricorder::updater::{UpdateChecker, UpdateStatus};
 use crate::telemetry::history::{
     format_age_short, format_span_label, log_age_to_u, LogTimeSeries,
 };
@@ -259,6 +260,8 @@ struct OptionsModalDraft {
     minimize_to_tray: bool,
     close_to_tray: bool,
     autostart: bool,
+    autostart_elevated: bool,
+    autostart_kind: AutostartKind,
     autostart_mode: AutostartMode,
     autostart_open_tricorder: bool,
     autostart_delay_secs: u32,
@@ -274,6 +277,8 @@ impl Default for OptionsModalDraft {
             minimize_to_tray: false,
             close_to_tray: false,
             autostart: false,
+            autostart_elevated: false,
+            autostart_kind: AutostartKind::None,
             autostart_mode: AutostartMode::Normal,
             autostart_open_tricorder: false,
             autostart_delay_secs: 0,
@@ -424,17 +429,16 @@ pub struct TricorderViewState {
     options_modal: OptionsModalDraft,
     color_modal: Option<ColorPickerModal>,
     context_menu_tile: Option<(String, Pos2)>,
-    show_update_modal: bool,
-    updater: UpdateChecker,
 }
 
 impl TricorderViewState {
     pub fn new() -> Self {
         let mut config = TricorderConfig::load_default();
-        // Sync autostart toggle truthfully with OS entry if config wasn't explicitly set
-        let os_auto = is_os_autostart_enabled();
-        if os_auto {
+        // Sync autostart toggle truthfully with OS entry if present
+        let os_kind = detect_os_autostart_kind();
+        if os_kind.is_enabled() {
             config.autostart = true;
+            config.autostart_elevated = os_kind.is_elevated();
         }
 
         let engine = TricorderEngine::start();
@@ -508,8 +512,6 @@ impl TricorderViewState {
             options_modal: OptionsModalDraft::default(),
             color_modal: None,
             context_menu_tile: None,
-            show_update_modal: false,
-            updater: UpdateChecker::new(),
         };
 
         if needs_save {
@@ -544,11 +546,18 @@ impl TricorderViewState {
     }
 
     pub fn open_options_modal(&mut self) {
+        let os_kind = detect_os_autostart_kind();
         self.options_modal = OptionsModalDraft {
             open: true,
             minimize_to_tray: self.config.minimize_to_tray,
             close_to_tray: self.config.close_to_tray,
-            autostart: self.config.autostart || is_os_autostart_enabled(),
+            autostart: os_kind.is_enabled() || self.config.autostart,
+            autostart_elevated: if os_kind.is_enabled() {
+                os_kind.is_elevated()
+            } else {
+                self.config.autostart_elevated
+            },
+            autostart_kind: os_kind,
             autostart_mode: self.config.autostart_mode,
             autostart_open_tricorder: self.config.autostart_open_tricorder,
             autostart_delay_secs: self.config.autostart_delay_secs,
@@ -556,6 +565,13 @@ impl TricorderViewState {
             time_window: self.config.time_window,
             error_text: None,
         };
+    }
+
+    /// Preview elevated autostart fields inside the open Options draft without changing OS state
+    /// (used only by `--capture-tour`).
+    pub fn set_options_draft_autostart_preview(&mut self, enabled: bool, elevated: bool) {
+        self.options_modal.autostart = enabled;
+        self.options_modal.autostart_elevated = elevated;
     }
 
     /// Consume the newest sample from `TricorderEngine` (non-blocking) and push to sparklines.
@@ -995,7 +1011,6 @@ impl TricorderViewState {
         self.render_add_tiles_modal(ctx, &tc);
         self.render_color_picker_modal(ctx, &tc, &mut events);
         self.render_options_modal(ctx, &tc, &mut events);
-        self.render_update_modal(ctx, &tc);
 
         if let Some(prev) = scoped_vis {
             ctx.set_visuals(prev);
@@ -1409,25 +1424,6 @@ impl TricorderViewState {
                     .clicked()
                     {
                         self.open_options_modal();
-                    }
-
-                    // Update button
-                    let busy = self.updater.is_busy();
-                    let upd_txt = if busy {
-                        if compact { "..." } else { "Checking..." }
-                    } else if compact {
-                        ""
-                    } else {
-                        "Update"
-                    };
-                    if tc_toolbar_button(ui, tc, upd_txt, false, VecIcon::Download)
-                        .on_hover_text("Check Git remote for updates")
-                        .clicked()
-                    {
-                        self.show_update_modal = true;
-                        if !busy {
-                            self.updater.start_check();
-                        }
                     }
                 }
             });
@@ -2541,12 +2537,32 @@ impl TricorderViewState {
                 }
 
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("Autostart")
-                        .font(prop(12.5))
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Autostart")
+                            .font(prop(12.5))
+                            .strong()
+                            .color(tc.cpu_header),
+                    );
+                    let status_col = match self.options_modal.autostart_kind {
+                        AutostartKind::ElevatedTask => {
+                            ensure_contrast(parse_hex_color("#2fd47e"), tc.card, 4.6)
+                        }
+                        AutostartKind::Standard => {
+                            ensure_contrast(parse_hex_color("#4da3ff"), tc.card, 4.6)
+                        }
+                        AutostartKind::None => tc.text_dim,
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "[{}]",
+                            self.options_modal.autostart_kind.badge_label()
+                        ))
+                        .font(mono(9.5))
                         .strong()
-                        .color(tc.cpu_header),
-                );
+                        .color(status_col),
+                    );
+                });
                 ui.checkbox(
                     &mut self.options_modal.autostart,
                     format!("Start with {}", autostart_platform_label()),
@@ -2590,6 +2606,16 @@ impl TricorderViewState {
                             &mut self.options_modal.autostart_open_tricorder,
                             "Open directly in System Tricorder (--view tricorder)",
                         );
+                        #[cfg(windows)]
+                        {
+                            ui.checkbox(
+                                &mut self.options_modal.autostart_elevated,
+                                "Start as Administrator (no UAC prompt at login)",
+                            )
+                            .on_hover_text(
+                                "Registers an official Windows Task Scheduler logon task (\\RustyTrace, RunLevel=HighestAvailable). Requires one-time UAC confirmation when saving.",
+                            );
+                        }
                     });
                 });
 
@@ -2621,11 +2647,42 @@ impl TricorderViewState {
                 } else {
                     String::new()
                 };
+                let elev_suffix = if cfg!(windows)
+                    && self.options_modal.autostart
+                    && self.options_modal.autostart_elevated
+                {
+                    if tray_on {
+                        " Runs elevated via Task Scheduler (\\RustyTrace); stays elevated in tray."
+                    } else {
+                        " Runs elevated via Task Scheduler (\\RustyTrace). Enable tray above to reopen without UAC."
+                    }
+                } else {
+                    ""
+                };
                 ui.label(
-                    egui::RichText::new(format!("{hint}{delay_suffix}"))
+                    egui::RichText::new(format!("{hint}{delay_suffix}{elev_suffix}"))
                         .font(prop(10.5))
                         .color(tc.text_muted),
                 );
+                #[cfg(windows)]
+                if self.options_modal.autostart && self.options_modal.autostart_elevated {
+                    let in_protected = std::env::current_exe()
+                        .map(|p| is_path_in_protected_windows_dir(&p))
+                        .unwrap_or(false);
+                    if !in_protected {
+                        ui.label(
+                            egui::RichText::new(
+                                "Security note: Executable is outside Program Files. For best protection, place RustyTrace.exe in an admin-only folder (e.g. C:\\Program Files\\RustyTrace).",
+                            )
+                            .font(prop(9.8))
+                            .color(ensure_contrast(
+                                parse_hex_color("#e6a23c"),
+                                tc.card,
+                                4.6,
+                            )),
+                        );
+                    }
+                }
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -2779,16 +2836,23 @@ impl TricorderViewState {
         if save_clicked {
             let queue_cfg = crate::core::startup_queue::StartupQueueConfig::load_default();
             let run_queue_flag = queue_cfg.auto_run_on_login && !queue_cfg.items.is_empty();
-            let need_os_sync = self.options_modal.autostart != self.config.autostart
+            let want_elevated = cfg!(windows) && self.options_modal.autostart_elevated;
+            let os_mismatch = self.options_modal.autostart != self.options_modal.autostart_kind.is_enabled()
                 || (self.options_modal.autostart
-                    && (self.options_modal.autostart_mode != self.config.autostart_mode
+                    && want_elevated != self.options_modal.autostart_kind.is_elevated());
+            let need_os_sync = os_mismatch
+                || self.options_modal.autostart != self.config.autostart
+                || (self.options_modal.autostart
+                    && (want_elevated != self.config.autostart_elevated
+                        || self.options_modal.autostart_mode != self.config.autostart_mode
                         || self.options_modal.autostart_open_tricorder
                             != self.config.autostart_open_tricorder
                         || self.options_modal.autostart_delay_secs
                             != self.config.autostart_delay_secs));
             let sync_res = if need_os_sync {
-                set_os_autostart_ex(
+                set_os_autostart_full(
                     self.options_modal.autostart,
+                    want_elevated,
                     self.options_modal.autostart_mode,
                     self.options_modal.autostart_open_tricorder,
                     self.options_modal.autostart_delay_secs,
@@ -2802,6 +2866,8 @@ impl TricorderViewState {
                     self.config.minimize_to_tray = self.options_modal.minimize_to_tray;
                     self.config.close_to_tray = self.options_modal.close_to_tray;
                     self.config.autostart = self.options_modal.autostart;
+                    self.config.autostart_elevated =
+                        self.options_modal.autostart && want_elevated;
                     self.config.autostart_mode = self.options_modal.autostart_mode;
                     self.config.autostart_open_tricorder =
                         self.options_modal.autostart_open_tricorder;
@@ -2812,6 +2878,7 @@ impl TricorderViewState {
                     self.config.graph_style = self.options_modal.graph_style;
                     self.config.time_window = self.options_modal.time_window;
                     let _ = self.config.save_default();
+                    self.options_modal.autostart_kind = detect_os_autostart_kind();
                     events.tray_config_changed = true;
                     events.toast = Some((true, "Tricorder options saved".to_string()));
                     open = false;
@@ -2823,80 +2890,6 @@ impl TricorderViewState {
             }
         }
         self.options_modal.open = open;
-    }
-
-    // ── Update Status Modal ─────────────────────────────────────────────────
-
-    fn render_update_modal(&mut self, ctx: &egui::Context, tc: &TricorderColors) {
-        if !self.show_update_modal {
-            return;
-        }
-        let mut open = true;
-        let mut close_upd = false;
-        let status = self.updater.status();
-        egui::Window::new("Check for Updates")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .min_width(380.0)
-            .show(ctx, |ui| {
-                match status {
-                    UpdateStatus::Idle => {
-                        ui.label("Ready to check for updates.");
-                    }
-                    UpdateStatus::Checking => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Checking Git remote for new commits…");
-                        });
-                    }
-                    UpdateStatus::Pulling => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Running git pull --ff-only --autostash…");
-                        });
-                    }
-                    UpdateStatus::Result {
-                        ok,
-                        can_pull,
-                        message,
-                        ..
-                    } => {
-                        ui.label(
-                            egui::RichText::new(message)
-                                .font(prop(11.5))
-                                .color(if ok {
-                                    tc.text_primary
-                                } else {
-                                    ensure_contrast(parse_hex_color("#ff6666"), tc.card, 4.8)
-                                }),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if can_pull && ui.button("Git Pull (--ff-only)").clicked() {
-                                self.updater.start_pull();
-                            }
-                            if ui.button("Check again").clicked() {
-                                self.updater.start_check();
-                            }
-                        });
-                    }
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Your layout (tricorder_layout.json) is preserved across updates.",
-                    )
-                    .font(prop(9.5))
-                    .color(tc.text_dim),
-                );
-                ui.separator();
-                if ui.button("Close").clicked() {
-                    close_upd = true;
-                }
-            });
-        self.show_update_modal = open && !close_upd;
     }
 }
 
@@ -4696,7 +4689,6 @@ fn collapsible_header(
 #[derive(Clone, Copy)]
 enum VecIcon {
     None,
-    Download,
     Gear,
     Pencil,
     Check,
@@ -4867,21 +4859,6 @@ fn paint_vec_icon(p: &egui::Painter, r: Rect, icon: VecIcon, col: Color32) {
     let st = Stroke::new(1.35_f32, col);
     match icon {
         VecIcon::None => {}
-        VecIcon::Download => {
-            p.line_segment([Pos2::new(c.x, c.y - hh), Pos2::new(c.x, c.y + hh * 0.4)], st);
-            p.line_segment(
-                [Pos2::new(c.x - hw * 0.6, c.y - hh * 0.05), Pos2::new(c.x, c.y + hh * 0.48)],
-                st,
-            );
-            p.line_segment(
-                [Pos2::new(c.x + hw * 0.6, c.y - hh * 0.05), Pos2::new(c.x, c.y + hh * 0.48)],
-                st,
-            );
-            p.line_segment(
-                [Pos2::new(c.x - hw * 0.8, c.y + hh * 0.85), Pos2::new(c.x + hw * 0.8, c.y + hh * 0.85)],
-                st,
-            );
-        }
         VecIcon::Gear => {
             p.circle_stroke(c, hw * 0.62, st);
             p.circle_filled(c, hw * 0.22, col);

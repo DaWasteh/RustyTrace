@@ -146,6 +146,9 @@ pub struct TricorderConfig {
     pub autostart_open_tricorder: bool,
     /// Optional login launch delay in seconds (`0..=600`) passed via `--delay <secs>`.
     pub autostart_delay_secs: u32,
+    /// Windows only: register an elevated Task Scheduler logon task (`RunLevel=HighestAvailable`)
+    /// so RustyTrace starts with Administrator privileges at login without a UAC prompt.
+    pub autostart_elevated: bool,
     pub min_row_h: i32,
     pub max_row_h: i32,
     /// `None` means no saved layout yet (first run -> use factory default rows).
@@ -176,6 +179,7 @@ impl Default for TricorderConfig {
             autostart_mode: AutostartMode::Normal,
             autostart_open_tricorder: false,
             autostart_delay_secs: 0,
+            autostart_elevated: false,
             min_row_h: DEFAULT_MIN_ROW_H,
             max_row_h: DEFAULT_MAX_ROW_H,
             tile_order: None,
@@ -243,6 +247,7 @@ impl TricorderConfig {
                 // silently from standalone System Tricorder; keep layout, min_row_h, theme
                 // and tile colours! Users can enable tray & autostart explicitly in Optionen.
                 seeded.autostart = false;
+                seeded.autostart_elevated = false;
                 seeded.minimize_to_tray = false;
                 seeded.close_to_tray = false;
                 seeded.window = None;
@@ -296,6 +301,9 @@ impl TricorderConfig {
                         .into(),
                 ),
             );
+        }
+        if self.autostart_elevated {
+            obj.insert("autostart_elevated".to_string(), Value::Bool(true));
         }
         obj.insert(
             "min_row_h".to_string(),
@@ -557,6 +565,7 @@ pub fn sanitize_config_with_bounds(
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
         .map(|v| v.min(crate::tricorder::autostart::MAX_AUTOSTART_DELAY_SECS as u64) as u32)
         .unwrap_or(0);
+    let autostart_elevated = obj.get("autostart_elevated").and_then(Value::as_bool) == Some(true);
 
     let min_row_h = normalize_min_row_h(
         obj.get("min_row_h"),
@@ -620,6 +629,7 @@ pub fn sanitize_config_with_bounds(
         "autostart_mode",
         "autostart_open_tricorder",
         "autostart_delay_secs",
+        "autostart_elevated",
         "min_row_h",
         "tile_order",
         "hidden_tiles",
@@ -647,6 +657,7 @@ pub fn sanitize_config_with_bounds(
         autostart_mode,
         autostart_open_tricorder,
         autostart_delay_secs,
+        autostart_elevated,
         min_row_h,
         max_row_h,
         tile_order,

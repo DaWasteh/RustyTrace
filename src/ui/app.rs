@@ -156,6 +156,9 @@ pub struct RustyTraceApp {
 
     // Shell modals / mini-mode / TMOG window modes
     show_settings: bool,
+    settings_tab: SettingsTab,
+    settings_autostart: SettingsAutostartDraft,
+    updater: crate::tricorder::updater::UpdateChecker,
     show_debug_console: bool,
     debug_filter_level: Option<crate::diagnostics::LogLevel>,
     debug_search: String,
@@ -174,6 +177,37 @@ pub struct RustyTraceApp {
     /// Optional automated screenshot tour directory (used by `--capture-tour <dir>`).
     capture_tour: Option<CaptureTourState>,
     last_applied_theme: Option<ThemeKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    General,
+    About,
+}
+
+struct SettingsAutostartDraft {
+    enabled: bool,
+    elevated: bool,
+    mode: crate::tricorder::config::AutostartMode,
+    open_tricorder: bool,
+    delay_secs: u32,
+    os_kind: crate::tricorder::autostart::AutostartKind,
+    error_text: Option<String>,
+}
+
+impl Default for SettingsAutostartDraft {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            elevated: false,
+            mode: crate::tricorder::config::AutostartMode::Normal,
+            open_tricorder: false,
+            delay_secs: 0,
+            os_kind: crate::tricorder::autostart::AutostartKind::None,
+            error_text: None,
+        }
+    }
 }
 
 struct CaptureTourState {
@@ -283,6 +317,11 @@ impl RustyTraceApp {
                     ("30_startup_os_entries_light", NavView::StartupApps, ThemeKind::DaylightLight, false),
                     ("31_tricorder_options_dark", NavView::Tricorder, ThemeKind::ObsidianDark, false),
                     ("32_tricorder_options_light", NavView::Tricorder, ThemeKind::DaylightLight, false),
+                    ("33_settings_autostart_dark", NavView::Dashboard, ThemeKind::ObsidianDark, false),
+                    ("34_settings_autostart_light", NavView::Dashboard, ThemeKind::DaylightLight, false),
+                    ("35_settings_about_uptodate_dark", NavView::Dashboard, ThemeKind::ObsidianDark, false),
+                    ("36_settings_about_update_dark", NavView::Dashboard, ThemeKind::ObsidianDark, false),
+                    ("37_settings_about_update_light", NavView::Dashboard, ThemeKind::DaylightLight, false),
                 ],
                 index: 0,
                 stage: 0,
@@ -328,6 +367,9 @@ impl RustyTraceApp {
             last_window_rect: None,
             frame_counter: 0,
             show_settings: false,
+            settings_tab: SettingsTab::General,
+            settings_autostart: SettingsAutostartDraft::default(),
+            updater: crate::tricorder::updater::UpdateChecker::new(),
             show_debug_console: false,
             debug_filter_level: None,
             debug_search: String::new(),
@@ -703,27 +745,150 @@ impl RustyTraceApp {
         let _ = self.config.save();
     }
 
+    fn open_settings_modal(&mut self) {
+        self.open_settings_on_tab(SettingsTab::General, false);
+    }
+
+    fn open_settings_about(&mut self, auto_check: bool) {
+        self.open_settings_on_tab(SettingsTab::About, auto_check);
+    }
+
+    fn open_settings_on_tab(&mut self, tab: SettingsTab, auto_check: bool) {
+        let os_kind = crate::tricorder::autostart::detect_os_autostart_kind();
+        let tc = &self.tricorder_state.config;
+        self.settings_autostart = SettingsAutostartDraft {
+            enabled: os_kind.is_enabled() || tc.autostart,
+            elevated: if os_kind.is_enabled() {
+                os_kind.is_elevated()
+            } else {
+                tc.autostart_elevated
+            },
+            mode: tc.autostart_mode,
+            open_tricorder: tc.autostart_open_tricorder,
+            delay_secs: tc.autostart_delay_secs,
+            os_kind,
+            error_text: None,
+        };
+        self.settings_tab = tab;
+        self.show_settings = true;
+        if tab == SettingsTab::About
+            && auto_check
+            && self.capture_tour.is_none()
+            && !self.updater.is_busy()
+            && !self.updater.is_ready_to_relaunch()
+        {
+            self.updater.start_check();
+        }
+    }
+
     fn draw_settings_modal(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
         }
+        if self.updater.is_busy() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         let p = self.palette;
         let mut open = self.show_settings;
+        let mut close_clicked = false;
         let mut save_clicked = false;
         let mut tc_graph_dirty = false;
         let mut new_theme = self.config.theme;
+        let mut relaunch_target: Option<std::path::PathBuf> = None;
+        let prev_tab = self.settings_tab;
+        let upd_avail = self.updater.has_available_update();
+        let upd_ready = self.updater.is_ready_to_relaunch();
 
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(470.0)
-            .min_width(470.0)
+            .default_width(530.0)
+            .min_width(530.0)
             .show(ctx, |ui| {
+                // Top section switcher: General | About & Updates (Chrome-style)
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::General, "General");
+                    let about_lbl = if upd_ready {
+                        "About & Updates · Restart"
+                    } else if upd_avail {
+                        "About & Updates · New"
+                    } else {
+                        "About & Updates"
+                    };
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::About, about_lbl);
+                });
+                ui.separator();
+
+                if self.settings_tab == SettingsTab::About {
+                    self.draw_settings_about_tab(ctx, ui, &p, &mut relaunch_target);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                    return;
+                }
+
                 egui::ScrollArea::vertical()
-                    .max_height(560.0)
+                    .max_height(575.0)
                     .show(ui, |ui| {
+                        // Quick Chrome-style Update shortcut bar right in General Settings
+                        p.card_frame_compact().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "RustyTrace v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .strong()
+                                    .size(11.5),
+                                );
+                                if upd_ready {
+                                    crate::ui::charts::badge_pill(ui, "RESTART TO UPDATE", p.green);
+                                } else if upd_avail {
+                                    crate::ui::charts::badge_pill(ui, "UPDATE AVAILABLE", p.cyan);
+                                } else if self.updater.is_busy() {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new("Checking…")
+                                            .size(10.2)
+                                            .color(p.text_muted),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let btn_txt = if upd_ready {
+                                            "Relaunch…"
+                                        } else if upd_avail {
+                                            "View Update…"
+                                        } else {
+                                            "Check for Updates…"
+                                        };
+                                        if ui
+                                            .small_button(btn_txt)
+                                            .on_hover_text(
+                                                "Open About RustyTrace to check, verify (SHA-256), and install updates",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.settings_tab = SettingsTab::About;
+                                            if self.capture_tour.is_none()
+                                                && !self.updater.is_busy()
+                                                && !upd_ready
+                                            {
+                                                self.updater.start_check();
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+
                         egui::Grid::new("settings_grid")
                             .num_columns(2)
                             .spacing([18.0, 8.0])
@@ -825,6 +990,120 @@ impl RustyTraceApp {
                         {
                             tc_graph_dirty = true;
                             self.sync_tray_visibility();
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Login Autostart & Privileges")
+                                    .strong()
+                                    .size(12.0),
+                            );
+                            let status_col = match self.settings_autostart.os_kind {
+                                crate::tricorder::autostart::AutostartKind::ElevatedTask => p.green,
+                                crate::tricorder::autostart::AutostartKind::Standard => p.cyan,
+                                crate::tricorder::autostart::AutostartKind::None => p.text_dim,
+                            };
+                            crate::ui::charts::badge_pill(
+                                ui,
+                                self.settings_autostart.os_kind.badge_label(),
+                                status_col,
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.checkbox(
+                            &mut self.settings_autostart.enabled,
+                            format!(
+                                "Start automatically with {}",
+                                crate::tricorder::autostart::autostart_platform_label()
+                            ),
+                        );
+                        ui.add_enabled_ui(self.settings_autostart.enabled, |ui| {
+                            ui.indent("settings_autostart_indent", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Start mode:");
+                                    egui::ComboBox::from_id_salt("settings_autostart_mode_cb")
+                                        .selected_text(self.settings_autostart.mode.label())
+                                        .width(195.0)
+                                        .show_ui(ui, |ui| {
+                                            for &m in crate::tricorder::config::AutostartMode::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.settings_autostart.mode,
+                                                    m,
+                                                    m.label(),
+                                                );
+                                            }
+                                        });
+                                    ui.add_space(6.0);
+                                    ui.label("Delay:");
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.settings_autostart.delay_secs,
+                                        )
+                                        .range(
+                                            0..=crate::tricorder::autostart::MAX_AUTOSTART_DELAY_SECS,
+                                        )
+                                        .speed(0.5)
+                                        .suffix(" s"),
+                                    );
+                                });
+                                ui.checkbox(
+                                    &mut self.settings_autostart.open_tricorder,
+                                    "Open directly in System Tricorder (--view tricorder)",
+                                );
+                                #[cfg(windows)]
+                                {
+                                    ui.checkbox(
+                                        &mut self.settings_autostart.elevated,
+                                        "Start as Administrator without UAC prompt at login",
+                                    )
+                                    .on_hover_text(
+                                        "Uses the official Windows Task Scheduler (\\RustyTrace, RunLevel = HighestAvailable). Requires one-time UAC confirmation when saving.",
+                                    );
+                                }
+                            });
+                        });
+                        let tray_on = self.tricorder_state.config.minimize_to_tray
+                            || self.tricorder_state.config.close_to_tray;
+                        let auto_hint = if !self.settings_autostart.enabled {
+                            "Disabled. RustyTrace will only start when launched manually."
+                        } else if cfg!(windows) && self.settings_autostart.elevated {
+                            if tray_on {
+                                "Starts elevated via Windows Task Scheduler (\\RustyTrace) with no UAC prompt at login and stays elevated in the system tray."
+                            } else {
+                                "Starts elevated via Windows Task Scheduler (\\RustyTrace) with no UAC prompt at login. Tip: enable System Tray above to reopen it anytime without UAC."
+                            }
+                        } else {
+                            "Registers a standard per-user login entry (no admin rights required)."
+                        };
+                        ui.label(
+                            egui::RichText::new(auto_hint)
+                                .size(10.0)
+                                .color(p.text_muted),
+                        );
+                        #[cfg(windows)]
+                        if self.settings_autostart.enabled && self.settings_autostart.elevated {
+                            let in_protected = std::env::current_exe()
+                                .map(|ep| {
+                                    crate::tricorder::autostart::is_path_in_protected_windows_dir(
+                                        &ep,
+                                    )
+                                })
+                                .unwrap_or(false);
+                            if !in_protected {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Security tip: For elevated autostart, keep RustyTrace.exe in an admin-protected folder (e.g. C:\\Program Files\\RustyTrace).",
+                                    )
+                                    .size(9.8)
+                                    .color(p.amber),
+                                );
+                            }
+                        }
+                        if let Some(ref err) = self.settings_autostart.error_text {
+                            ui.add_space(3.0);
+                            ui.label(egui::RichText::new(err).size(10.2).color(p.red));
                         }
 
                         ui.add_space(8.0);
@@ -1157,6 +1436,9 @@ impl RustyTraceApp {
                 });
             });
 
+        if close_clicked {
+            open = false;
+        }
         if new_theme != self.config.theme {
             self.set_theme(ctx, new_theme);
         }
@@ -1165,18 +1447,569 @@ impl RustyTraceApp {
             let _ = self.config.save();
         }
         if save_clicked {
-            let _ = self.tricorder_state.config.save_default();
-            let _ = self.config.save();
-            self.hub.send(HubCommand::UpdateConfig {
-                refresh_ms: self.config.refresh_interval_ms,
-                reverse_dns: self.config.reverse_dns_enabled,
-                flight_seconds: self.config.flight_recorder_seconds,
-                cpu_spike_threshold: self.config.cpu_spike_threshold,
-            });
-            self.local_toast = Some((Instant::now(), true, "Settings saved & applied".to_string()));
-            open = false;
+            let queue_cfg = crate::core::startup_queue::StartupQueueConfig::load_default();
+            let run_queue_flag = queue_cfg.auto_run_on_login && !queue_cfg.items.is_empty();
+            let want_elevated = cfg!(windows) && self.settings_autostart.elevated;
+            let tc = &self.tricorder_state.config;
+            let os_mismatch = self.settings_autostart.enabled
+                != self.settings_autostart.os_kind.is_enabled()
+                || (self.settings_autostart.enabled
+                    && want_elevated != self.settings_autostart.os_kind.is_elevated());
+            let need_auto_sync = os_mismatch
+                || self.settings_autostart.enabled != tc.autostart
+                || (self.settings_autostart.enabled
+                    && (want_elevated != tc.autostart_elevated
+                        || self.settings_autostart.mode != tc.autostart_mode
+                        || self.settings_autostart.open_tricorder != tc.autostart_open_tricorder
+                        || self.settings_autostart.delay_secs != tc.autostart_delay_secs));
+            let auto_res = if need_auto_sync {
+                crate::tricorder::autostart::set_os_autostart_full(
+                    self.settings_autostart.enabled,
+                    want_elevated,
+                    self.settings_autostart.mode,
+                    self.settings_autostart.open_tricorder,
+                    self.settings_autostart.delay_secs,
+                    run_queue_flag,
+                )
+            } else {
+                Ok(())
+            };
+            match auto_res {
+                Ok(()) => {
+                    self.tricorder_state.config.autostart = self.settings_autostart.enabled;
+                    self.tricorder_state.config.autostart_elevated =
+                        self.settings_autostart.enabled && want_elevated;
+                    self.tricorder_state.config.autostart_mode = self.settings_autostart.mode;
+                    self.tricorder_state.config.autostart_open_tricorder =
+                        self.settings_autostart.open_tricorder;
+                    self.tricorder_state.config.autostart_delay_secs = self
+                        .settings_autostart
+                        .delay_secs
+                        .min(crate::tricorder::autostart::MAX_AUTOSTART_DELAY_SECS);
+                    self.settings_autostart.os_kind =
+                        crate::tricorder::autostart::detect_os_autostart_kind();
+                    self.settings_autostart.error_text = None;
+                    self.sys_state.startup_os_autostart = Some(self.settings_autostart.os_kind);
+                    let _ = self.tricorder_state.config.save_default();
+                    let _ = self.config.save();
+                    self.hub.send(HubCommand::UpdateConfig {
+                        refresh_ms: self.config.refresh_interval_ms,
+                        reverse_dns: self.config.reverse_dns_enabled,
+                        flight_seconds: self.config.flight_recorder_seconds,
+                        cpu_spike_threshold: self.config.cpu_spike_threshold,
+                    });
+                    let toast_msg = if need_auto_sync
+                        && self.settings_autostart.enabled
+                        && want_elevated
+                    {
+                        "Settings saved — elevated login autostart enabled (Task Scheduler)"
+                    } else if need_auto_sync && self.settings_autostart.enabled {
+                        "Settings saved — login autostart enabled"
+                    } else if need_auto_sync {
+                        "Settings saved — login autostart removed"
+                    } else {
+                        "Settings saved & applied"
+                    };
+                    self.local_toast = Some((Instant::now(), true, toast_msg.to_string()));
+                    open = false;
+                }
+                Err(e) => {
+                    self.settings_autostart.error_text =
+                        Some(format!("Autostart error: {e}"));
+                }
+            }
+        }
+        // Chrome behavior: switching into About & Updates triggers an automatic check if idle.
+        if prev_tab != SettingsTab::About
+            && self.settings_tab == SettingsTab::About
+            && self.capture_tour.is_none()
+            && !self.updater.has_checked()
+            && !self.updater.is_busy()
+        {
+            self.updater.start_check();
+        }
+        if let Some(target) = relaunch_target {
+            match crate::tricorder::updater::relaunch_binary(&target) {
+                Ok(()) => {
+                    self.force_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(e) => {
+                    self.local_toast = Some((Instant::now(), false, e));
+                }
+            }
         }
         self.show_settings = open;
+    }
+
+    fn draw_settings_about_tab(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        relaunch_target: &mut Option<std::path::PathBuf>,
+    ) {
+        use crate::tricorder::updater::{
+            UpdateStatus, GITHUB_CHANGELOG_URL, GITHUB_ISSUES_URL, GITHUB_LICENSE_URL,
+            GITHUB_RELEASES_PAGE_URL, GITHUB_REPO_URL,
+        };
+        let diag_info = crate::diagnostics::runtime_info();
+        let status = self.updater.status();
+
+        egui::ScrollArea::vertical()
+            .max_height(530.0)
+            .show(ui, |ui| {
+                // Brand header (Chrome "About" style)
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                    crate::app_icon::paint_logo(ui, logo_r);
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("RustyTrace")
+                                    .size(19.0)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            crate::ui::charts::badge_pill(
+                                ui,
+                                &format!("v{}", diag_info.version),
+                                p.accent,
+                            );
+                            crate::ui::charts::badge_pill(
+                                ui,
+                                if diag_info.elevated { "ADMIN" } else { "USER" },
+                                if diag_info.elevated { p.green } else { p.amber },
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Network Monitor, Kernel Firewall & System Monitor · {} · MIT License",
+                                diag_info.os_arch
+                            ))
+                            .size(10.5)
+                            .color(p.text_muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Renderer: {}",
+                                diag_info.active_renderer
+                            ))
+                            .font(mono(9.5))
+                            .color(p.text_dim),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // Live Update Status & Installer Card
+                p.card_frame_compact().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match status {
+                        UpdateStatus::Idle => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Software Updates")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(p.text),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Check for updates").clicked() {
+                                            self.updater.start_check();
+                                        }
+                                    },
+                                );
+                            });
+                            ui.label(
+                                egui::RichText::new(
+                                    "Checks GitHub Releases (SHA-256 verified) and local Git remotes when running from source.",
+                                )
+                                .size(10.5)
+                                .color(p.text_muted),
+                            );
+                        }
+                        UpdateStatus::Checking { stage } => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add_space(4.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Checking for updates…")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(p.text),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(stage)
+                                            .size(10.5)
+                                            .color(p.text_muted),
+                                    );
+                                });
+                            });
+                        }
+                        UpdateStatus::UpToDate {
+                            current_version,
+                            latest_tag,
+                            release_url,
+                            git_info,
+                            checked_at,
+                        } => {
+                            ui.horizontal(|ui| {
+                                crate::ui::charts::badge_pill(ui, "OK", p.green);
+                                ui.label(
+                                    egui::RichText::new("RustyTrace is up to date")
+                                        .strong()
+                                        .size(13.0)
+                                        .color(p.text),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Check again").clicked() {
+                                            self.updater.start_check();
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(3.0);
+                            let latest_note = latest_tag
+                                .as_deref()
+                                .map(|t| format!(" · Latest GitHub release: {t}"))
+                                .unwrap_or_default();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Installed: v{current_version}{latest_note} · Checked at {checked_at}"
+                                ))
+                                .font(mono(9.8))
+                                .color(p.text_muted),
+                            );
+                            if let Some(gi) = git_info {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Git checkout ({}): {}",
+                                        gi.branch, gi.note
+                                    ))
+                                    .font(mono(9.5))
+                                    .color(p.text_dim),
+                                );
+                            }
+                            ui.add_space(2.0);
+                            ui.hyperlink_to("View latest release on GitHub ↗", release_url);
+                        }
+                        UpdateStatus::UpdateAvailable {
+                            current_version,
+                            release,
+                            git_info,
+                            release_newer,
+                            git_behind,
+                            checked_at,
+                        } => {
+                            let target_lbl = if release_newer {
+                                release
+                                    .as_ref()
+                                    .map(|r| format!("v{current_version} -> {}", r.tag_name))
+                                    .unwrap_or_else(|| format!("{git_behind} new commit(s)"))
+                            } else {
+                                format!("{git_behind} new Git commit(s)")
+                            };
+                            ui.horizontal(|ui| {
+                                crate::ui::charts::badge_pill(ui, "UPDATE", p.cyan);
+                                ui.label(
+                                    egui::RichText::new(format!("Update available: {target_lbl}"))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(p.text),
+                                );
+                            });
+                            ui.add_space(3.0);
+
+                            if let Some(ref rel) = release {
+                                if release_newer {
+                                    let size_str = if rel.asset_size > 0 {
+                                        format!(" · {}", format_bytes(rel.asset_size))
+                                    } else {
+                                        String::new()
+                                    };
+                                    let date_str = if !rel.published_at.is_empty() {
+                                        format!(" · {}", rel.published_at)
+                                    } else {
+                                        String::new()
+                                    };
+                                    let asset_lbl = rel
+                                        .asset_name
+                                        .as_deref()
+                                        .unwrap_or("Manual download");
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}{} · {}{} · SHA-256 verified",
+                                            rel.name, date_str, asset_lbl, size_str
+                                        ))
+                                        .font(mono(9.6))
+                                        .color(p.text_muted),
+                                    );
+                                    if !rel.body.is_empty() {
+                                        ui.add_space(4.0);
+                                        egui::CollapsingHeader::new("Release notes")
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("about_release_notes")
+                                                    .max_height(110.0)
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(&rel.body)
+                                                                .size(10.2)
+                                                                .color(p.text_muted),
+                                                        );
+                                                    });
+                                            });
+                                    }
+                                }
+                            }
+
+                            if let Some(ref gi) = git_info {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Git checkout ({}): {}",
+                                        gi.branch, gi.note
+                                    ))
+                                    .font(mono(9.5))
+                                    .color(p.text_dim),
+                                );
+                            }
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let in_git_checkout = git_info.is_some();
+                                if let Some(ref rel) = release {
+                                    if release_newer && rel.can_auto_install() && !in_git_checkout {
+                                        let install_btn = egui::Button::new(
+                                            egui::RichText::new(format!(
+                                                "Download & Install {}",
+                                                rel.tag_name
+                                            ))
+                                            .strong()
+                                            .color(crate::ui::theme::best_text_on(p.accent)),
+                                        )
+                                        .fill(p.accent);
+                                        if ui.add(install_btn).clicked() {
+                                            self.updater.start_install_release(rel.clone());
+                                        }
+                                    }
+                                }
+                                if git_behind > 0 {
+                                    let rebuild_btn = egui::Button::new(
+                                        egui::RichText::new("Git Pull & Rebuild")
+                                            .strong()
+                                            .color(crate::ui::theme::best_text_on(p.accent)),
+                                    )
+                                    .fill(p.accent);
+                                    if ui
+                                        .add(rebuild_btn)
+                                        .on_hover_text(
+                                            "Runs git pull --ff-only --autostash and cargo build --release, then offers Relaunch",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.updater.start_git_update(true);
+                                    }
+                                    if ui.button("Git Pull Only").clicked() {
+                                        self.updater.start_git_update(false);
+                                    }
+                                } else if let Some(ref rel) = release {
+                                    if release_newer && rel.can_auto_install() && in_git_checkout {
+                                        if ui
+                                            .button(format!("Install Binary {}", rel.tag_name))
+                                            .on_hover_text(
+                                                "Download SHA-256 verified release binary in place of the current executable",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.updater.start_install_release(rel.clone());
+                                        }
+                                    }
+                                }
+                                if ui.button("Check again").clicked() {
+                                    self.updater.start_check();
+                                }
+                                let page_url = release
+                                    .as_ref()
+                                    .map(|r| r.html_url.as_str())
+                                    .unwrap_or(GITHUB_RELEASES_PAGE_URL);
+                                ui.hyperlink_to("Release page ↗", page_url);
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Checked at {checked_at} · Config, firewall rules, and Tricorder layout are preserved."
+                                ))
+                                .size(9.5)
+                                .color(p.text_dim),
+                            );
+                        }
+                        UpdateStatus::Installing {
+                            stage,
+                            progress,
+                            detail,
+                        } => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new("Updating RustyTrace…")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(p.text),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::ProgressBar::new(progress.clamp(0.0, 1.0))
+                                    .text(format!("{}%", (progress.clamp(0.0, 1.0) * 100.0).round() as u32))
+                                    .animate(true),
+                            );
+                            ui.add_space(3.0);
+                            ui.label(egui::RichText::new(stage).size(10.8).color(p.text));
+                            if !detail.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(detail)
+                                        .font(mono(9.5))
+                                        .color(p.text_dim),
+                                );
+                            }
+                        }
+                        UpdateStatus::ReadyToRelaunch {
+                            target_exe,
+                            new_version,
+                            message,
+                            ..
+                        } => {
+                            ui.horizontal(|ui| {
+                                crate::ui::charts::badge_pill(ui, "READY", p.green);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Nearly up to date — relaunch for {new_version}"
+                                    ))
+                                    .strong()
+                                    .size(13.0)
+                                    .color(p.text),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(message)
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let relaunch_btn = egui::Button::new(
+                                    egui::RichText::new("Relaunch RustyTrace")
+                                        .strong()
+                                        .color(crate::ui::theme::best_text_on(p.green)),
+                                )
+                                .fill(p.green);
+                                if ui.add(relaunch_btn).clicked() {
+                                    *relaunch_target = Some(target_exe.clone());
+                                }
+                            });
+                        }
+                        UpdateStatus::Error {
+                            message,
+                            release_url,
+                            checked_at,
+                        } => {
+                            ui.horizontal(|ui| {
+                                crate::ui::charts::badge_pill(ui, "ERROR", p.red);
+                                ui.label(
+                                    egui::RichText::new("Update check failed")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(p.text),
+                                );
+                            });
+                            ui.add_space(3.0);
+                            ui.label(egui::RichText::new(message).size(10.3).color(p.red));
+                            ui.add_space(5.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Try again").clicked() {
+                                    self.updater.start_check();
+                                }
+                                ui.hyperlink_to("Open GitHub Releases ↗", release_url);
+                            });
+                            ui.label(
+                                egui::RichText::new(format!("Attempted at {checked_at}"))
+                                    .size(9.5)
+                                    .color(p.text_dim),
+                            );
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // Project links & Diagnostics
+                p.card_frame_compact().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new("Project & Support")
+                            .strong()
+                            .size(11.5)
+                            .color(p.text),
+                    );
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.hyperlink_to("GitHub ↗", GITHUB_REPO_URL);
+                        ui.label(egui::RichText::new("·").color(p.text_dim));
+                        ui.hyperlink_to("Releases ↗", GITHUB_RELEASES_PAGE_URL);
+                        ui.label(egui::RichText::new("·").color(p.text_dim));
+                        ui.hyperlink_to("Changelog ↗", GITHUB_CHANGELOG_URL);
+                        ui.label(egui::RichText::new("·").color(p.text_dim));
+                        ui.hyperlink_to("Report Issue ↗", GITHUB_ISSUES_URL);
+                        ui.label(egui::RichText::new("·").color(p.text_dim));
+                        ui.hyperlink_to("MIT License ↗", GITHUB_LICENSE_URL);
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Binary: {}\nConfig: {}\nLog:    {}",
+                            diag_info.exe_path,
+                            AppConfig::config_path().display(),
+                            diag_info.log_file.display()
+                        ))
+                        .font(mono(9.2))
+                        .color(p.text_dim),
+                    );
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Copy Diagnostics").clicked() {
+                            ctx.copy_text(crate::diagnostics::build_diagnostic_report(100));
+                            self.local_toast = Some((
+                                Instant::now(),
+                                true,
+                                "Diagnostics report copied to clipboard".to_string(),
+                            ));
+                        }
+                        if ui.small_button("Open Debug Console [F12]").clicked() {
+                            self.show_debug_console = true;
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Copyright © 2026 DaWasteh · Licensed under the MIT License.\nIncludes integrated System Tricorder port; features inspired by Dave Plummer's TMOG and freak288's NetWatch-Map / PyGuardDNS.",
+                    )
+                    .size(9.8)
+                    .color(p.text_dim),
+                );
+            });
     }
 
     fn draw_debug_console_modal(&mut self, ctx: &egui::Context) {
@@ -1605,7 +2438,7 @@ impl eframe::App for RustyTraceApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Settings").clicked() {
-                            self.show_settings = true;
+                            self.open_settings_modal();
                         }
                         if ui
                             .selectable_label(self.config.always_on_top, "Pin")
@@ -1864,8 +2697,7 @@ impl eframe::App for RustyTraceApp {
                         }
                         ui.label(
                             egui::RichText::new(format!(
-                                "v{}  ·  Self {:.1}% CPU / {}  ·  Zoom {:.0}%  ·",
-                                env!("CARGO_PKG_VERSION"),
+                                "Self {:.1}% CPU / {}  ·  Zoom {:.0}%  ·",
                                 snap.self_usage.cpu_pct,
                                 format_bytes(snap.self_usage.memory_bytes),
                                 self.config.ui_scale * 100.0
@@ -1873,6 +2705,30 @@ impl eframe::App for RustyTraceApp {
                             .font(mono(9.5))
                             .color(p.text_dim),
                         );
+                        let (ver_text, ver_col) = if self.updater.is_ready_to_relaunch() {
+                            (
+                                format!("v{} · Relaunch  ·", env!("CARGO_PKG_VERSION")),
+                                p.green,
+                            )
+                        } else if self.updater.has_available_update() {
+                            (
+                                format!("v{} · Update  ·", env!("CARGO_PKG_VERSION")),
+                                p.cyan,
+                            )
+                        } else {
+                            (format!("v{}  ·", env!("CARGO_PKG_VERSION")), p.text_dim)
+                        };
+                        let ver_btn = egui::Label::new(
+                            egui::RichText::new(ver_text).font(mono(9.5)).color(ver_col),
+                        )
+                        .sense(egui::Sense::click());
+                        if ui
+                            .add(ver_btn)
+                            .on_hover_text("About RustyTrace & Check for Updates (Chrome-style)")
+                            .clicked()
+                        {
+                            self.open_settings_about(true);
+                        }
                     });
                 });
             });
@@ -2450,6 +3306,16 @@ impl RustyTraceApp {
         ) {
             self.tricorder_state.close_options_modal();
         }
+        if !matches!(
+            step_name,
+            "33_settings_autostart_dark"
+                | "34_settings_autostart_light"
+                | "35_settings_about_uptodate_dark"
+                | "36_settings_about_update_dark"
+                | "37_settings_about_update_light"
+        ) {
+            self.show_settings = false;
+        }
         if view == NavView::Tricorder {
             self.tricorder_state.edit_mode = open_modal;
             self.rule_modal.open = false;
@@ -2583,6 +3449,60 @@ impl RustyTraceApp {
             }
             "31_tricorder_options_dark" | "32_tricorder_options_light" => {
                 self.tricorder_state.open_options_modal();
+                self.tricorder_state
+                    .set_options_draft_autostart_preview(true, true);
+            }
+            "33_settings_autostart_dark" | "34_settings_autostart_light" => {
+                if !self.show_settings || self.settings_tab != SettingsTab::General {
+                    self.settings_tab = SettingsTab::General;
+                    self.settings_autostart.enabled = true;
+                    self.settings_autostart.elevated = true;
+                    self.settings_autostart.error_text = None;
+                    self.show_settings = true;
+                }
+            }
+            "35_settings_about_uptodate_dark" => {
+                self.settings_tab = SettingsTab::About;
+                self.show_settings = true;
+                self.updater.set_preview_status(
+                    crate::tricorder::updater::UpdateStatus::UpToDate {
+                        current_version: env!("CARGO_PKG_VERSION").to_string(),
+                        latest_tag: Some(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                        release_url: crate::tricorder::updater::GITHUB_RELEASES_PAGE_URL
+                            .to_string(),
+                        git_info: None,
+                        checked_at: "19:20:00".to_string(),
+                    },
+                );
+            }
+            "36_settings_about_update_dark" | "37_settings_about_update_light" => {
+                self.settings_tab = SettingsTab::About;
+                self.show_settings = true;
+                self.updater.set_preview_status(
+                    crate::tricorder::updater::UpdateStatus::UpdateAvailable {
+                        current_version: env!("CARGO_PKG_VERSION").to_string(),
+                        release: Some(crate::tricorder::updater::ReleaseInfo {
+                            tag_name: "v1.2.0".to_string(),
+                            name: "RustyTrace v1.2.0".to_string(),
+                            html_url: crate::tricorder::updater::GITHUB_RELEASES_PAGE_URL
+                                .to_string(),
+                            published_at: "2026-12-06".to_string(),
+                            body: "- Elevated Task Scheduler login autostart\n- Chrome-style About & SHA-256 verified self-updater\n- Cross-platform Linux/macOS improvements".to_string(),
+                            asset_name: Some("RustyTrace-Windows-x64.zip".to_string()),
+                            asset_url: Some(
+                                "https://github.com/DaWasteh/RustyTrace/releases/download/v1.2.0/RustyTrace-Windows-x64.zip".to_string(),
+                            ),
+                            asset_size: 7_101_184,
+                            checksums_url: Some(
+                                "https://github.com/DaWasteh/RustyTrace/releases/download/v1.2.0/SHA256SUMS.txt".to_string(),
+                            ),
+                        }),
+                        git_info: None,
+                        release_newer: true,
+                        git_behind: 0,
+                        checked_at: "19:20:05".to_string(),
+                    },
+                );
             }
             _ => {}
         }

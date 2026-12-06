@@ -464,6 +464,128 @@ fn formatting_and_updater_helpers() {
     assert!(validate_update_url("http://github.com/org/repo").is_err());
     assert!(validate_update_url("https://evil.example.com/a").is_err());
     assert!(validate_update_url("https://user@github.com/a").is_err());
+    assert!(validate_update_url("https://github.com/org/repo bad").is_err());
+}
+
+#[test]
+fn chrome_style_updater_sha256_manifest_and_zip_slip_guards() {
+    use rustytrace::tricorder::updater::{
+        expected_release_asset_name, is_newer_version, parse_github_release_json,
+        parse_sha256sums, sha256_file_hex, sha256_hex, validate_archive_entry_path,
+    };
+
+    // Official NIST FIPS 180-4 SHA-256 test vectors
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // File streaming SHA-256 matches in-memory digest
+    let tmp = std::env::temp_dir().join(format!(
+        "rustytrace_sha256_test_{}.bin",
+        std::process::id()
+    ));
+    let payload: Vec<u8> = (0..150_000u32).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+    std::fs::write(&tmp, &payload).unwrap();
+    assert_eq!(sha256_file_hex(&tmp).unwrap(), sha256_hex(&payload));
+    let _ = std::fs::remove_file(&tmp);
+
+    // Version comparison
+    assert!(is_newer_version("1.1.2", "v1.1.3"));
+    assert!(is_newer_version("1.9.9", "v2.0.0"));
+    assert!(!is_newer_version("1.1.3", "v1.1.3"));
+    assert!(!is_newer_version("1.1.3", "v1.1.2"));
+    assert!(!is_newer_version("1.1.3", "invalid"));
+
+    // Platform archive mapping
+    assert_eq!(
+        expected_release_asset_name("windows", "x86_64"),
+        Some("RustyTrace-Windows-x64.zip")
+    );
+    assert_eq!(
+        expected_release_asset_name("linux", "x86_64"),
+        Some("RustyTrace-Linux-x64.tar.gz")
+    );
+    assert_eq!(
+        expected_release_asset_name("macos", "aarch64"),
+        Some("RustyTrace-macOS-arm64.tar.gz")
+    );
+    assert_eq!(
+        expected_release_asset_name("macos", "x86_64"),
+        Some("RustyTrace-macOS-x64.tar.gz")
+    );
+    assert_eq!(expected_release_asset_name("freebsd", "x86_64"), None);
+
+    // GitHub /releases/latest parsing + untrusted asset URL filtering
+    let json = r#"{
+        "tag_name": "v1.2.0",
+        "name": "RustyTrace v1.2.0",
+        "html_url": "https://github.com/DaWasteh/RustyTrace/releases/tag/v1.2.0",
+        "published_at": "2026-12-06T19:00:00Z",
+        "body": "Highlights here",
+        "assets": [
+            {
+                "name": "RustyTrace-Windows-x64.zip",
+                "size": 7101184,
+                "browser_download_url": "https://github.com/DaWasteh/RustyTrace/releases/download/v1.2.0/RustyTrace-Windows-x64.zip"
+            },
+            {
+                "name": "RustyTrace-Linux-x64.tar.gz",
+                "size": 6083126,
+                "browser_download_url": "https://evil.example.com/RustyTrace-Linux-x64.tar.gz"
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "size": 377,
+                "browser_download_url": "https://github.com/DaWasteh/RustyTrace/releases/download/v1.2.0/SHA256SUMS.txt"
+            }
+        ]
+    }"#;
+    let win_rel = parse_github_release_json(json, "windows", "x86_64").unwrap();
+    assert_eq!(win_rel.tag_name, "v1.2.0");
+    assert_eq!(win_rel.published_at, "2026-12-06");
+    assert!(win_rel.can_auto_install());
+    assert_eq!(win_rel.asset_size, 7_101_184);
+
+    let evil_linux = parse_github_release_json(json, "linux", "x86_64").unwrap();
+    assert!(!evil_linux.can_auto_install());
+    assert!(evil_linux.asset_url.is_none());
+
+    // SHA256SUMS.txt parsing
+    let sums = "\
+# comment
+95EC72664F9A90D6C751DE7A5CA267793765B4CA997A6C8F517BF9EAC240097D  RustyTrace-Windows-x64.zip
+c910b47e16f8c1081c3c42914a0421da5e8cc0e22fd4cdb7247a19709f2f6f12 *./RustyTrace-Linux-x64.tar.gz
+deadbeef  RustyTrace-macOS-arm64.tar.gz
+";
+    assert_eq!(
+        parse_sha256sums(sums, "RustyTrace-Windows-x64.zip").as_deref(),
+        Some("95ec72664f9a90d6c751de7a5ca267793765b4ca997a6c8f517bf9eac240097d")
+    );
+    assert_eq!(
+        parse_sha256sums(sums, "RustyTrace-Linux-x64.tar.gz").as_deref(),
+        Some("c910b47e16f8c1081c3c42914a0421da5e8cc0e22fd4cdb7247a19709f2f6f12")
+    );
+    assert_eq!(parse_sha256sums(sums, "RustyTrace-macOS-arm64.tar.gz"), None);
+
+    // Archive zip-slip / tar-slip validation
+    assert!(validate_archive_entry_path("RustyTrace/rustytrace").is_ok());
+    assert!(validate_archive_entry_path("RustyTrace.exe").is_ok());
+    assert!(validate_archive_entry_path("../evil.exe").is_err());
+    assert!(validate_archive_entry_path("RustyTrace/../../evil").is_err());
+    assert!(validate_archive_entry_path("/etc/passwd").is_err());
+    assert!(validate_archive_entry_path(r"\Windows\evil.dll").is_err());
+    assert!(validate_archive_entry_path(r"C:\evil.exe").is_err());
+    assert!(validate_archive_entry_path("").is_err());
+    assert!(validate_archive_entry_path("a\0b").is_err());
 }
 
 #[test]

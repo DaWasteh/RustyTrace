@@ -416,4 +416,137 @@ fn autostart_delay_and_queue_cli_helpers() {
 
     let clamped_cfg = sanitize_config(&json!({ "autostart_delay_secs": 99999 }));
     assert_eq!(clamped_cfg.autostart_delay_secs, MAX_AUTOSTART_DELAY_SECS);
+    assert!(!clamped_cfg.autostart_elevated);
+
+    // autostart_elevated round-trip & clearing when false
+    let elev_cfg = sanitize_config(&json!({
+        "autostart": true,
+        "autostart_elevated": true
+    }));
+    assert!(elev_cfg.autostart_elevated);
+    let elev_val = elev_cfg.to_json_value();
+    assert_eq!(elev_val.get("autostart_elevated").and_then(|v| v.as_bool()), Some(true));
+    assert!(sanitize_config(&elev_val).autostart_elevated);
+
+    let mut cleared = elev_cfg;
+    cleared.autostart_elevated = false;
+    let cleared_val = cleared.to_json_value();
+    assert!(cleared_val.get("autostart_elevated").is_none());
+    assert!(!sanitize_config(&cleared_val).autostart_elevated);
+}
+
+#[test]
+fn windows_elevated_task_xml_and_helpers_are_valid_and_safe() {
+    use rustytrace::tricorder::autostart::{
+        autostart_admin_cli_args, build_windows_task_xml, encode_utf16le_bom, format_sid_bytes,
+        is_path_in_protected_windows_dir, is_valid_windows_user_id,
+    };
+
+    // Binary SID formatting (S-1-5-18 and S-1-5-21-...)
+    let local_system = [1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+    assert_eq!(format_sid_bytes(&local_system).as_deref(), Some("S-1-5-18"));
+    let mut user_sid = vec![1u8, 5, 0, 0, 0, 0, 0, 5];
+    for sub in [21u32, 3203257152, 2331887101, 834181571, 1001] {
+        user_sid.extend_from_slice(&sub.to_le_bytes());
+    }
+    assert_eq!(
+        format_sid_bytes(&user_sid).as_deref(),
+        Some("S-1-5-21-3203257152-2331887101-834181571-1001")
+    );
+    assert_eq!(format_sid_bytes(&[1, 1, 0]), None);
+    assert_eq!(format_sid_bytes(&[1, 16, 0, 0, 0, 0, 0, 5]), None);
+
+    // User ID validation
+    assert!(is_valid_windows_user_id("S-1-5-21-100-200-300-1001"));
+    assert!(is_valid_windows_user_id(r"WORKSTATION\Admin"));
+    assert!(!is_valid_windows_user_id(""));
+    assert!(!is_valid_windows_user_id("S-1-abc"));
+    assert!(!is_valid_windows_user_id("bad<xml>"));
+    assert!(!is_valid_windows_user_id("bad\nuser"));
+
+    // Protected Windows directory detection
+    assert!(is_path_in_protected_windows_dir(Path::new(
+        r"C:\Program Files\RustyTrace\RustyTrace.exe"
+    )));
+    assert!(is_path_in_protected_windows_dir(Path::new(
+        r"\\?\C:\Program Files (x86)\RustyTrace\RustyTrace.exe"
+    )));
+    assert!(is_path_in_protected_windows_dir(Path::new(
+        r"c:/program files/rustytrace/rustytrace.exe"
+    )));
+    assert!(!is_path_in_protected_windows_dir(Path::new(
+        r"L:\GitHub\RustyTrace\target\release\rustytrace.exe"
+    )));
+    assert!(!is_path_in_protected_windows_dir(Path::new(
+        r"C:\Users\Alice\Downloads\RustyTrace.exe"
+    )));
+
+    // Task XML generation with XML special characters & German umlauts
+    let xml = build_windows_task_xml(
+        "S-1-5-21-100-200-300-1001",
+        Path::new(r"C:\Program Files\R&D Tools\Übung\RustyTrace.exe"),
+        &[
+            "--elevated".into(),
+            "--delay".into(),
+            "10".into(),
+            "--start-minimized".into(),
+            "--run-startup-queue".into(),
+        ],
+        Some(Path::new(r"C:\Program Files\R&D Tools\Übung")),
+    )
+    .expect("valid task xml");
+    assert!(xml.contains("encoding=\"UTF-16\""));
+    assert!(xml.contains("<LogonTrigger>"));
+    assert!(xml.contains("<UserId>S-1-5-21-100-200-300-1001</UserId>"));
+    assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+    assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+    assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+    assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+    assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+    assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    assert!(xml.contains("<Priority>5</Priority>"));
+    assert!(xml.contains(r"<Command>C:\Program Files\R&amp;D Tools\Übung\RustyTrace.exe</Command>"));
+    assert!(xml.contains(
+        "<Arguments>--elevated --delay 10 --start-minimized --run-startup-queue</Arguments>"
+    ));
+    assert!(xml.contains(r"<WorkingDirectory>C:\Program Files\R&amp;D Tools\Übung</WorkingDirectory>"));
+
+    // Control characters / empty path rejected
+    assert!(build_windows_task_xml("bad\0id", Path::new("a.exe"), &[], None).is_err());
+    assert!(build_windows_task_xml("S-1-5-18", Path::new(""), &[], None).is_err());
+    assert!(
+        build_windows_task_xml("S-1-5-18", Path::new("a.exe"), &["ok\nbad".into()], None).is_err()
+    );
+
+    // UTF-16LE BOM encoding round-trip
+    let encoded = encode_utf16le_bom(&xml);
+    assert_eq!(&encoded[0..2], &[0xFF, 0xFE]);
+    let units: Vec<u16> = encoded[2..]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert_eq!(String::from_utf16(&units).unwrap(), xml);
+
+    // Delegated elevated CLI args helper
+    let cli = autostart_admin_cli_args(
+        AutostartMode::Minimized,
+        true,
+        15,
+        true,
+        Some("S-1-5-21-100-200-300-1001"),
+    );
+    assert_eq!(
+        cli,
+        vec![
+            "--install-autostart-admin",
+            "--delay",
+            "15",
+            "--view",
+            "tricorder",
+            "--start-minimized",
+            "--run-startup-queue",
+            "--user",
+            "S-1-5-21-100-200-300-1001",
+        ]
+    );
 }

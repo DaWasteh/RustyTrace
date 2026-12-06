@@ -3,6 +3,15 @@
 All notable changes to RustyTrace are documented here.
 RustyTrace uses base-10 rollover versioning (`1.0.9 → 1.1.0`, `1.9.9 → 2.0.0`).
 
+## [1.1.3] - 2026-12-06
+
+### Added
+- **Elevated Windows Login Autostart (Task Scheduler)** — opt-in setting to register an official Windows Task Scheduler logon task (`\RustyTrace`, `LogonTrigger` bound to the user's SID, `InteractiveToken`, `RunLevel = HighestAvailable`, `ExecutionTimeLimit = PT0S`, normal `Priority = 5`, battery-friendly) via one-time UAC confirmation, so RustyTrace starts with Administrator privileges on sign-in with no repeated UAC prompt and removes any duplicate `HKCU\...\Run` entry.
+- **Global Settings Autostart Section** — exposed full login autostart controls (`Start mode`, `Delay`, `Open directly in System Tricorder`, `Start as Administrator` on Windows, live `OFF` / `STANDARD` / `ADMIN TASK` status badge, tray tip, and `Program Files` security advisory) directly inside the top-right **Settings** modal as well as **System Tricorder → Options**.
+- **Startup Apps Admin Hook Indicator** — `Startup Apps` now displays `LOGIN HOOK ON (ADMIN)` when backed by Task Scheduler and preserves elevated mode when updating `--run-startup-queue`.
+- **Autostart CLI Flags & `setup.bat` Step** — added `--install-autostart`, `--install-autostart-admin`, and `--uninstall-autostart`, plus an optional `[4/4]` prompt in `setup.bat`.
+- **Chrome-Style `About & Updates` in Global Settings** — moved the update button out of the System Tricorder toolbar into the global **Settings** window (`General` shortcut bar + dedicated `About & Updates` tab, also accessible by clicking the version number in the bottom status bar). Automatically checks GitHub Releases (`releases/latest`) on open, downloads the matching platform archive + `SHA256SUMS.txt` over HTTPS/TLS 1.2+ (allow-listed GitHub hosts verified before and after redirects), verifies pure-Rust FIPS 180-4 SHA-256, checks for archive path traversal / symlinks, smoke-tests `--help`, performs a rollback-safe executable swap, and shows a **Relaunch RustyTrace** button. Local Git checkouts additionally support one-click **Git Pull & Rebuild** (safely renaming the running Windows binary during `cargo build --release`).
+
 ## [1.1.2] - 2026-12-06
 
 ### Added

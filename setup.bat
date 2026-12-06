@@ -34,7 +34,7 @@ echo [OK] Rust/Cargo found
 
 REM Build the project
 echo.
-echo [1/3] Building RustyTrace...
+echo [1/4] Building RustyTrace...
 cargo build --release
 if %errorLevel% neq 0 (
     echo [ERROR] Build failed.
@@ -67,16 +67,36 @@ if exist "%~dp0target\release\rustytrace-launcher.exe" (
 
 REM Install file association
 echo.
-echo [2/3] Registering .rtrace file association...
+echo [2/4] Registering .rtrace file association...
 "!EXE!" --install-assoc
 echo [OK] File association registered
 
 REM Create Start Menu shortcut
 echo.
-echo [3/3] Creating Start Menu shortcut...
+echo [3/4] Creating Start Menu shortcut...
 set SHORTCUT_DIR=%APPDATA%\Microsoft\Windows\Start Menu\Programs\
 
 powershell -Command "$shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut('%SHORTCUT_DIR%RustyTrace.lnk'); $shortcut.TargetPath = '!LAUNCHER!'; $shortcut.WorkingDirectory = '%~dp0'; $shortcut.Description = 'RustyTrace Network Monitor'; $shortcut.IconLocation = '!LAUNCHER!, 0'; $shortcut.Save(); Write-Host '[OK] Start Menu shortcut created'"
+
+REM Optional elevated login autostart via Windows Task Scheduler (no UAC prompt at login)
+echo.
+echo [4/4] Elevated login autostart ^(optional^)...
+echo   Uses Windows Task Scheduler ^(\RustyTrace, HighestAvailable^) so RustyTrace
+echo   starts automatically with Administrator privileges when you sign in.
+choice /C YN /M "Enable automatic Admin startup at Windows login"
+if !errorLevel! equ 1 (
+    set "AUTO_ARGS="
+    choice /C YN /M "Start minimized at login (recommended with System Tray)"
+    if !errorLevel! equ 1 set "AUTO_ARGS=--start-minimized"
+    "!EXE!" --install-autostart-admin !AUTO_ARGS!
+    if !errorLevel! equ 0 (
+        echo [OK] Elevated login autostart registered ^(Task Scheduler: \RustyTrace^)
+    ) else (
+        echo [WARN] Could not register elevated login autostart. You can enable it later in Settings.
+    )
+) else (
+    echo [SKIP] Login autostart unchanged ^(configure anytime in Settings^).
+)
 
 echo.
 echo ============================================
@@ -88,7 +108,8 @@ echo   - Double-click RustyTrace.exe or any .rtrace file to launch
 echo   - Admin rights will be requested automatically via UAC
 echo   - A Start Menu shortcut has been created
 echo.
-echo To start monitoring, run RustyTrace.exe (or start.bat)
-echo To uninstall file association, run: RustyTrace.exe --uninstall-assoc
+echo To start monitoring, run RustyTrace.exe ^(or start.bat^)
+echo To uninstall file association: RustyTrace.exe --uninstall-assoc
+echo To remove login autostart:     RustyTrace.exe --uninstall-autostart
 echo.
 pause

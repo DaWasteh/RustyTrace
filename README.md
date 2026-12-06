@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DaWasteh/RustyTrace/releases/latest"><img src="https://img.shields.io/badge/version-1.1.2-4da3ff?style=flat-square" alt="Version 1.1.2" /></a>
+  <a href="https://github.com/DaWasteh/RustyTrace/releases/latest"><img src="https://img.shields.io/badge/version-1.1.3-4da3ff?style=flat-square" alt="Version 1.1.3" /></a>
   <a href="https://github.com/DaWasteh/RustyTrace/actions/workflows/ci.yml"><img src="https://github.com/DaWasteh/RustyTrace/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/DaWasteh/RustyTrace/actions/workflows/release.yml"><img src="https://github.com/DaWasteh/RustyTrace/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square" alt="Platform: Windows | Linux | macOS" />
@@ -100,7 +100,7 @@ RustyTrace combines three native tools in one executable (`eframe` / `egui` — 
 - **Scale-to-Fit Grid & Focus Mode (`Esc`)** — fits active tile rows and CPU thread topology inside the viewport down to `640×360`. Focus Mode hides the sidebar, top bar, and status bar.
 - **Independent Theme Mode** — switch between `Dark`, `Light`, and `App Theme` directly in the Tricorder header with native Windows DWM titlebar synchronization. Custom RGB/HEX tile colors are saved as-is and automatically adjusted for contrast when rendered.
 - **Multi-Style Graphs & Time Windows** — 10 vector graph styles (default: `Tricorder Classic`) and 5 timestamp-accurate windows (`3s` @ 30 FPS, `30s`, `120s`, `5m`, and `Log (Session)` peak-preserving logarithmic timeline) with hover crosshairs showing `Avg` and `Peak` on compressed buckets.
-- **System Tray, Autostart & Update Check** — open **Options** for `minimize_to_tray`, `close_to_tray`, per-user login autostart (`Windows HKCU\...\Run`, Linux XDG `.desktop`, macOS `LaunchAgents`) with start mode (`Normal`, `Maximized`, `Minimized`), optional startup delay (`--delay <secs>`, `0–600 s`), and optional `--view tricorder`, plus `~/.tricorder_layout.json` import/export. **Update** checks the configured Git remote (`git fetch` + optional `git pull --ff-only --autostash`).
+- **System Tray, Elevated Login Autostart & Chrome-Style About / Updater** — configure in the top-right **Settings** window (`General` / `About & Updates`) or click the version indicator in the status bar: `minimize_to_tray`, `close_to_tray`, per-user login autostart (`Windows HKCU\...\Run`, Linux XDG `.desktop`, macOS `LaunchAgents`), or on **Windows** an optional **elevated login autostart** via the official Windows Task Scheduler (`\RustyTrace`, `LogonTrigger` + `RunLevel = HighestAvailable`, one-time UAC confirmation at setup, no UAC prompt on subsequent sign-ins; pair with System Tray to reopen elevated anytime without UAC). Supports start mode (`Normal`, `Maximized`, `Minimized`), optional startup delay (`--delay <secs>`, `0–600 s`), optional `--view tricorder`, and `~/.tricorder_layout.json` import/export. **About & Updates** auto-checks GitHub Releases on open, downloads and **SHA-256 verifies** the matching platform archive (`SHA256SUMS.txt`), smoke-tests `--help`, swaps the binary with rollback backup, and offers a 1-click **Relaunch** (or `Git Pull & Rebuild` inside a local Git checkout).
 
 #### Monitored Tiles
 
@@ -258,7 +258,7 @@ copy target\release\rustytrace-launcher.exe RustyTrace.exe
 .\target\release\rustytrace.exe --elevate
 ```
 
-- `setup.bat` builds the release binaries, updates `RustyTrace.exe`, registers the `.rtrace` file association (with icon), and creates a Start Menu shortcut.
+- `setup.bat` builds the release binaries, updates `RustyTrace.exe`, registers the `.rtrace` file association (with icon), creates a Start Menu shortcut, and optionally registers elevated login autostart via Windows Task Scheduler (`\RustyTrace`).
 - `start.bat` launches `target\release\rustytrace.exe` (or `target\debug\rustytrace.exe`) detached with UAC elevation if needed.
 
 ### Linux (Ubuntu / Debian)
@@ -304,9 +304,12 @@ rustytrace --renderer <name>  Prefer renderer: wgpu (Vulkan) or glow (OpenGL)
 rustytrace --snapshot         Print live telemetry JSON summary & exit
 rustytrace --verify-firewall  Live elevated end-to-end firewall blocking self-test
 rustytrace --cleanup-firewall Remove all RustyTrace kernel firewall filters
-rustytrace --install-assoc    Register .rtrace file association (Windows)
-rustytrace --uninstall-assoc  Unregister .rtrace file association (Windows)
-rustytrace file.rtrace        Open a saved .rtrace trace file
+rustytrace --install-assoc           Register .rtrace file association (Windows)
+rustytrace --uninstall-assoc         Unregister .rtrace file association (Windows)
+rustytrace --install-autostart       Enable standard per-user login autostart
+rustytrace --install-autostart-admin Enable elevated login autostart via Task Scheduler (Windows)
+rustytrace --uninstall-autostart     Remove login autostart (standard + Windows Task Scheduler)
+rustytrace file.rtrace               Open a saved .rtrace trace file
 rustytrace --help             Show usage
 ```
 

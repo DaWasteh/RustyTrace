@@ -113,6 +113,10 @@ fn main() -> error::Result<()> {
                 | "install-assoc"
                 | "--uninstall-assoc"
                 | "uninstall-assoc"
+                | "--install-autostart"
+                | "--install-autostart-admin"
+                | "--uninstall-autostart"
+                | "--uninstall-autostart-admin"
         )
     });
 
@@ -127,6 +131,7 @@ fn main() -> error::Result<()> {
     });
     rustytrace::diagnostics::init(&configured_level, boot.debug_mode, console_attached);
     rustytrace::diagnostics::install_panic_hook(!is_capture_tour && !is_cli_only);
+    rustytrace::tricorder::updater::cleanup_stale_update_backup();
 
     let diag = rustytrace::diagnostics::runtime_info();
     info!(
@@ -170,6 +175,18 @@ fn main() -> error::Result<()> {
             "--uninstall-assoc" | "uninstall-assoc" => {
                 uninstall_file_association();
                 return Ok(());
+            }
+            "--install-autostart" => {
+                return run_install_autostart_cli(&args[2..], false);
+            }
+            "--install-autostart-admin" => {
+                return run_install_autostart_cli(&args[2..], true);
+            }
+            "--uninstall-autostart" => {
+                return run_uninstall_autostart_cli(false);
+            }
+            "--uninstall-autostart-admin" => {
+                return run_uninstall_autostart_cli(true);
             }
             "--elevate" => {
                 // Only elevate if not already elevated (prevents repeated UAC prompts).
@@ -336,8 +353,150 @@ fn print_usage() {
     println!("  rustytrace --cleanup-firewall Remove all RustyTrace kernel firewall filters");
     println!("  rustytrace --install-assoc    Register .rtrace file association (Windows)");
     println!("  rustytrace --uninstall-assoc  Unregister .rtrace file association (Windows)");
+    println!("  rustytrace --install-autostart       Enable standard per-user login autostart");
+    println!("  rustytrace --install-autostart-admin Enable elevated login autostart via Task Scheduler (Windows)");
+    println!("  rustytrace --uninstall-autostart     Remove login autostart (standard + Windows Task Scheduler)");
     println!("  rustytrace file.rtrace        Open a saved .rtrace trace file");
     println!("  rustytrace --help             Show this help");
+}
+
+fn run_install_autostart_cli(rest: &[String], elevated: bool) -> error::Result<()> {
+    use rustytrace::tricorder::autostart::{
+        has_run_startup_queue_arg, parse_startup_delay_arg, parse_startup_mode_arg,
+        set_os_autostart_full, StartupMode,
+    };
+    use rustytrace::tricorder::config::{AutostartMode, TricorderConfig};
+
+    let mode = match parse_startup_mode_arg(rest) {
+        Some(StartupMode::Maximized) => AutostartMode::Maximized,
+        Some(StartupMode::Minimized | StartupMode::Tray) => AutostartMode::Minimized,
+        Some(StartupMode::Normal) | None => AutostartMode::Normal,
+    };
+    let delay_secs = parse_startup_delay_arg(rest);
+    let run_queue = has_run_startup_queue_arg(rest);
+    let mut open_tricorder = false;
+    let mut user_override: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--view" => {
+                if let Some(v) = rest.get(i + 1) {
+                    open_tricorder = matches!(
+                        v.to_lowercase().as_str(),
+                        "tricorder" | "system-tricorder" | "systricorder"
+                    );
+                    i += 1;
+                }
+            }
+            "--user" => {
+                if let Some(u) = rest.get(i + 1) {
+                    user_override = Some(u.clone());
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let res: Result<(), String> = if elevated {
+        #[cfg(windows)]
+        {
+            if user_override.is_some() || rustytrace::winmanifest::is_elevated() {
+                let exe =
+                    std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"));
+                exe.and_then(|p| {
+                    rustytrace::tricorder::autostart::install_windows_elevated_task(
+                        &p,
+                        mode,
+                        open_tricorder,
+                        delay_secs,
+                        run_queue,
+                        user_override.as_deref(),
+                    )
+                })
+            } else {
+                set_os_autostart_full(true, true, mode, open_tricorder, delay_secs, run_queue)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &user_override;
+            Err("Elevated Task Scheduler autostart is only supported on Windows. Use --install-autostart on Linux/macOS.".to_string())
+        }
+    } else {
+        set_os_autostart_full(true, false, mode, open_tricorder, delay_secs, run_queue)
+    };
+
+    match res {
+        Ok(()) => {
+            // Skip mutating tricorder_layout.json when invoked as a delegated `--user` UAC helper
+            // from the GUI (the calling GUI process saves the user's own config immediately after).
+            if user_override.is_none() {
+                let mut cfg = TricorderConfig::load_default();
+                cfg.autostart = true;
+                cfg.autostart_elevated = elevated && cfg!(windows);
+                cfg.autostart_mode = mode;
+                cfg.autostart_open_tricorder = open_tricorder;
+                cfg.autostart_delay_secs = delay_secs;
+                let _ = cfg.save_default();
+            }
+            if elevated {
+                println!(
+                    "Enabled elevated login autostart (Windows Task Scheduler: \\{}).",
+                    rustytrace::tricorder::autostart::WINDOWS_TASK_NAME
+                );
+            } else {
+                println!("Enabled per-user login autostart.");
+            }
+            Ok(())
+        }
+        Err(msg) => {
+            error!("Autostart installation failed: {msg}");
+            eprintln!("Error: {msg}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_uninstall_autostart_cli(admin_task_only: bool) -> error::Result<()> {
+    let res: Result<(), String> = if admin_task_only {
+        #[cfg(windows)]
+        {
+            rustytrace::tricorder::autostart::remove_windows_elevated_task()
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
+    } else {
+        rustytrace::tricorder::autostart::set_os_autostart_full(
+            false,
+            false,
+            rustytrace::tricorder::config::AutostartMode::Normal,
+            false,
+            0,
+            false,
+        )
+    };
+
+    match res {
+        Ok(()) => {
+            if !admin_task_only {
+                let mut cfg = rustytrace::tricorder::config::TricorderConfig::load_default();
+                cfg.autostart = false;
+                cfg.autostart_elevated = false;
+                let _ = cfg.save_default();
+            }
+            println!("Removed RustyTrace login autostart entry.");
+            Ok(())
+        }
+        Err(msg) => {
+            error!("Autostart removal failed: {msg}");
+            eprintln!("Error: {msg}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Collect one real telemetry snapshot via `TelemetryHub` and print a compact JSON report.
@@ -578,6 +737,10 @@ fn setup_windows_console(args: &[String], want_debug_console: bool) -> bool {
                     | "install-assoc"
                     | "--uninstall-assoc"
                     | "uninstall-assoc"
+                    | "--install-autostart"
+                    | "--install-autostart-admin"
+                    | "--uninstall-autostart"
+                    | "--uninstall-autostart-admin"
                     | "--capture-tour"
             )
         });

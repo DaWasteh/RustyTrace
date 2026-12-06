@@ -118,7 +118,13 @@ fn classify_args(raw_args: &[OsString]) -> LaunchPlan {
     if let Some(first) = forward_args.first().and_then(|s| s.to_str()) {
         if matches!(
             first,
-            "--help" | "-h" | "help" | "--snapshot" | "--capture-tour"
+            "--help"
+                | "-h"
+                | "help"
+                | "--snapshot"
+                | "--capture-tour"
+                | "--install-autostart"
+                | "--uninstall-autostart"
         ) {
             skip_elevation = true;
         }

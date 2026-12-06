@@ -12,7 +12,9 @@ use crate::core::startup_queue::{
 };
 use crate::platform::ServiceAction;
 use crate::telemetry::{HubCommand, TelemetryHub, TelemetrySnapshot};
-use crate::tricorder::autostart::{is_os_autostart_enabled, set_os_autostart_ex};
+use crate::tricorder::autostart::{
+    detect_os_autostart_kind, set_os_autostart_full, AutostartKind,
+};
 use crate::tricorder::config::TricorderConfig;
 use crate::ui::charts::{
     badge_pill, draw_disk_treemap, format_bytes, format_cpu_time, format_time_hms, format_uptime,
@@ -137,7 +139,7 @@ pub struct SystemViewsState {
     pub startup_queue: StartupQueueConfig,
     pub startup_queue_loaded: bool,
     pub startup_editor: Option<StartupItemEditor>,
-    pub startup_os_autostart: Option<bool>,
+    pub startup_os_autostart: Option<AutostartKind>,
     pub apps_tab_users: bool,
     pub apps_search: String,
     pub focus_apps_search: bool,
@@ -598,11 +600,15 @@ fn save_startup_queue(state: &mut SystemViewsState, tc_cfg: &TricorderConfig, sy
         state.status_msg = Some((false, format!("Could not save startup sequence: {e}")));
         return;
     }
-    if sync_os_hook && state.startup_os_autostart.unwrap_or(false) {
+    if sync_os_hook && state.startup_os_autostart.is_some_and(AutostartKind::is_enabled) {
         let run_flag =
             state.startup_queue.auto_run_on_login && !state.startup_queue.items.is_empty();
-        if let Err(e) = set_os_autostart_ex(
+        let elevated = state
+            .startup_os_autostart
+            .map_or(tc_cfg.autostart_elevated, AutostartKind::is_elevated);
+        if let Err(e) = set_os_autostart_full(
             true,
+            elevated,
             tc_cfg.autostart_mode,
             tc_cfg.autostart_open_tricorder,
             tc_cfg.autostart_delay_secs,
@@ -658,9 +664,11 @@ pub fn render_startup_apps(
         state.startup_tab = StartupSubTab::OsEntries;
     }
     if state.startup_os_autostart.is_none()
-        || (tc_cfg.autostart && state.startup_os_autostart == Some(false))
+        || (tc_cfg.autostart && state.startup_os_autostart == Some(AutostartKind::None))
+        || (tc_cfg.autostart_elevated
+            && state.startup_os_autostart == Some(AutostartKind::Standard))
     {
-        state.startup_os_autostart = Some(tc_cfg.autostart || is_os_autostart_enabled());
+        state.startup_os_autostart = Some(detect_os_autostart_kind());
     }
 
     let run_snap = hub.startup_queue.snapshot();
@@ -759,7 +767,7 @@ pub fn render_startup_apps(
                     }
                     StartupSubTab::OsEntries => {
                         if ui.button("Refresh").clicked() {
-                            state.startup_os_autostart = Some(is_os_autostart_enabled());
+                            state.startup_os_autostart = Some(detect_os_autostart_kind());
                             hub.send(HubCommand::RefreshStartup);
                         }
                         if ui.button("Export CSV").clicked() {
@@ -837,9 +845,14 @@ pub fn render_startup_apps(
                         sync_os_hook = true;
                     }
 
-                    let os_on = state.startup_os_autostart.unwrap_or(false);
-                    if os_on {
-                        badge_pill(ui, "LOGIN HOOK ON", p.green);
+                    let os_kind = state.startup_os_autostart.unwrap_or(AutostartKind::None);
+                    if os_kind.is_enabled() {
+                        let hook_label = if os_kind.is_elevated() {
+                            "LOGIN HOOK ON (ADMIN)"
+                        } else {
+                            "LOGIN HOOK ON"
+                        };
+                        badge_pill(ui, hook_label, p.green);
                         if tc_cfg.autostart_delay_secs > 0 {
                             badge_pill(
                                 ui,
@@ -852,13 +865,15 @@ pub fn render_startup_apps(
                         if ui
                             .small_button("Enable Login Autostart")
                             .on_hover_text(
-                                "Register RustyTrace per-user login autostart with --run-startup-queue so this sequence runs automatically after login",
+                                "Register RustyTrace per-user login autostart with --run-startup-queue so this sequence runs automatically after login (for elevated Admin login autostart, see Settings)",
                             )
                             .clicked()
                         {
                             let run_flag = state.startup_queue.auto_run_on_login;
-                            match set_os_autostart_ex(
+                            let want_elev = cfg!(windows) && tc_cfg.autostart_elevated;
+                            match set_os_autostart_full(
                                 true,
+                                want_elev,
                                 tc_cfg.autostart_mode,
                                 tc_cfg.autostart_open_tricorder,
                                 tc_cfg.autostart_delay_secs,
@@ -866,8 +881,9 @@ pub fn render_startup_apps(
                             ) {
                                 Ok(()) => {
                                     tc_cfg.autostart = true;
+                                    tc_cfg.autostart_elevated = want_elev;
                                     let _ = tc_cfg.save_default();
-                                    state.startup_os_autostart = Some(true);
+                                    state.startup_os_autostart = Some(detect_os_autostart_kind());
                                     state.status_msg = Some((
                                         true,
                                         "Enabled RustyTrace login autostart with delayed sequence hook."
