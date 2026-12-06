@@ -39,6 +39,16 @@ pub fn elevate(args: &[&str]) -> std::io::Result<()> {
         .chain(std::iter::once(0))
         .collect();
 
+    let work_dir: Option<Vec<u16>> = std::env::current_dir()
+        .ok()
+        .or_else(|| exe_path.parent().map(std::path::Path::to_path_buf))
+        .map(|p| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        });
+
     let hinst = unsafe {
         ShellExecuteW(
             None,
@@ -49,7 +59,9 @@ pub fn elevate(args: &[&str]) -> std::io::Result<()> {
             } else {
                 PCWSTR(params.as_ptr())
             },
-            PCWSTR::null(),
+            work_dir
+                .as_ref()
+                .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
             SW_SHOWNORMAL,
         )
     };

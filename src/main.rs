@@ -20,20 +20,121 @@ use std::time::Duration;
 
 use rustytrace::{error, trace_file, ui};
 use tracing::{error, info};
-use tracing_subscriber::{fmt::Layer, prelude::__tracing_subscriber_SubscriberExt, EnvFilter};
+
+struct DebugBootFlags {
+    debug_mode: bool,
+    want_console: bool,
+    log_level: Option<String>,
+    raw_debug_flags: Vec<String>,
+    clean_args: Vec<String>,
+}
+
+fn extract_debug_flags(raw: &[String]) -> DebugBootFlags {
+    let mut debug_mode = false;
+    let mut want_console = false;
+    let mut log_level = None;
+    let mut raw_debug_flags = Vec::new();
+    let mut clean_args = Vec::with_capacity(raw.len());
+    if let Some(first) = raw.first() {
+        clean_args.push(first.clone());
+    }
+    let mut i = 1;
+    while i < raw.len() {
+        let a = raw[i].as_str();
+        match a {
+            "--debug" => {
+                debug_mode = true;
+                want_console = true;
+                raw_debug_flags.push(raw[i].clone());
+            }
+            "--console" => {
+                want_console = true;
+                raw_debug_flags.push(raw[i].clone());
+            }
+            "--log-level" => {
+                raw_debug_flags.push(raw[i].clone());
+                if let Some(val) = raw.get(i + 1) {
+                    log_level = Some(val.clone());
+                    raw_debug_flags.push(val.clone());
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--log-level=") => {
+                let val = &a["--log-level=".len()..];
+                if !val.is_empty() {
+                    log_level = Some(val.to_string());
+                }
+                raw_debug_flags.push(raw[i].clone());
+            }
+            _ => clean_args.push(raw[i].clone()),
+        }
+        i += 1;
+    }
+    DebugBootFlags {
+        debug_mode,
+        want_console,
+        log_level,
+        raw_debug_flags,
+        clean_args,
+    }
+}
 
 fn main() -> error::Result<()> {
-    let args: Vec<String> = env::args().collect();
+    let raw_args: Vec<String> = env::args().collect();
+    let boot = extract_debug_flags(&raw_args);
+    let args = boot.clean_args;
+
+    if boot.debug_mode && env::var_os("RUST_BACKTRACE").is_none() {
+        env::set_var("RUST_BACKTRACE", "1");
+    }
 
     #[cfg(windows)]
-    maybe_attach_parent_console(&args);
+    let console_attached = setup_windows_console(&args, boot.want_console);
+    #[cfg(not(windows))]
+    let console_attached = true;
 
-    let subscriber = tracing_subscriber::registry()
-        .with(Layer::default().with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339()))
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")));
-    let _ = tracing::subscriber::set_global_default(subscriber);
+    let is_capture_tour = args.iter().any(|a| a == "--capture-tour");
+    let is_cli_only = args.get(1).is_some_and(|a| {
+        matches!(
+            a.as_str(),
+            "--help"
+                | "help"
+                | "-h"
+                | "--snapshot"
+                | "--cleanup-firewall"
+                | "--verify-firewall"
+                | "--service"
+                | "--install-svc"
+                | "--uninstall-svc"
+                | "--install-assoc"
+                | "install-assoc"
+                | "--uninstall-assoc"
+                | "uninstall-assoc"
+        )
+    });
 
-    info!("RustyTrace OG v{} starting...", env!("CARGO_PKG_VERSION"));
+    let configured_level = boot.log_level.clone().unwrap_or_else(|| {
+        if boot.debug_mode {
+            "debug".to_string()
+        } else {
+            rustytrace::config::AppConfig::load()
+                .map(|c| c.log_level)
+                .unwrap_or_else(|_| "info".to_string())
+        }
+    });
+    rustytrace::diagnostics::init(&configured_level, boot.debug_mode, console_attached);
+    rustytrace::diagnostics::install_panic_hook(!is_capture_tour && !is_cli_only);
+
+    let diag = rustytrace::diagnostics::runtime_info();
+    info!(
+        "RustyTrace OG v{} starting (pid={}, elevated={}, debug={}, log_level={}, log={})",
+        diag.version,
+        diag.pid,
+        diag.elevated,
+        diag.debug_mode,
+        diag.log_level,
+        diag.log_file.display()
+    );
 
     if args.len() > 1 {
         match args[1].as_str() {
@@ -71,6 +172,7 @@ fn main() -> error::Result<()> {
                 // Only elevate if not already elevated (fixes old infinite UAC loop bug!).
                 if !rustytrace::winmanifest::is_elevated() {
                     let forward: Vec<&str> = std::iter::once("--elevated")
+                        .chain(boot.raw_debug_flags.iter().map(String::as_str))
                         .chain(args.iter().skip(2).map(String::as_str))
                         .collect();
                     rustytrace::elevation::elevate(&forward).map_err(error::AppError::IoError)?;
@@ -81,8 +183,9 @@ fn main() -> error::Result<()> {
             "--elevated" => {
                 return dispatch_gui_flags(&args[2..]);
             }
-            "--view" | "--theme" | "--capture-tour" | "--start-normal" | "--start-maximized"
-            | "--maximized" | "--start-minimized" | "--minimized" | "--start-tray" => {
+            "--view" | "--theme" | "--capture-tour" | "--renderer" | "--start-normal"
+            | "--start-maximized" | "--maximized" | "--start-minimized" | "--minimized"
+            | "--start-tray" => {
                 return dispatch_gui_flags(&args[1..]);
             }
             other => {
@@ -124,6 +227,12 @@ fn dispatch_gui_flags(rest: &[String]) -> error::Result<()> {
             "--capture-tour" => {
                 if let Some(d) = rest.get(i + 1) {
                     tour = Some(PathBuf::from(d));
+                    i += 1;
+                }
+            }
+            "--renderer" => {
+                if let Some(r) = rest.get(i + 1) {
+                    env::set_var("RUSTYTRACE_RENDERER", r);
                     i += 1;
                 }
             }
@@ -195,6 +304,10 @@ fn print_usage() {
     println!("  rustytrace --start-minimized  Start minimized or in system tray (--minimized)");
     println!("  rustytrace --start-tray       Start hidden directly in the system tray");
     println!("  rustytrace --elevate          Relaunch with Administrator / root privileges");
+    println!("  rustytrace --debug            Enable debug logging + live debug console window");
+    println!("  rustytrace --console          Attach or open a live console window for logs");
+    println!("  rustytrace --log-level <lvl>  Set log level (error, warn, info, debug, trace)");
+    println!("  rustytrace --renderer <name>  Prefer renderer: wgpu (Vulkan) or glow (OpenGL)");
     println!("  rustytrace --snapshot         Print live telemetry JSON summary & exit");
     println!("  rustytrace --verify-firewall  Live elevated end-to-end firewall blocking test");
     println!("  rustytrace --cleanup-firewall Remove all RustyTrace kernel firewall filters");
@@ -425,42 +538,56 @@ fn run_verify_firewall_cli() -> error::Result<()> {
 }
 
 #[cfg(windows)]
-fn maybe_attach_parent_console(args: &[String]) {
-    let wants_cli_output = args.get(1).is_some_and(|a| {
-        matches!(
-            a.as_str(),
-            "--help"
-                | "help"
-                | "-h"
-                | "--snapshot"
-                | "--cleanup-firewall"
-                | "--verify-firewall"
-                | "--install-svc"
-                | "--uninstall-svc"
-                | "--install-assoc"
-                | "install-assoc"
-                | "--uninstall-assoc"
-                | "uninstall-assoc"
-                | "--capture-tour"
-        )
-    });
-    if !wants_cli_output {
-        return;
-    }
+fn setup_windows_console(args: &[String], want_debug_console: bool) -> bool {
+    let wants_cli_output = want_debug_console
+        || args.get(1).is_some_and(|a| {
+            matches!(
+                a.as_str(),
+                "--help"
+                    | "help"
+                    | "-h"
+                    | "--snapshot"
+                    | "--cleanup-firewall"
+                    | "--verify-firewall"
+                    | "--install-svc"
+                    | "--uninstall-svc"
+                    | "--install-assoc"
+                    | "install-assoc"
+                    | "--uninstall-assoc"
+                    | "uninstall-assoc"
+                    | "--capture-tour"
+            )
+        });
     const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
     const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
     #[link(name = "kernel32")]
     extern "system" {
         fn AttachConsole(dw_process_id: u32) -> i32;
+        fn AllocConsole() -> i32;
+        fn SetConsoleTitleW(lp_console_title: *const u16) -> i32;
         fn GetStdHandle(n_std_handle: u32) -> isize;
     }
     unsafe {
-        // Preserve piped/redirected stdout handles; only attach to an interactive parent console
-        // when no stdout handle is inherited (standard for IMAGE_SUBSYSTEM_WINDOWS_GUI).
-        let h = GetStdHandle(STD_OUTPUT_HANDLE);
-        if h == 0 || h == -1 {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        // Preserve piped/redirected stdout/stderr handles so callers capturing logs keep them.
+        let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let h_err = GetStdHandle(STD_ERROR_HANDLE);
+        let has_inherited = (h_out != 0 && h_out != -1) || (h_err != 0 && h_err != -1);
+        if has_inherited {
+            return true;
         }
+        if !wants_cli_output {
+            return false;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            return true;
+        }
+        if want_debug_console && AllocConsole() != 0 {
+            let title: Vec<u16> = "RustyTrace OG — Debug Console\0".encode_utf16().collect();
+            let _ = SetConsoleTitleW(title.as_ptr());
+            return true;
+        }
+        false
     }
 }
 
@@ -582,26 +709,119 @@ fn run_gui(
         }
     }
 
-    let native_options = eframe::NativeOptions {
-        viewport: vp,
-        ..Default::default()
+    #[cfg(windows)]
+    let launch_order: Vec<eframe::Renderer> = {
+        let pref = env::var("RUSTYTRACE_RENDERER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match pref.as_str() {
+            "glow" | "gl" | "opengl" => vec![eframe::Renderer::Glow, eframe::Renderer::Wgpu],
+            _ => vec![eframe::Renderer::Wgpu, eframe::Renderer::Glow],
+        }
     };
+    #[cfg(not(windows))]
+    let launch_order: Vec<eframe::Renderer> = vec![eframe::Renderer::Glow];
 
-    eframe::run_native(
-        "RustyTrace OG",
-        native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(ui::app::RustyTraceApp::new_with_startup(
-                cc,
-                trace_file,
-                initial_view,
-                theme_override,
-                capture_tour,
-                startup_mode,
-            )))
-        }),
-    )
-    .map_err(|e| error::AppError::GuiError(e.to_string()))?;
+    let mut last_err: Option<String> = None;
+    for (idx, renderer) in launch_order.iter().copied().enumerate() {
+        let mut native_options = eframe::NativeOptions {
+            viewport: vp.clone(),
+            renderer,
+            // Under Windows OpenGL (`glow`), disable synchronous WGL vsync to avoid AMD multi-GPU
+            // swap stalls alongside DX12 games (egui already paces repaints via target_fps).
+            vsync: !(cfg!(windows) && renderer == eframe::Renderer::Glow),
+            ..Default::default()
+        };
+        #[cfg(windows)]
+        if renderer == eframe::Renderer::Wgpu {
+            native_options.wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+                wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew {
+                    supported_backends: wgpu::Backends::VULKAN,
+                    power_preference: wgpu::PowerPreference::None,
+                    device_descriptor: std::sync::Arc::new(|adapter| {
+                        let ainfo = adapter.get_info();
+                        let label = format!("wgpu ({:?}) — {}", ainfo.backend, ainfo.name);
+                        tracing::info!(
+                            "Selected GPU adapter: {} (driver: {} {})",
+                            label,
+                            ainfo.driver,
+                            ainfo.driver_info
+                        );
+                        rustytrace::diagnostics::set_active_renderer(label);
+                        let base_limits = if ainfo.backend == wgpu::Backend::Gl {
+                            wgpu::Limits::downlevel_webgl2_defaults()
+                        } else {
+                            wgpu::Limits::default()
+                        };
+                        wgpu::DeviceDescriptor {
+                            label: Some("rustytrace-egui-wgpu"),
+                            required_features: wgpu::Features::default(),
+                            required_limits: wgpu::Limits {
+                                max_texture_dimension_2d: base_limits.max_texture_dimension_2d,
+                                ..base_limits
+                            },
+                            memory_hints: wgpu::MemoryHints::default(),
+                        }
+                    }),
+                },
+                ..Default::default()
+            };
+        }
 
-    Ok(())
+        let tf = trace_file.clone();
+        let tour = capture_tour.clone();
+        if renderer == eframe::Renderer::Glow {
+            rustytrace::diagnostics::set_active_renderer("glow (OpenGL)");
+        } else {
+            rustytrace::diagnostics::set_active_renderer("wgpu (Vulkan)");
+        }
+        info!("Initializing eframe GUI with renderer={renderer:?}");
+        match eframe::run_native(
+            "RustyTrace OG",
+            native_options,
+            Box::new(move |cc| {
+                Ok(Box::new(ui::app::RustyTraceApp::new_with_startup(
+                    cc,
+                    tf,
+                    initial_view,
+                    theme_override,
+                    tour,
+                    startup_mode,
+                )))
+            }),
+        ) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                if idx + 1 < launch_order.len() {
+                    let note = format!(
+                        "{renderer:?} failed ({msg}); fell back to {:?}",
+                        launch_order[idx + 1]
+                    );
+                    rustytrace::diagnostics::record_renderer_fallback(note);
+                    tracing::warn!(
+                        "Renderer {renderer:?} failed ({msg}); retrying with {:?} fallback...",
+                        launch_order[idx + 1]
+                    );
+                }
+                last_err = Some(msg);
+            }
+        }
+    }
+
+    let final_msg = last_err.unwrap_or_else(|| "Failed to initialize GUI renderer".to_string());
+    error!("All GUI renderers failed: {final_msg}");
+    if capture_tour.is_none() {
+        rustytrace::diagnostics::show_fatal_error_dialog(
+            "RustyTrace OG — Startfehler (Renderer)",
+            &format!(
+                "Die grafische Oberfläche konnte nicht gestartet werden:\n{final_msg}\n\n\
+                 Log-Datei:\n{}\n\n\
+                 Tipp: Teste 'RustyTrace.exe --debug --renderer glow'.",
+                rustytrace::diagnostics::log_file_path().display()
+            ),
+        );
+    }
+    Err(error::AppError::GuiError(final_msg))
 }

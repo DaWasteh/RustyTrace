@@ -6,6 +6,7 @@ description = "Cross-platform network monitoring, per-app/per-IP firewall contro
 authors = ["RustyTrace"]
 license = "MIT"
 readme = "README.md"
+default-run = "rustytrace"
 
 [dependencies]
 # GUI (native GPU-accelerated immediate mode, cross-platform Windows/Linux/macOS)
@@ -37,6 +38,10 @@ dirs = "5"
 toml = "0.8"
 
 [target.'cfg(windows)'.dependencies]
+# Native Vulkan DXGI swapchain via wgpu avoids legacy WGL OpenGL white-screen stalls under UAC
+# elevation and multi-GPU Windows 11 setups (`glow` stays compiled as automatic fallback).
+eframe = { version = "0.30", default-features = false, features = ["wgpu"] }
+wgpu = { version = "23.0", default-features = false, features = ["wgsl"] }
 windows = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
@@ -76,6 +81,10 @@ libc = "0.2"
 [[bin]]
 name = "rustytrace"
 path = "src/main.rs"
+
+[[bin]]
+name = "rustytrace-launcher"
+path = "src/bin/launcher.rs"
 
 [profile.release]
 opt-level = 3

@@ -26,10 +26,10 @@ REM Check if running as admin
 net session >nul 2>&1
 if %errorLevel% equ 0 (
     echo [OK] Launching RustyTrace detached...
-    start "" "%EXE%"
+    start "" /D "%~dp0" "%EXE%" %*
     exit /b 0
 ) else (
     echo [!] Launching with UAC elevation...
-    powershell -NoProfile -WindowStyle Hidden -Command "Start-Process '%EXE%' -ArgumentList '--elevated' -Verb RunAs"
+    start "" /D "%~dp0" "%EXE%" --elevate %*
     exit /b 0
 )

@@ -52,6 +52,16 @@ if not defined EXE (
 )
 echo [OK] Executable: !EXE!
 
+REM Copy lightweight no-console GUI launcher into repository root
+set "LAUNCHER=!EXE!"
+if exist "%~dp0target\release\rustytrace-launcher.exe" (
+    copy /Y "%~dp0target\release\rustytrace-launcher.exe" "%~dp0RustyTrace.exe" >nul
+    if !errorLevel! equ 0 (
+        set "LAUNCHER=%~dp0RustyTrace.exe"
+        echo [OK] GUI launcher updated: %~dp0RustyTrace.exe
+    )
+)
+
 REM Install file association
 echo.
 echo [2/3] Registering .rtrace file association...
@@ -63,7 +73,7 @@ echo.
 echo [3/3] Creating Start Menu shortcut...
 set SHORTCUT_DIR=%APPDATA%\Microsoft\Windows\Start Menu\Programs\
 
-powershell -Command "$shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut('%SHORTCUT_DIR%RustyTrace.lnk'); $shortcut.TargetPath = '!EXE!'; $shortcut.WorkingDirectory = '%~dp0'; $shortcut.Description = 'RustyTrace Network Monitor'; $shortcut.IconLocation = '!EXE!, 0'; $shortcut.Save(); Write-Host '[OK] Start Menu shortcut created'"
+powershell -Command "$shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut('%SHORTCUT_DIR%RustyTrace.lnk'); $shortcut.TargetPath = '!LAUNCHER!'; $shortcut.WorkingDirectory = '%~dp0'; $shortcut.Description = 'RustyTrace Network Monitor'; $shortcut.IconLocation = '!LAUNCHER!, 0'; $shortcut.Save(); Write-Host '[OK] Start Menu shortcut created'"
 
 echo.
 echo ============================================
@@ -71,11 +81,11 @@ echo   Setup Complete!
 echo ============================================
 echo.
 echo RustyTrace is now installed and configured:
-echo   - Double-click any .rtrace file to open it
-echo   - Admin rights will be requested via UAC
+echo   - Double-click RustyTrace.exe (no terminal window!) or any .rtrace file
+echo   - Admin rights will be requested automatically via UAC
 echo   - A Start Menu shortcut has been created
 echo.
-echo To start monitoring, run start.bat or rustytrace.exe
+echo To start monitoring, run RustyTrace.exe (or start.bat)
 echo To uninstall, run: rustytrace --uninstall-assoc
 echo.
 pause

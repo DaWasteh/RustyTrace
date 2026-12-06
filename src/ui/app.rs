@@ -155,6 +155,10 @@ pub struct RustyTraceApp {
 
     // Shell modals / mini-mode / TMOG window modes
     show_settings: bool,
+    show_debug_console: bool,
+    debug_filter_level: Option<crate::diagnostics::LogLevel>,
+    debug_search: String,
+    debug_auto_scroll: bool,
     mini_mode: bool,
     perf_summary_mode: bool,
     paused_ui: bool,
@@ -178,6 +182,7 @@ struct CaptureTourState {
     stage: u8, // 0 = wait warmup, 1 = requested screenshot
     stage_since: Instant,
     orig_theme: ThemeKind,
+    orig_tc_theme: TricorderThemeMode,
 }
 
 impl RustyTraceApp {
@@ -230,6 +235,8 @@ impl RustyTraceApp {
         conn_state.show_listening = config.show_listening_sockets;
         conn_state.show_loopback = config.show_loopback;
 
+        let tricorder_state = TricorderViewState::new();
+        let orig_tc_theme = tricorder_state.config.theme_mode();
         let capture_tour = capture_tour_dir.map(|dir| {
             let _ = std::fs::create_dir_all(&dir);
             CaptureTourState {
@@ -252,10 +259,10 @@ impl RustyTraceApp {
                 stage: 0,
                 stage_since: Instant::now(),
                 orig_theme,
+                orig_tc_theme,
             }
         });
 
-        let tricorder_state = TricorderViewState::new();
         let mut tray = SystemTrayController::new();
         if tricorder_state.config.minimize_to_tray
             || tricorder_state.config.close_to_tray
@@ -291,6 +298,10 @@ impl RustyTraceApp {
             last_window_rect: None,
             frame_counter: 0,
             show_settings: false,
+            show_debug_console: false,
+            debug_filter_level: None,
+            debug_search: String::new(),
+            debug_auto_scroll: true,
             mini_mode: false,
             perf_summary_mode: false,
             paused_ui: false,
@@ -376,6 +387,9 @@ impl RustyTraceApp {
                 } else if i.key_pressed(egui::Key::Num0) {
                     self.config.ui_scale = 1.0;
                 }
+            }
+            if i.key_pressed(egui::Key::F12) {
+                self.show_debug_console = !self.show_debug_console;
             }
         });
         if toggle_mini {
@@ -531,14 +545,13 @@ impl RustyTraceApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.tricorder_state.config.close_to_tray
+            let can_hide = self.tricorder_state.config.close_to_tray
                 && !self.force_quit
                 && !self.tray.is_window_hidden()
                 && self.tray.is_available()
-                && self.capture_tour.is_none()
-            {
+                && self.capture_tour.is_none();
+            if can_hide && self.hide_to_tray(true) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                let _ = self.hide_to_tray(true);
             } else {
                 if self.capture_tour.is_none() {
                     self.save_window_placement();
@@ -556,7 +569,7 @@ impl RustyTraceApp {
         } else {
             !self.palette.is_light
         };
-        if self.frame_counter >= 1 && self.last_titlebar_dark != Some(want_dark) {
+        if self.frame_counter >= 2 && self.last_titlebar_dark != Some(want_dark) {
             sync_native_titlebar_theme(want_dark);
             self.last_titlebar_dark = Some(want_dark);
         }
@@ -868,12 +881,140 @@ impl RustyTraceApp {
                                 ui.end_row();
                             });
 
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Debug & Diagnostics")
+                                .strong()
+                                .size(12.0)
+                                .color(p.text),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Rotating file logs & crash reports (with backtrace) are always written automatically.",
+                            )
+                            .size(10.0)
+                            .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        let diag_info = crate::diagnostics::runtime_info();
+                        egui::Grid::new("settings_diag_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Log Level (live)");
+                                let prev_lvl = crate::diagnostics::normalize_log_level(
+                                    &self.config.log_level,
+                                );
+                                let mut picked_lvl = prev_lvl.to_string();
+                                egui::ComboBox::from_id_salt("settings_log_level_cb")
+                                    .selected_text(picked_lvl.to_ascii_uppercase())
+                                    .width(120.0)
+                                    .show_ui(ui, |ui| {
+                                        for lvl in crate::diagnostics::LOG_LEVELS {
+                                            ui.selectable_value(
+                                                &mut picked_lvl,
+                                                lvl.to_string(),
+                                                lvl.to_ascii_uppercase(),
+                                            );
+                                        }
+                                    });
+                                if picked_lvl != prev_lvl {
+                                    self.config.log_level =
+                                        crate::diagnostics::set_log_level(&picked_lvl).to_string();
+                                    let _ = self.config.save();
+                                }
+                                ui.end_row();
+
+                                ui.label("Active Renderer");
+                                ui.label(
+                                    egui::RichText::new(&diag_info.active_renderer)
+                                        .font(mono(9.8))
+                                        .color(p.text),
+                                );
+                                ui.end_row();
+
+                                ui.label("Process / Privileges");
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "PID {}  ·  {}{}",
+                                        diag_info.pid,
+                                        if diag_info.elevated {
+                                            "Administrator"
+                                        } else {
+                                            "Standard user"
+                                        },
+                                        if diag_info.debug_mode {
+                                            "  ·  --debug"
+                                        } else {
+                                            ""
+                                        }
+                                    ))
+                                    .font(mono(9.8))
+                                    .color(p.text_muted),
+                                );
+                                ui.end_row();
+                            });
+                        if let Some(ref fb) = diag_info.renderer_fallback_note {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!("Renderer fallback: {fb}"))
+                                    .font(mono(9.3))
+                                    .color(p.amber),
+                            );
+                        }
+                        if let Some(ref crash) = diag_info.last_crash_file {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Last crash report: {}",
+                                    crash.display()
+                                ))
+                                .font(mono(9.3))
+                                .color(p.amber),
+                            );
+                        }
+                        ui.add_space(5.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Debug Console (F12)").clicked() {
+                                self.show_debug_console = true;
+                            }
+                            if ui.button("Open Logs Folder").clicked() {
+                                match crate::diagnostics::open_logs_folder() {
+                                    Ok(()) => {
+                                        self.local_toast = Some((
+                                            Instant::now(),
+                                            true,
+                                            "Opened logs folder".to_string(),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.local_toast = Some((
+                                            Instant::now(),
+                                            false,
+                                            format!("Could not open logs folder: {e}"),
+                                        ));
+                                    }
+                                }
+                            }
+                            if ui.button("Copy Diagnostics").clicked() {
+                                ctx.copy_text(crate::diagnostics::build_diagnostic_report(100));
+                                self.local_toast = Some((
+                                    Instant::now(),
+                                    true,
+                                    "Diagnostics report copied to clipboard".to_string(),
+                                ));
+                            }
+                        });
+
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Config: {}\nRules:  {}",
+                                "Config: {}\nRules:  {}\nLog:    {}",
                                 AppConfig::config_path().display(),
-                                crate::core::rule_store::rules_path().display()
+                                crate::core::rule_store::rules_path().display(),
+                                diag_info.log_file.display()
                             ))
                             .font(mono(9.5))
                             .color(p.text_dim),
@@ -881,7 +1022,7 @@ impl RustyTraceApp {
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(
-                                "Shortcuts: Ctrl+1..9 switch views · Ctrl+T Tricorder · Ctrl+N new rule · Ctrl+M mini-mode · Ctrl+/- zoom",
+                                "Shortcuts: Ctrl+1..9 switch views · Ctrl+T Tricorder · Ctrl+N new rule · Ctrl+M mini-mode · F12 debug log · Ctrl+/- zoom",
                             )
                             .size(10.0)
                             .color(p.text_muted),
@@ -917,20 +1058,285 @@ impl RustyTraceApp {
         }
         self.show_settings = open;
     }
+
+    fn draw_debug_console_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_debug_console {
+            return;
+        }
+        let p = self.palette;
+        let mut open = self.show_debug_console;
+        let info = crate::diagnostics::runtime_info();
+        let all_logs = crate::diagnostics::snapshot_logs();
+        let mut err_cnt = 0usize;
+        let mut warn_cnt = 0usize;
+        for entry in &all_logs {
+            match entry.level {
+                crate::diagnostics::LogLevel::Error => err_cnt += 1,
+                crate::diagnostics::LogLevel::Warn => warn_cnt += 1,
+                _ => {}
+            }
+        }
+
+        egui::Window::new("Debug & Diagnostics — Live Log (F12)")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(true)
+            .default_pos([310.0, 140.0])
+            .default_size([800.0, 460.0])
+            .min_size([540.0, 300.0])
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(p.card_alt)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .rounding(egui::Rounding::same(5.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(
+                                egui::RichText::new(format!("v{}", info.version))
+                                    .font(mono(9.5))
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "PID {} ({})",
+                                    info.pid,
+                                    if info.elevated { "Admin" } else { "Standard" }
+                                ))
+                                .font(mono(9.5))
+                                .color(p.text_muted),
+                            );
+                            ui.label(
+                                egui::RichText::new(&info.active_renderer)
+                                    .font(mono(9.5))
+                                    .color(p.text),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("Frame #{}", self.frame_counter))
+                                    .font(mono(9.5))
+                                    .color(p.text_dim),
+                            );
+                        });
+                    });
+
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(egui::RichText::new("Level:").size(11.0).color(p.text_muted));
+                    let prev_lvl = crate::diagnostics::normalize_log_level(&info.log_level);
+                    let mut picked_lvl = prev_lvl.to_string();
+                    egui::ComboBox::from_id_salt("debug_win_log_level_cb")
+                        .selected_text(picked_lvl.to_ascii_uppercase())
+                        .width(74.0)
+                        .show_ui(ui, |ui| {
+                            for lvl in crate::diagnostics::LOG_LEVELS {
+                                ui.selectable_value(
+                                    &mut picked_lvl,
+                                    lvl.to_string(),
+                                    lvl.to_ascii_uppercase(),
+                                );
+                            }
+                        });
+                    if picked_lvl != prev_lvl {
+                        self.config.log_level =
+                            crate::diagnostics::set_log_level(&picked_lvl).to_string();
+                        let _ = self.config.save();
+                    }
+
+                    ui.separator();
+                    let err_lbl = if err_cnt > 0 {
+                        format!("ERR ({err_cnt})")
+                    } else {
+                        "ERR".to_string()
+                    };
+                    let warn_lbl = if warn_cnt > 0 {
+                        format!("WARN ({warn_cnt})")
+                    } else {
+                        "WARN".to_string()
+                    };
+                    ui.selectable_value(&mut self.debug_filter_level, None, "All");
+                    ui.selectable_value(
+                        &mut self.debug_filter_level,
+                        Some(crate::diagnostics::LogLevel::Error),
+                        err_lbl,
+                    );
+                    ui.selectable_value(
+                        &mut self.debug_filter_level,
+                        Some(crate::diagnostics::LogLevel::Warn),
+                        warn_lbl,
+                    );
+                    ui.selectable_value(
+                        &mut self.debug_filter_level,
+                        Some(crate::diagnostics::LogLevel::Info),
+                        "INFO",
+                    );
+                    ui.selectable_value(
+                        &mut self.debug_filter_level,
+                        Some(crate::diagnostics::LogLevel::Debug),
+                        "DBG",
+                    );
+
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.debug_search)
+                            .hint_text("Filter log lines...")
+                            .desired_width(136.0),
+                    );
+                    ui.checkbox(&mut self.debug_auto_scroll, "Auto-scroll");
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Open Logs Folder").clicked() {
+                        match crate::diagnostics::open_logs_folder() {
+                            Ok(()) => {
+                                self.local_toast = Some((
+                                    Instant::now(),
+                                    true,
+                                    "Opened logs folder".to_string(),
+                                ));
+                            }
+                            Err(e) => {
+                                self.local_toast = Some((
+                                    Instant::now(),
+                                    false,
+                                    format!("Failed to open logs folder: {e}"),
+                                ));
+                            }
+                        }
+                    }
+                    if ui.small_button("Copy Report").clicked() {
+                        ctx.copy_text(crate::diagnostics::build_diagnostic_report(150));
+                        self.local_toast = Some((
+                            Instant::now(),
+                            true,
+                            "Diagnostics report copied to clipboard".to_string(),
+                        ));
+                    }
+                    if ui.small_button("Clear View").clicked() {
+                        crate::diagnostics::clear_memory_logs();
+                    }
+                    if ui
+                        .small_button("Emit Test Log")
+                        .on_hover_text("Write one sample INFO & DEBUG event to verify live logging")
+                        .clicked()
+                    {
+                        tracing::info!("Manual diagnostics probe (frame={})", self.frame_counter);
+                        tracing::debug!(
+                            "Debug probe: view={:?}, renderer={}",
+                            self.active_view,
+                            info.active_renderer
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                let needle = self.debug_search.trim().to_ascii_lowercase();
+                let filtered: Vec<&crate::diagnostics::LogEntry> = all_logs
+                    .iter()
+                    .filter(|e| {
+                        self.debug_filter_level.is_none_or(|lvl| e.level == lvl)
+                            && (needle.is_empty()
+                                || e.line.to_ascii_lowercase().contains(&needle))
+                    })
+                    .collect();
+
+                // Reserve vertical space for Frame inner margins (12px) + footer line + spacing
+                // so the bottom status line is never clipped at any window size.
+                let scroll_h = (ui.available_height() - 40.0).max(120.0);
+                egui::Frame::none()
+                    .fill(p.bg)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .rounding(egui::Rounding::same(4.0))
+                    .inner_margin(egui::Margin::same(6.0))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("debug_console_scroll")
+                            .min_scrolled_height(scroll_h)
+                            .max_height(scroll_h)
+                            .auto_shrink([false, true])
+                            .stick_to_bottom(self.debug_auto_scroll)
+                            .show(ui, |ui| {
+                                if filtered.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No matching log lines.")
+                                            .font(mono(9.8))
+                                            .color(p.text_dim),
+                                    );
+                                } else {
+                                    for entry in &filtered {
+                                        let col = match entry.level {
+                                            crate::diagnostics::LogLevel::Error => p.red,
+                                            crate::diagnostics::LogLevel::Warn => p.amber,
+                                            crate::diagnostics::LogLevel::Info => p.text,
+                                            crate::diagnostics::LogLevel::Debug => p.text_muted,
+                                            crate::diagnostics::LogLevel::Trace => p.text_dim,
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&entry.line)
+                                                    .font(mono(9.3))
+                                                    .color(col),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "{}/{} lines  ·  File: {}",
+                            filtered.len(),
+                            all_logs.len(),
+                            info.log_file.display()
+                        ))
+                        .font(mono(9.0))
+                        .color(p.text_dim),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(info.log_file.display().to_string());
+            });
+
+        self.show_debug_console = open;
+    }
 }
 
 impl eframe::App for RustyTraceApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Match the active theme background so startup/resize frames never flash or stay white.
+        self.palette.bg.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.last_applied_theme != Some(self.config.theme) {
             self.set_theme(ctx, self.config.theme);
         }
         ctx.set_zoom_factor(self.config.ui_scale.clamp(0.7, 2.2));
         self.frame_counter += 1;
+        // Force immediate buffer swaps on the first several frames after startup / UAC desktop return.
+        if self.frame_counter <= 6 {
+            ctx.request_repaint();
+        }
         self.handle_tray_and_lifecycle(ctx);
         self.handle_shortcuts(ctx);
 
         let is_tricorder = self.active_view == NavView::Tricorder;
-        let hidden_in_tray = self.tray.is_window_hidden();
+        if self.tray.is_window_hidden() && self.tray.is_main_window_visible() {
+            // Never skip painting while the main window is actually visible on screen.
+            self.tray.set_window_hidden_flag(false);
+        }
+        let hidden_in_tray = self.tray.is_window_hidden() && !self.tray.is_main_window_visible();
         self.tricorder_state
             .set_active_and_paused(is_tricorder && !self.mini_mode, hidden_in_tray);
 
@@ -1304,9 +1710,28 @@ impl eframe::App for RustyTraceApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let dbg_btn = egui::Label::new(
+                            egui::RichText::new("Debug [F12]")
+                                .font(mono(9.3))
+                                .color(if self.show_debug_console {
+                                    p.accent
+                                } else {
+                                    p.text_dim
+                                }),
+                        )
+                        .sense(egui::Sense::click());
+                        if ui
+                            .add(dbg_btn)
+                            .on_hover_text(
+                                "Open live Debug & Diagnostics log console (F12)\nCLI: RustyTrace.exe --debug",
+                            )
+                            .clicked()
+                        {
+                            self.show_debug_console = !self.show_debug_console;
+                        }
                         ui.label(
                             egui::RichText::new(format!(
-                                "v{}  ·  Self {:.1}% CPU / {}  ·  Zoom {:.0}%",
+                                "v{}  ·  Self {:.1}% CPU / {}  ·  Zoom {:.0}%  ·",
                                 env!("CARGO_PKG_VERSION"),
                                 snap.self_usage.cpu_pct,
                                 format_bytes(snap.self_usage.memory_bytes),
@@ -1693,6 +2118,7 @@ impl eframe::App for RustyTraceApp {
         // ── Modals ──────────────────────────────────────────────────────────
         crate::ui::rules_view::draw_modal(ctx, &p, &snap, &self.hub, &mut self.rule_modal);
         self.draw_settings_modal(ctx);
+        self.draw_debug_console_modal(ctx);
         self.draw_run_task_modal(ctx);
         if self.active_view != NavView::Tricorder {
             let ev = self.tricorder_state.render_detached_modals(ctx, &p);
@@ -1807,7 +2233,9 @@ impl RustyTraceApp {
                 self.palette = ThemePalette::from_kind(tour.orig_theme);
                 apply_palette(ctx, &self.palette);
                 self.last_applied_theme = Some(tour.orig_theme);
-                self.capture_tour = None;
+                self.tricorder_state.config.set_theme_mode(tour.orig_tc_theme);
+                // Keep `self.capture_tour = Some(...)` during close so `close_requested` never
+                // overwrites the user's saved `tricorder_layout.json` window placement/theme.
                 self.force_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;

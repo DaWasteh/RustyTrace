@@ -4,6 +4,7 @@
 /// (Windows WFP, Linux nftables + cgroup v2, macOS pf), and TMOG-inspired system monitor.
 pub mod config;
 pub mod core;
+pub mod diagnostics;
 pub mod dns_cache;
 pub mod elevation;
 pub mod error;

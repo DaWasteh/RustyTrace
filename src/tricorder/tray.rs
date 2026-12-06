@@ -124,6 +124,18 @@ impl SystemTrayController {
         let _ = maximized;
     }
 
+    /// Check whether the OS reports the main window as currently visible (and not minimized).
+    pub fn is_main_window_visible(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.is_main_window_visible()
+        }
+        #[cfg(not(windows))]
+        {
+            !self.window_hidden
+        }
+    }
+
     /// Check whether the OS reports the main window as currently minimized (`IsIconic`).
     pub fn is_main_window_minimized(&self) -> bool {
         #[cfg(windows)]
@@ -179,12 +191,12 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
         DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        IsZoomed, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWL_EXSTYLE, HICON,
-        IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WINDOW_EX_STYLE, WM_APP,
-        WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
+        GWL_EXSTYLE, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_MAXIMIZE,
+        SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WINDOW_EX_STYLE,
+        WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
         WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
     };
 
@@ -205,6 +217,28 @@ mod win_impl {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    /// Verify `hwnd` is the actual RustyTrace main GUI window — NEVER Windows 11's
+    /// empty-title `UAC_InputIndicatorOverlayWnd`, IME helpers, or `AMD:ADLX-CapturingWindow`.
+    unsafe fn is_rustytrace_main_hwnd(hwnd: HWND, tray_hwnd: isize) -> bool {
+        if hwnd.0 as isize == 0 || hwnd.0 as isize == tray_hwnd {
+            return false;
+        }
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len <= 0 {
+            return false;
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        title.starts_with("RustyTrace OG")
+    }
+
     fn find_process_main_hwnd() -> Option<HWND> {
         struct SearchCtx {
             pid: u32,
@@ -213,19 +247,14 @@ mod win_impl {
         }
         unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut SearchCtx);
-            if hwnd.0 as isize == ctx.tray_hwnd {
-                return BOOL(1);
-            }
             let mut wpid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut wpid));
             if wpid != ctx.pid {
                 return BOOL(1);
             }
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
-                return BOOL(1);
-            }
-            if IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            if is_rustytrace_main_hwnd(hwnd, ctx.tray_hwnd)
+                && (IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool())
+            {
                 ctx.found = hwnd.0 as isize;
                 return BOOL(0);
             }
@@ -243,12 +272,14 @@ mod win_impl {
     }
 
     fn cached_or_find_main_hwnd() -> Option<HWND> {
+        let tray_hwnd = TRAY_HWND_GLOBAL.load(Ordering::Relaxed);
         let cur = MAIN_HWND_GLOBAL.load(Ordering::Relaxed);
         if cur != 0 {
             let h = HWND(cur as *mut c_void);
-            if unsafe { IsWindow(Some(h)).as_bool() } {
+            if unsafe { is_rustytrace_main_hwnd(h, tray_hwnd) } {
                 return Some(h);
             }
+            MAIN_HWND_GLOBAL.store(0, Ordering::Relaxed);
         }
         let found = find_process_main_hwnd()?;
         MAIN_HWND_GLOBAL.store(found.0 as isize, Ordering::Relaxed);
@@ -568,8 +599,13 @@ mod win_impl {
             };
             unsafe {
                 let _ = ShowWindow(mh, SW_HIDE);
+                !IsWindowVisible(mh).as_bool()
             }
-            true
+        }
+
+        pub fn is_main_window_visible(&self) -> bool {
+            cached_or_find_main_hwnd()
+                .is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() })
         }
 
         pub fn restore_main_window(&self, maximized: bool) {
