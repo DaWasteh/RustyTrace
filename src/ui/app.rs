@@ -1983,7 +1983,7 @@ impl eframe::App for RustyTraceApp {
                     }
                 }
                 NavView::Connections => {
-                    if let Some(req) = crate::ui::connections_view::render(
+                    let act = crate::ui::connections_view::render(
                         ui,
                         &p,
                         &snap,
@@ -1991,8 +1991,25 @@ impl eframe::App for RustyTraceApp {
                         &mut self.conn_state,
                         kill_existing,
                         self.loaded_trace.as_ref(),
-                    ) {
+                    );
+                    if let Some(req) = act.open_rule {
                         self.rule_modal.open_from_request(req, kill_existing);
+                    }
+                    if let Some(pid) = act.goto_process_pid {
+                        if let Some(pr) = snap.processes.iter().find(|pr| pr.pid == pid) {
+                            self.proc_state.selected = Some(pr.identity);
+                        }
+                        self.proc_state.search = pid.to_string();
+                        self.active_view = NavView::Processes;
+                    }
+                    if let Some(rid) = act.goto_rule_id {
+                        self.rules_state.search = rid.to_string();
+                        self.active_view = NavView::Rules;
+                    }
+                    if let Some(tf) = act.load_trace {
+                        self.loaded_trace = Some(tf);
+                    } else if act.close_trace {
+                        self.loaded_trace = None;
                     }
                 }
                 NavView::Rules => {

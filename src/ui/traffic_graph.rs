@@ -514,6 +514,7 @@ struct FilterSignature {
     blocked_only: bool,
     max_apps: usize,
     max_dests: usize,
+    adapter_filter: Option<String>,
     search: String,
 }
 
@@ -543,6 +544,7 @@ struct CachedEdge {
     bytes: u64,
     conns: usize,
     blocked: bool,
+    inbound_only: bool,
     sample_ip: String,
     sample_proto: ProtocolType,
     ports: Vec<u16>,
@@ -607,6 +609,7 @@ pub struct TrafficGraphState {
     pub blocked_only: bool,
     pub max_apps: usize,
     pub max_dests: usize,
+    pub adapter_filter: Option<String>,
     pub search: String,
     pub zoom: f32,
     pub pan: Vec2,
@@ -657,6 +660,7 @@ impl Default for TrafficGraphState {
             blocked_only: false,
             max_apps: 14,
             max_dests: 20,
+            adapter_filter: None,
             search: String::new(),
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -728,10 +732,12 @@ struct GraphEdge {
     ema_rate: f64,
     bytes: u64,
     blocked: bool,
+    inbound_only: bool,
     stale: bool,
 }
 
 /// Request raised when user clicks "Custom Rule..." from the graph inspector.
+#[derive(Debug, Clone)]
 pub struct OpenRuleRequest {
     pub process_path: String,
     pub process_name: String,
@@ -778,6 +784,25 @@ pub fn render(
                 ui.checkbox(&mut state.external_only, "External")
                     .on_hover_text("Show only external internet destinations");
                 ui.checkbox(&mut state.blocked_only, "Blocked");
+                if !snap.nics.is_empty() {
+                    let cur_nic = state.adapter_filter.as_deref().unwrap_or("All NICs");
+                    egui::ComboBox::from_id_salt("graph_adapter_filter_cb")
+                        .selected_text(egui::RichText::new(cur_nic).size(10.0))
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut state.adapter_filter, None, "All NICs");
+                            for nic in &snap.nics {
+                                if nic.ips.is_empty() {
+                                    continue;
+                                }
+                                ui.selectable_value(
+                                    &mut state.adapter_filter,
+                                    Some(nic.name.clone()),
+                                    &nic.name,
+                                );
+                            }
+                        });
+                }
                 ui.separator();
 
                 ui.add(
@@ -829,6 +854,8 @@ struct RawEdgeAcc {
     bytes: u64,
     conns: usize,
     blocked: bool,
+    inbound_conns: usize,
+    outbound_conns: usize,
     sample_ip: String,
     sample_proto: ProtocolType,
     best_ip_score: f64,
@@ -875,6 +902,16 @@ fn aggregate_filtered_connections(
     let mut dests_acc: BTreeMap<String, RawDestAcc> = BTreeMap::new();
     let mut edges_acc: BTreeMap<(String, String), RawEdgeAcc> = BTreeMap::new();
 
+    let adapter_ips: Option<Vec<String>> = state.adapter_filter.as_ref().and_then(|name| {
+        snap.nics.iter().find(|n| &n.name == name).map(|n| {
+            n.ips
+                .iter()
+                .map(|cidr| cidr.split('/').next().unwrap_or(cidr).to_lowercase())
+                .collect()
+        })
+    });
+    let terms: Vec<&str> = q.split_whitespace().collect();
+
     for c in &snap.connections {
         if c.state.is_listening() || c.remote_port == 0 {
             continue;
@@ -888,18 +925,29 @@ fn aggregate_filtered_connections(
         if state.external_only && c.is_local {
             continue;
         }
+        if let Some(ref aips) = adapter_ips {
+            let loc = c.local_ip.to_lowercase();
+            if !aips.iter().any(|ip| ip == &loc) {
+                continue;
+            }
+        }
         let is_blocked = c.matched_rule_action == Some(RuleAction::Block);
         if state.blocked_only && !is_blocked {
             continue;
         }
-        if !q.is_empty() {
-            let hit = c.process_name.to_lowercase().contains(q)
-                || c.remote_ip.to_lowercase().contains(q)
-                || c.provider.to_lowercase().contains(q)
-                || c.remote_domain
-                    .as_deref()
-                    .map(|d| d.to_lowercase().contains(q))
-                    .unwrap_or(false);
+        if !terms.is_empty() {
+            let hit = terms.iter().all(|term| {
+                c.process_name.to_lowercase().contains(term)
+                    || c.remote_ip.to_lowercase().contains(term)
+                    || c.remote_port.to_string().contains(term)
+                    || c.provider.to_lowercase().contains(term)
+                    || c.service_name
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(term))
+                    || c.remote_domain
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(term))
+            });
             if !hit {
                 continue;
             }
@@ -989,6 +1037,8 @@ fn aggregate_filtered_connections(
             bytes: 0,
             conns: 0,
             blocked: false,
+            inbound_conns: 0,
+            outbound_conns: 0,
             sample_ip: c.remote_ip.clone(),
             sample_proto: c.protocol,
             best_ip_score: ip_score,
@@ -1007,6 +1057,11 @@ fn aggregate_filtered_connections(
         ee.bytes = ee.bytes.saturating_add(bytes);
         ee.conns += 1;
         ee.blocked |= is_blocked;
+        if c.direction == crate::types::Direction::Inbound {
+            ee.inbound_conns += 1;
+        } else {
+            ee.outbound_conns += 1;
+        }
         ee.ports.insert(c.remote_port);
         if let Some(r) = c.rtt_ms {
             ee.rtt_sum += r;
@@ -1192,6 +1247,7 @@ fn render_topology(
         blocked_only: state.blocked_only,
         max_apps: state.max_apps,
         max_dests: state.max_dests,
+        adapter_filter: state.adapter_filter.clone(),
         search: q.clone(),
     };
 
@@ -1309,6 +1365,7 @@ fn render_topology(
                     ce.bytes = ea.bytes;
                     ce.conns = ea.conns;
                     ce.blocked = ea.blocked;
+                    ce.inbound_only = ea.inbound_conns > 0 && ea.outbound_conns == 0;
                     ce.sample_ip = ea.sample_ip;
                     ce.sample_proto = ea.sample_proto;
                     ce.ports = ports;
@@ -1327,6 +1384,7 @@ fn render_topology(
                             bytes: ea.bytes,
                             conns: ea.conns,
                             blocked: ea.blocked,
+                            inbound_only: ea.inbound_conns > 0 && ea.outbound_conns == 0,
                             sample_ip: ea.sample_ip,
                             sample_proto: ea.sample_proto,
                             ports,
@@ -1813,6 +1871,7 @@ fn render_topology(
                     ema_rate: ce.ema_rate,
                     bytes: ce.bytes,
                     blocked: ce.blocked,
+                    inbound_only: ce.inbound_only,
                     stale: ce.stale,
                 });
             }
@@ -1928,6 +1987,8 @@ fn render_topology(
                     p.red
                 } else if !e.stale && e.ema_rate > 10_240.0 {
                     p.green
+                } else if e.inbound_only {
+                    p.amber
                 } else if d.is_local {
                     p.cyan
                 } else {
@@ -1985,7 +2046,12 @@ fn render_topology(
                             .entry(pkey)
                             .or_insert_with(|| edge_phase_offset(&a.key, &d.key));
                         *phase = (*phase + frame_dt * speed) % 1.0;
-                        let pt = eval_cubic(a.pos, c1, c2, d.pos, *phase as f32);
+                        let t = if e.inbound_only {
+                            1.0 - *phase as f32
+                        } else {
+                            *phase as f32
+                        };
+                        let pt = eval_cubic(a.pos, c1, c2, d.pos, t);
                         let dot_r = if e.ema_rate > 10_000.0 { 3.2 } else { 2.1 };
                         painter.circle_filled(pt, dot_r, with_alpha(base_col, 235));
                     }
@@ -3032,6 +3098,10 @@ mod tests {
             has_byte_telemetry: true,
             matched_rule_id: None,
             matched_rule_action: None,
+            service_name: None,
+            dns_tag: None,
+            seen_count: 1,
+            remote_aliases: Vec::new(),
             first_seen_ms: 1,
             last_seen_ms: 1,
             active: true,

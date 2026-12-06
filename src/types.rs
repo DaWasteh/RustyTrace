@@ -13,6 +13,39 @@ pub fn current_timestamp_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Security / DNS transparency hint tagged onto live external connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DnsSecurityTag {
+    /// DNS-over-HTTPS (port 443 to a known public resolver).
+    DoH,
+    /// DNS-over-TLS (port 853).
+    DoT,
+    /// Public IP connection with no forward DNS record from a non-browser process.
+    DirectIp,
+}
+
+impl DnsSecurityTag {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            DnsSecurityTag::DoH => "DoH",
+            DnsSecurityTag::DoT => "DoT",
+            DnsSecurityTag::DirectIp => "DIRECT IP",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            DnsSecurityTag::DoH => {
+                "Encrypted DNS-over-HTTPS to a known public resolver (bypasses OS DNS cache)"
+            }
+            DnsSecurityTag::DoT => "Encrypted DNS-over-TLS (port 853)",
+            DnsSecurityTag::DirectIp => {
+                "Connected directly to a public IP with no cached forward DNS record"
+            }
+        }
+    }
+}
+
 /// Network direction
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Direction {

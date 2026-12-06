@@ -118,6 +118,14 @@ pub struct LiveConnection {
     pub has_byte_telemetry: bool,
     pub matched_rule_id: Option<u32>,
     pub matched_rule_action: Option<crate::types::RuleAction>,
+    #[serde(default)]
+    pub service_name: Option<String>,
+    #[serde(default)]
+    pub dns_tag: Option<crate::types::DnsSecurityTag>,
+    #[serde(default)]
+    pub seen_count: u32,
+    #[serde(default)]
+    pub remote_aliases: Vec<String>,
     pub first_seen_ms: u64,
     pub last_seen_ms: u64,
     pub active: bool,
@@ -1107,7 +1115,119 @@ pub fn infer_encryption_from_port(remote_port: u16, local_port: u16, proto: Prot
     }
 }
 
-/// Infer connection direction heuristically from local vs remote port.
+/// Well-known TCP/UDP port-to-service name lookup (offline, zero dependencies).
+pub fn port_service_name(port: u16, proto: ProtocolType) -> Option<&'static str> {
+    match (proto, port) {
+        (ProtocolType::Udp, 443) => Some("QUIC"),
+        (ProtocolType::Tcp, 443) => Some("HTTPS"),
+        (_, 80) => Some("HTTP"),
+        (_, 53) => Some("DNS"),
+        (_, 853) => Some("DoT"),
+        (_, 22) => Some("SSH"),
+        (_, 20) => Some("FTP-Data"),
+        (_, 21) => Some("FTP"),
+        (_, 23) => Some("Telnet"),
+        (_, 25) => Some("SMTP"),
+        (_, 67 | 68) => Some("DHCP"),
+        (_, 69) => Some("TFTP"),
+        (_, 110) => Some("POP3"),
+        (_, 123) => Some("NTP"),
+        (_, 135) => Some("RPC"),
+        (_, 137..=139) => Some("NetBIOS"),
+        (_, 143) => Some("IMAP"),
+        (_, 161 | 162) => Some("SNMP"),
+        (_, 389) => Some("LDAP"),
+        (_, 445) => Some("SMB"),
+        (_, 465) => Some("SMTPS"),
+        (_, 500) => Some("IKE"),
+        (_, 514) => Some("Syslog"),
+        (_, 587) => Some("SMTP-Sub"),
+        (_, 636) => Some("LDAPS"),
+        (_, 990) => Some("FTPS"),
+        (_, 993) => Some("IMAPS"),
+        (_, 995) => Some("POP3S"),
+        (_, 1194) => Some("OpenVPN"),
+        (_, 1433) => Some("MSSQL"),
+        (_, 1521) => Some("Oracle"),
+        (_, 1883) => Some("MQTT"),
+        (_, 1900) => Some("SSDP"),
+        (_, 2049) => Some("NFS"),
+        (_, 3306) => Some("MySQL"),
+        (_, 3389) => Some("RDP"),
+        (_, 3478 | 3479) => Some("STUN"),
+        (_, 4500) => Some("IPsec-NAT"),
+        (_, 5060 | 5061) => Some("SIP"),
+        (_, 5222 | 5228) => Some("XMPP"),
+        (_, 5353) => Some("mDNS"),
+        (_, 5355) => Some("LLMNR"),
+        (_, 5432) => Some("Postgres"),
+        (_, 5672) => Some("AMQP"),
+        (_, 5900) => Some("VNC"),
+        (_, 6379) => Some("Redis"),
+        (_, 6443) => Some("K8s-API"),
+        (_, 6881..=6889) => Some("BitTorrent"),
+        (_, 8000 | 8080 | 8081) => Some("HTTP-Alt"),
+        (_, 8443) => Some("HTTPS-Alt"),
+        (_, 8883) => Some("MQTTS"),
+        (_, 9000) => Some("App/HTTP"),
+        (_, 9090) => Some("Prometheus"),
+        (_, 9200) => Some("Elastic"),
+        (_, 11211) => Some("Memcached"),
+        (_, 25565) => Some("Minecraft"),
+        (_, 27017) => Some("MongoDB"),
+        (_, 27015..=27036) => Some("Steam/Game"),
+        (ProtocolType::Udp, 51820) => Some("WireGuard"),
+        _ => None,
+    }
+}
+
+/// Format a port with optional known service tag (`"443 · HTTPS"` or `"54122"`).
+pub fn format_port_service(port: u16, proto: ProtocolType) -> String {
+    match port_service_name(port, proto) {
+        Some(svc) => format!("{port} · {svc}"),
+        None => port.to_string(),
+    }
+}
+
+/// Refine `RawConnection::direction` across a snapshot using active `LISTEN` sockets
+/// (handles user-space listening ports ≥ 1024 such as 3000, 3389 RDP, 8080, and game servers).
+pub fn resolve_listener_directions(conns: &mut [RawConnection]) {
+    use std::collections::HashSet;
+    let mut pid_listeners: HashSet<(u32, u16, ProtocolType)> = HashSet::new();
+    let mut exact_listeners: HashSet<(String, u16, ProtocolType)> = HashSet::new();
+    let mut any_listeners: HashSet<(u16, ProtocolType)> = HashSet::new();
+
+    for c in conns.iter() {
+        if c.state == SocketState::Listen && c.local_port > 0 {
+            pid_listeners.insert((c.pid, c.local_port, c.protocol));
+            let ip_clean = c.local_ip.trim();
+            if ip_clean == "0.0.0.0" || ip_clean == "::" || ip_clean == "[::]" {
+                any_listeners.insert((c.local_port, c.protocol));
+            } else {
+                exact_listeners.insert((ip_clean.to_string(), c.local_port, c.protocol));
+            }
+        }
+    }
+
+    for c in conns.iter_mut() {
+        if c.state.is_listening() || c.remote_port == 0 {
+            c.direction = Direction::Inbound;
+            continue;
+        }
+        let is_inbound_listener = pid_listeners.contains(&(c.pid, c.local_port, c.protocol))
+            || exact_listeners.contains(&(c.local_ip.clone(), c.local_port, c.protocol))
+            || any_listeners.contains(&(c.local_port, c.protocol));
+        if is_inbound_listener {
+            // For loopback self-connections (client port high, server port listening),
+            // only mark the side whose local_port matches the listener.
+            c.direction = Direction::Inbound;
+        } else {
+            c.direction = infer_direction(c.local_port, c.remote_port);
+        }
+    }
+}
+
+/// Infer connection direction heuristically from local vs remote port (fallback when no listener matches).
 pub fn infer_direction(local_port: u16, remote_port: u16) -> Direction {
     if remote_port == 0 {
         return Direction::Inbound;
@@ -1116,8 +1236,13 @@ pub fn infer_direction(local_port: u16, remote_port: u16) -> Direction {
         Direction::Outbound
     } else if local_port < 1024 && remote_port >= 1024 {
         Direction::Inbound
-    } else if remote_port <= 1024 || matches!(remote_port, 3000..=3999 | 5000..=5999 | 8000..=8999 | 27015..=27050) {
+    } else if remote_port < 1024 && local_port >= 1024 {
         Direction::Outbound
+    } else if local_port < 49152
+        && remote_port >= 49152
+        && port_service_name(local_port, ProtocolType::Tcp).is_some()
+    {
+        Direction::Inbound
     } else {
         Direction::Outbound
     }

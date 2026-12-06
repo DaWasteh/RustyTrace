@@ -109,6 +109,7 @@ pub struct RemoteDestSummary {
     pub top_app_path: String,
     pub ports: Vec<u16>,
     pub active_connections: usize,
+    pub seen_count: u32,
     pub bytes_sent: u64,
     pub bytes_recv: u64,
     pub tx_rate_bps: f64,
@@ -252,6 +253,9 @@ pub struct TelemetrySnapshot {
     pub active_udp_count: usize,
     pub listening_count: usize,
     pub established_count: usize,
+    pub inbound_count: usize,
+    pub outbound_count: usize,
+    pub total_connections_seen: u64,
 
     // Firewall & Rules
     pub rules: Vec<AccessRule>,
@@ -260,8 +264,9 @@ pub struct TelemetrySnapshot {
     pub firewall_events: Vec<FirewallEvent>,
     pub sockets_killed: u64,
 
-    // DNS Cache snapshot
+    // DNS Cache snapshot & offline observation log
     pub dns_entries: Vec<DnsCacheEntry>,
+    pub dns_observations: Vec<dns_cache::DnsObservation>,
 
     // TMOG Extended Views
     pub app_history_since_ms: u64,
@@ -351,12 +356,16 @@ impl Default for TelemetrySnapshot {
             active_udp_count: 0,
             listening_count: 0,
             established_count: 0,
+            inbound_count: 0,
+            outbound_count: 0,
+            total_connections_seen: 0,
             rules: Vec::new(),
             rule_states: HashMap::new(),
             firewall_summary: FirewallBackendSummary::default(),
             firewall_events: Vec::new(),
             sockets_killed: 0,
             dns_entries: Vec::new(),
+            dns_observations: Vec::new(),
             app_history_since_ms: current_timestamp_ms(),
             app_history: Vec::new(),
             flight_frames: Vec::new(),
@@ -461,6 +470,7 @@ pub struct TelemetryHub {
     worker: Option<std::thread::JoinHandle<()>>,
     pub disk_analyzer: DiskAnalyzerHandle,
     pub benchmarks: benchmark::BenchmarkRunner,
+    pub traceroute: crate::traceroute::TracerouteRunner,
 }
 
 pub type DiskAnalyzerHandle = disk_analyzer::DiskAnalyzer;
@@ -491,6 +501,7 @@ impl TelemetryHub {
             worker,
             disk_analyzer: disk_analyzer::DiskAnalyzer::new(),
             benchmarks: benchmark::BenchmarkRunner::new(),
+            traceroute: crate::traceroute::TracerouteRunner::new(),
         }
     }
 
@@ -648,6 +659,8 @@ fn run_hub_loop(
     // Connection state tracker (active + closed history)
     let mut conn_state: HashMap<String, PrevConnState> = HashMap::new();
     let mut seen_conn_keys_for_history: HashSet<String> = HashSet::new();
+    let mut dest_seen_counts: HashMap<String, u32> = HashMap::new();
+    let mut total_connections_seen: u64 = 0;
     let mut net_session_rx: u64 = 0;
     let mut net_session_tx: u64 = 0;
 
@@ -990,8 +1003,9 @@ fn run_hub_loop(
             );
         }
 
-        // 4. Poll live network connections & enrich with DNS, provider, rates, rule match!
-        let raw_conns = net_mon.poll_connections();
+        // 4. Poll live network connections, refine direction against LISTEN sockets & enrich
+        let mut raw_conns = net_mon.poll_connections();
+        platform::resolve_listener_directions(&mut raw_conns);
         let mut current_keys: HashSet<String> = HashSet::with_capacity(raw_conns.len());
         let mut pid_net_stats: HashMap<u32, (u64, u64, f64, f64, usize, HashSet<String>, u64, u64, u64)> =
             HashMap::new();
@@ -1041,6 +1055,44 @@ fn run_hub_loop(
             let matched = firewall.engine.evaluate_flow(&fq);
             let is_new_for_hist =
                 !rc.state.is_listening() && seen_conn_keys_for_history.insert(rc.key.clone());
+            let seen_count = if !rc.state.is_listening() && rc.remote_port != 0 {
+                if is_new_for_hist {
+                    total_connections_seen = total_connections_seen.saturating_add(1);
+                    if dest_seen_counts.len() > 16_384 && !dest_seen_counts.contains_key(&rc.remote_ip) {
+                        dest_seen_counts.retain(|_, v| *v > 1);
+                    }
+                    let c_ref = dest_seen_counts.entry(rc.remote_ip.clone()).or_insert(0);
+                    *c_ref = c_ref.saturating_add(1);
+                    *c_ref
+                } else {
+                    dest_seen_counts.get(&rc.remote_ip).copied().unwrap_or(1)
+                }
+            } else {
+                0
+            };
+            let service_name = if rc.remote_port != 0 {
+                platform::port_service_name(rc.remote_port, rc.protocol)
+                    .or_else(|| platform::port_service_name(rc.local_port, rc.protocol))
+                    .map(str::to_string)
+            } else {
+                platform::port_service_name(rc.local_port, rc.protocol).map(str::to_string)
+            };
+            let dns_tag = if rc.state.is_listening() {
+                None
+            } else {
+                dns_cache::classify_dns_tag(
+                    &rc.remote_ip,
+                    rc.remote_port,
+                    domain.as_deref(),
+                    is_local,
+                    &pname,
+                )
+            };
+            let remote_aliases = if rc.remote_port != 0 {
+                dns_cache::get_all_dns_names(&rc.remote_ip)
+            } else {
+                Vec::new()
+            };
 
             if !rc.state.is_listening() && rc.remote_port != 0 {
                 let ent = pid_net_stats.entry(rc.pid).or_insert_with(|| {
@@ -1090,6 +1142,10 @@ fn run_hub_loop(
                 has_byte_telemetry: rc.has_byte_telemetry,
                 matched_rule_id: matched.as_ref().map(|r| r.rule_id),
                 matched_rule_action: matched.as_ref().map(|r| r.action),
+                service_name,
+                dns_tag,
+                seen_count,
+                remote_aliases,
                 first_seen_ms: first_seen,
                 last_seen_ms: now_ms,
                 active: rc.state.is_active(),
@@ -1145,6 +1201,8 @@ fn run_hub_loop(
         let mut active_udp_count = 0usize;
         let mut listening_count = 0usize;
         let mut established_count = 0usize;
+        let mut inbound_count = 0usize;
+        let mut outbound_count = 0usize;
         for c in &connections {
             if !c.active {
                 continue;
@@ -1156,6 +1214,12 @@ fn run_hub_loop(
                     ProtocolType::Tcp => active_tcp_count += 1,
                     ProtocolType::Udp => active_udp_count += 1,
                     _ => {}
+                }
+                match c.direction {
+                    crate::types::Direction::Inbound => inbound_count += 1,
+                    crate::types::Direction::Outbound | crate::types::Direction::Bidirectional => {
+                        outbound_count += 1
+                    }
                 }
                 if c.state == platform::SocketState::Established {
                     established_count += 1;
@@ -1229,6 +1293,7 @@ fn run_hub_loop(
                             top_app_path: c.process_path.clone(),
                             ports: Vec::new(),
                             active_connections: 0,
+                            seen_count: dest_seen_counts.get(&c.remote_ip).copied().unwrap_or(1),
                             bytes_sent: 0,
                             bytes_recv: 0,
                             tx_rate_bps: 0.0,
@@ -1808,6 +1873,9 @@ fn run_hub_loop(
             active_udp_count,
             listening_count,
             established_count,
+            inbound_count,
+            outbound_count,
+            total_connections_seen,
             rules,
             rule_states: firewall.all_states(),
             firewall_summary: fw_summary,
@@ -1819,6 +1887,14 @@ fn run_hub_loop(
                 shared_snap
                     .read()
                     .map(|s| s.dns_entries.clone())
+                    .unwrap_or_default()
+            },
+            dns_observations: if tick % 3 == 1 {
+                dns_cache::snapshot_observations()
+            } else {
+                shared_snap
+                    .read()
+                    .map(|s| s.dns_observations.clone())
                     .unwrap_or_default()
             },
             app_history_since_ms: hist_since,

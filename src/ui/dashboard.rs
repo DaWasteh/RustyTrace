@@ -306,9 +306,11 @@ pub fn render(
                                 "Connections",
                                 &format!("{}", snap.active_tcp_count + snap.active_udp_count),
                                 &format!(
-                                    "{} TCP · {} UDP · {} lst",
+                                    "{} TCP · {} UDP · ↑{} ↓{} · {} listen",
                                     snap.active_tcp_count,
                                     snap.active_udp_count,
+                                    snap.outbound_count,
+                                    snap.inbound_count,
                                     snap.listening_count
                                 ),
                                 p.accent,

@@ -4,7 +4,7 @@ use crate::platform::{LiveConnection, SocketState};
 use crate::suffix_trie::{DomainSuffixTrieSet, RegexIndex};
 use crate::telemetry::{HubCommand, TelemetryHub, TelemetrySnapshot};
 use crate::trace_file::TraceFile;
-use crate::types::{ProtocolType, RuleAction, RuleDirection};
+use crate::types::{Direction, DnsSecurityTag, ProtocolType, RuleAction, RuleDirection};
 use crate::ui::charts::{badge_pill, format_bytes, format_rate_compact, format_time_hms};
 use crate::ui::theme::{mono, with_alpha, ThemePalette};
 use crate::ui::traffic_graph::{quick_block_row, OpenRuleRequest};
@@ -39,6 +39,22 @@ pub enum ConnSortCol {
     Rtt,
 }
 
+#[derive(Default)]
+pub struct ConnectionsViewAction {
+    pub open_rule: Option<OpenRuleRequest>,
+    pub goto_process_pid: Option<u32>,
+    pub goto_rule_id: Option<u32>,
+    pub load_trace: Option<TraceFile>,
+    pub close_trace: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnDirectionFilter {
+    All,
+    Outbound,
+    Inbound,
+}
+
 pub struct ConnectionsViewState {
     pub sub_tab: ConnSubTab,
     pub group_mode: ConnGroupMode,
@@ -46,17 +62,25 @@ pub struct ConnectionsViewState {
     pub active_only: bool,
     pub show_listening: bool,
     pub show_loopback: bool,
+    pub external_only: bool,
+    pub doh_or_direct_only: bool,
+    pub group_duplicates: bool,
+    pub dir_filter: ConnDirectionFilter,
+    pub adapter_filter: Option<String>,
     pub proto_filter: Option<ProtocolType>,
     pub blocked_only: bool,
     pub sort_col: ConnSortCol,
     pub sort_asc: bool,
     pub selected_key: Option<String>,
     pub dns_search: String,
+    pub dns_show_log: bool,
+    pub focus_search: bool,
     pub status_msg: Option<String>,
-    // Interactive DomainSuffixTrie + RegexIndex tester (preserves freak288 PyGuardDNS feature!)
+    // Interactive DomainSuffixTrie + RegexIndex tester
     pub trie_input: String,
     pub trie_test_domain: String,
     pub trie_entries: Vec<String>,
+    pub trie_error: Option<String>,
     pub trie_result: Option<String>,
     pub trie_set: DomainSuffixTrieSet,
     pub regex_index: RegexIndex,
@@ -82,16 +106,24 @@ impl Default for ConnectionsViewState {
             active_only: true,
             show_listening: false,
             show_loopback: false,
+            external_only: false,
+            doh_or_direct_only: false,
+            group_duplicates: false,
+            dir_filter: ConnDirectionFilter::All,
+            adapter_filter: None,
             proto_filter: None,
             blocked_only: false,
             sort_col: ConnSortCol::Rate,
             sort_asc: false,
             selected_key: None,
             dns_search: String::new(),
+            dns_show_log: false,
+            focus_search: false,
             status_msg: None,
             trie_input: String::new(),
             trie_test_domain: "ads.doubleclick.net".to_string(),
             trie_entries: defaults,
+            trie_error: None,
             trie_result: None,
             trie_set,
             regex_index,
@@ -118,7 +150,8 @@ pub fn render(
     state: &mut ConnectionsViewState,
     kill_existing: bool,
     loaded_trace: Option<&TraceFile>,
-) -> Option<OpenRuleRequest> {
+) -> ConnectionsViewAction {
+    let mut actions = ConnectionsViewAction::default();
     // Top sub-tab & action bar
     p.card_frame_compact().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -136,7 +169,7 @@ pub fn render(
                 ConnSubTab::DnsCache,
                 format!("DNS Cache ({})", snap.dns_entries.len()),
             );
-            ui.selectable_value(&mut state.sub_tab, ConnSubTab::DomainTrie, "Domain Trie / Regex");
+            ui.selectable_value(&mut state.sub_tab, ConnSubTab::DomainTrie, "Domain Matcher");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Export CSV").clicked() {
@@ -151,6 +184,31 @@ pub fn render(
                         Err(e) => state.status_msg = Some(format!("Save failed: {e}")),
                     }
                 }
+                if ui
+                    .small_button("Open .rtrace")
+                    .on_hover_text("Load and inspect a saved .rtrace capture file")
+                    .clicked()
+                {
+                    if let Some(path_str) = crate::platform::pick_open_file(
+                        "Open RustyTrace capture",
+                        "RustyTrace Capture (*.rtrace)\0*.rtrace\0JSON (*.json)\0*.json\0All files (*.*)\0*.*\0\0",
+                    ) {
+                        match TraceFile::load(std::path::Path::new(&path_str)) {
+                            Ok(tf) => {
+                                state.status_msg = Some(format!(
+                                    "Loaded {} flow(s) from {}",
+                                    tf.flows.len(),
+                                    path_str
+                                ));
+                                state.sub_tab = ConnSubTab::Connections;
+                                actions.load_trace = Some(tf);
+                            }
+                            Err(e) => {
+                                state.status_msg = Some(format!("Failed to load trace: {e}"));
+                            }
+                        }
+                    }
+                }
                 if ui.small_button("Clear Closed").clicked() {
                     hub.send(HubCommand::ClearClosedConnections);
                 }
@@ -161,6 +219,7 @@ pub fn render(
         }
     });
 
+    // If a `.rtrace` capture file is loaded, allow inspecting its recorded flows directly.
     if let Some(tf) = loaded_trace {
         ui.add_space(4.0);
         egui::Frame::none()
@@ -169,37 +228,139 @@ pub fn render(
             .rounding(5.0)
             .inner_margin(6.0)
             .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Loaded trace file: {} flows from {} ({})",
-                        tf.metadata.flow_count, tf.metadata.hostname, tf.metadata.created_at
-                    ))
-                    .size(11.0)
-                    .color(p.text),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Viewing trace file: {} flows · host {} · {}",
+                            tf.flows.len(),
+                            tf.metadata.hostname,
+                            tf.metadata.created_at
+                        ))
+                        .size(11.0)
+                        .strong()
+                        .color(p.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Return to Live").clicked() {
+                            actions.close_trace = true;
+                        }
+                    });
+                });
             });
+        if state.sub_tab == ConnSubTab::Connections {
+            ui.add_space(6.0);
+            render_trace_replay_table(ui, p, tf, state);
+            return actions;
+        }
     }
 
     ui.add_space(6.0);
 
-    let open_rule = match state.sub_tab {
+    match state.sub_tab {
         ConnSubTab::Connections => {
-            render_connections_tab(ui, p, snap, hub, state, kill_existing, false)
+            render_connections_tab(ui, p, snap, hub, state, kill_existing, false, &mut actions);
         }
         ConnSubTab::WebTraffic => {
-            render_connections_tab(ui, p, snap, hub, state, kill_existing, true)
+            render_connections_tab(ui, p, snap, hub, state, kill_existing, true, &mut actions);
         }
         ConnSubTab::DnsCache => {
-            render_dns_cache_tab(ui, p, snap, hub, state, kill_existing)
+            actions.open_rule = render_dns_cache_tab(ui, p, snap, hub, state, kill_existing);
         }
         ConnSubTab::DomainTrie => {
-            render_domain_trie_tab(ui, p, state)
+            actions.open_rule = render_domain_trie_tab(ui, p, state);
         }
-    };
+    }
 
-    open_rule
+    actions
 }
 
+fn render_trace_replay_table(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    tf: &TraceFile,
+    state: &mut ConnectionsViewState,
+) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .hint_text("Filter trace flows (multi-term: app ip port proto)...")
+                .desired_width(300.0),
+        );
+        if !state.search.is_empty() && ui.small_button("×").clicked() {
+            state.search.clear();
+        }
+    });
+    ui.add_space(4.0);
+    let terms: Vec<String> = state
+        .search
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    let rows: Vec<_> = tf
+        .flows
+        .iter()
+        .filter(|f| {
+            terms.iter().all(|t| {
+                f.process_name.to_lowercase().contains(t)
+                    || f.process_pid.to_string().contains(t)
+                    || f.remote_ip.to_lowercase().contains(t)
+                    || f.local_ip.to_lowercase().contains(t)
+                    || f.remote_port.to_string().contains(t)
+                    || f.protocol.to_string().to_lowercase().contains(t)
+                    || f.direction.to_lowercase().contains(t)
+            })
+        })
+        .collect();
+    ui.label(
+        egui::RichText::new(format!("Showing {} of {} recorded flow(s)", rows.len(), tf.flows.len()))
+            .font(mono(10.0))
+            .color(p.text_dim),
+    );
+    ui.add_space(2.0);
+    p.card_frame_compact().show(ui, |ui| {
+        egui::Frame::none()
+            .fill(p.header_bg)
+            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_sized([155.0, 18.0], egui::Label::new(egui::RichText::new("Application / PID").font(mono(10.0)).color(p.text_muted)));
+                    ui.add_sized([50.0, 18.0], egui::Label::new(egui::RichText::new("Proto").font(mono(10.0)).color(p.text_muted)));
+                    ui.add_sized([74.0, 18.0], egui::Label::new(egui::RichText::new("Direction").font(mono(10.0)).color(p.text_muted)));
+                    ui.add_sized([140.0, 18.0], egui::Label::new(egui::RichText::new("Local").font(mono(10.0)).color(p.text_muted)));
+                    ui.add_sized([140.0, 18.0], egui::Label::new(egui::RichText::new("Remote").font(mono(10.0)).color(p.text_muted)));
+                    ui.add_sized([72.0, 18.0], egui::Label::new(egui::RichText::new("Sent").font(mono(10.0)).color(p.text_muted)));
+                    ui.add_sized([72.0, 18.0], egui::Label::new(egui::RichText::new("Recv").font(mono(10.0)).color(p.text_muted)));
+                    ui.label(egui::RichText::new("Encryption").font(mono(10.0)).color(p.text_muted));
+                });
+            });
+        egui::ScrollArea::both()
+            .max_height(ui.available_height().max(240.0))
+            .auto_shrink([false, false])
+            .show_rows(ui, 24.0, rows.len(), |ui, range| {
+                for idx in range {
+                    let f = rows[idx];
+                    let bg = p.row_bg(false, false, idx % 2 == 1);
+                    egui::Frame::none()
+                        .fill(bg)
+                        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([155.0, 18.0], egui::Label::new(egui::RichText::new(format!("{} ({})", f.process_name, f.process_pid)).size(10.5)).truncate());
+                                ui.add_sized([50.0, 18.0], egui::Label::new(egui::RichText::new(f.protocol.to_string()).font(mono(10.0)).color(p.accent)));
+                                ui.add_sized([74.0, 18.0], egui::Label::new(egui::RichText::new(&f.direction).font(mono(9.5)).color(if f.direction.eq_ignore_ascii_case("INBOUND") { p.amber } else { p.cyan })));
+                                ui.add_sized([140.0, 18.0], egui::Label::new(egui::RichText::new(format!("{}:{}", f.local_ip, f.local_port)).font(mono(9.5)).color(p.text_muted)).truncate());
+                                ui.add_sized([140.0, 18.0], egui::Label::new(egui::RichText::new(format!("{}:{}", f.remote_ip, f.remote_port)).font(mono(9.5))).truncate());
+                                ui.add_sized([72.0, 18.0], egui::Label::new(egui::RichText::new(format_bytes(f.metrics.bytes_sent)).font(mono(9.5)).color(p.text_muted)));
+                                ui.add_sized([72.0, 18.0], egui::Label::new(egui::RichText::new(format_bytes(f.metrics.bytes_received)).font(mono(9.5)).color(p.text_muted)));
+                                ui.label(egui::RichText::new(f.encryption_type.to_string()).font(mono(9.5)).color(p.text_dim));
+                            });
+                        });
+                }
+            });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_connections_tab(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -208,14 +369,19 @@ fn render_connections_tab(
     state: &mut ConnectionsViewState,
     kill_existing: bool,
     web_only: bool,
-) -> Option<OpenRuleRequest> {
+    actions: &mut ConnectionsViewAction,
+) {
     // Filter row
     ui.horizontal_wrapped(|ui| {
-        ui.add(
+        let search_resp = ui.add(
             egui::TextEdit::singleline(&mut state.search)
-                .hint_text("Search app, PID, IP, domain, provider, port...")
-                .desired_width(250.0),
+                .hint_text("Search (multi-term: chrome 443 https)...")
+                .desired_width(235.0),
         );
+        if state.focus_search {
+            search_resp.request_focus();
+            state.focus_search = false;
+        }
         if !state.search.is_empty() && ui.small_button("×").clicked() {
             state.search.clear();
         }
@@ -224,21 +390,84 @@ fn render_connections_tab(
         ui.selectable_value(&mut state.group_mode, ConnGroupMode::ByApp, "By App");
         ui.selectable_value(&mut state.group_mode, ConnGroupMode::ByIp, "By IP");
         ui.separator();
-        ui.checkbox(&mut state.active_only, "Active only");
+        ui.checkbox(&mut state.active_only, "Active");
         if !web_only {
             ui.checkbox(&mut state.show_listening, "Listening");
         }
-        ui.checkbox(&mut state.show_loopback, "Loopback");
+        ui.checkbox(&mut state.external_only, "External only")
+            .on_hover_text("Hide LAN, loopback, link-local, and multicast addresses");
+        if !state.external_only {
+            ui.checkbox(&mut state.show_loopback, "Loopback");
+        }
         ui.checkbox(&mut state.blocked_only, "Blocked");
+        ui.checkbox(&mut state.doh_or_direct_only, "DoH/Direct")
+            .on_hover_text("Show only DoH, DoT, or direct-IP (no forward DNS) connections");
+        if state.group_mode == ConnGroupMode::Flat {
+            ui.checkbox(&mut state.group_duplicates, "Collapse ×N")
+                .on_hover_text("Collapse multiple ephemeral sockets to the same destination into one row");
+        }
         ui.separator();
         ui.selectable_value(&mut state.proto_filter, None, "All");
         ui.selectable_value(&mut state.proto_filter, Some(ProtocolType::Tcp), "TCP");
         ui.selectable_value(&mut state.proto_filter, Some(ProtocolType::Udp), "UDP");
+        ui.separator();
+        ui.selectable_value(&mut state.dir_filter, ConnDirectionFilter::All, "↕");
+        ui.selectable_value(
+            &mut state.dir_filter,
+            ConnDirectionFilter::Outbound,
+            format!("↑{}", snap.outbound_count),
+        )
+        .on_hover_text("Outbound connections");
+        ui.selectable_value(
+            &mut state.dir_filter,
+            ConnDirectionFilter::Inbound,
+            format!("↓{}", snap.inbound_count),
+        )
+        .on_hover_text("Inbound connections (matched against active listeners)");
+
+        // Network adapter filter dropdown
+        if !snap.nics.is_empty() {
+            ui.separator();
+            let cur_lbl = state
+                .adapter_filter
+                .as_deref()
+                .unwrap_or("All Adapters");
+            egui::ComboBox::from_id_salt("conn_adapter_filter_cb")
+                .selected_text(egui::RichText::new(cur_lbl).size(10.0))
+                .width(108.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut state.adapter_filter, None, "All Adapters");
+                    for nic in &snap.nics {
+                        if nic.ips.is_empty() {
+                            continue;
+                        }
+                        ui.selectable_value(
+                            &mut state.adapter_filter,
+                            Some(nic.name.clone()),
+                            &nic.name,
+                        );
+                    }
+                });
+        }
     });
 
     ui.add_space(4.0);
 
-    let q = state.search.trim().to_lowercase();
+    // Precompute selected adapter bare IP strings (strip `/prefix`).
+    let adapter_ips: Option<Vec<String>> = state.adapter_filter.as_ref().and_then(|name| {
+        snap.nics.iter().find(|n| &n.name == name).map(|n| {
+            n.ips
+                .iter()
+                .map(|cidr| cidr.split('/').next().unwrap_or(cidr).to_lowercase())
+                .collect()
+        })
+    });
+
+    let terms: Vec<String> = state
+        .search
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
     let mut filtered: Vec<&LiveConnection> = snap
         .connections
         .iter()
@@ -255,6 +484,9 @@ fn render_connections_tab(
             } else if !state.show_listening && c.state.is_listening() {
                 return false;
             }
+            if state.external_only && c.is_local {
+                return false;
+            }
             if !state.show_loopback
                 && (c.remote_ip == "127.0.0.1"
                     || c.remote_ip == "::1"
@@ -268,23 +500,56 @@ fn render_connections_tab(
                     return false;
                 }
             }
+            match state.dir_filter {
+                ConnDirectionFilter::All => {}
+                ConnDirectionFilter::Outbound => {
+                    if c.direction == Direction::Inbound {
+                        return false;
+                    }
+                }
+                ConnDirectionFilter::Inbound => {
+                    if c.direction != Direction::Inbound {
+                        return false;
+                    }
+                }
+            }
+            if let Some(ref aips) = adapter_ips {
+                let loc = c.local_ip.to_lowercase();
+                if !aips.iter().any(|ip| ip == &loc) {
+                    return false;
+                }
+            }
             if state.blocked_only && c.matched_rule_action != Some(RuleAction::Block) {
                 return false;
             }
-            if !q.is_empty() {
-                let hit = c.process_name.to_lowercase().contains(&q)
-                    || c.process_path.to_lowercase().contains(&q)
-                    || c.pid.to_string().contains(&q)
-                    || c.remote_ip.to_lowercase().contains(&q)
-                    || c.local_ip.to_lowercase().contains(&q)
-                    || c.remote_port.to_string().contains(&q)
-                    || c.local_port.to_string().contains(&q)
-                    || c.provider.to_lowercase().contains(&q)
-                    || c.remote_domain
-                        .as_deref()
-                        .map(|d| d.to_lowercase().contains(&q))
-                        .unwrap_or(false);
-                if !hit {
+            if state.doh_or_direct_only && c.dns_tag.is_none() {
+                return false;
+            }
+            if !terms.is_empty() {
+                let all_hit = terms.iter().all(|q| {
+                    c.process_name.to_lowercase().contains(q)
+                        || c.process_path.to_lowercase().contains(q)
+                        || c.pid.to_string().contains(q)
+                        || c.remote_ip.to_lowercase().contains(q)
+                        || c.local_ip.to_lowercase().contains(q)
+                        || c.remote_port.to_string().contains(q)
+                        || c.local_port.to_string().contains(q)
+                        || c.provider.to_lowercase().contains(q)
+                        || c.protocol.to_string().to_lowercase().contains(q)
+                        || c.direction.to_string().to_lowercase().contains(q)
+                        || c.service_name
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(q))
+                        || c.dns_tag
+                            .is_some_and(|t| t.short_label().to_lowercase().contains(q))
+                        || c.remote_domain
+                            .as_deref()
+                            .is_some_and(|d| d.to_lowercase().contains(q))
+                        || c.remote_aliases
+                            .iter()
+                            .any(|a| a.to_lowercase().contains(q))
+                });
+                if !all_hit {
                     return false;
                 }
             }
@@ -321,10 +586,22 @@ fn render_connections_tab(
         directed.then_with(|| a.key.cmp(&b.key))
     });
 
+    let doh_cnt = filtered
+        .iter()
+        .filter(|c| matches!(c.dns_tag, Some(DnsSecurityTag::DoH | DnsSecurityTag::DoT)))
+        .count();
     ui.label(
         egui::RichText::new(format!(
-            "Showing {} connection(s)  ·  Mode: {}",
+            "Showing {} connection(s)  ·  ↑{} out · ↓{} in  ·  Session seen: {}  ·  {}  ·  {}",
             filtered.len(),
+            snap.outbound_count,
+            snap.inbound_count,
+            snap.total_connections_seen,
+            if doh_cnt > 0 {
+                format!("{doh_cnt} DoH/DoT")
+            } else {
+                "Click a row to inspect".to_string()
+            },
             snap.net_mode_label
         ))
         .font(mono(10.0))
@@ -332,19 +609,48 @@ fn render_connections_tab(
     );
     ui.add_space(2.0);
 
-    match state.group_mode {
-        ConnGroupMode::Flat => {
-            render_flat_table(ui, p, &filtered, hub, state, kill_existing, snap.elevated)
+    // Optional right-side Connection Detail Inspector drawer (when a row is selected)
+    let selected_conn: Option<LiveConnection> = state
+        .selected_key
+        .as_deref()
+        .and_then(|k| snap.connections.iter().find(|c| c.key == k))
+        .cloned();
+    let show_drawer = selected_conn.is_some() && ui.available_width() >= 900.0;
+    let drawer_w = 316.0;
+    let table_w = if show_drawer {
+        (ui.available_width() - drawer_w - 8.0).max(520.0)
+    } else {
+        ui.available_width()
+    };
+    let avail_h = ui.available_height().max(240.0);
+
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui(Vec2::new(table_w, avail_h), |ui| {
+            let or = match state.group_mode {
+                ConnGroupMode::Flat => {
+                    render_flat_table(ui, p, &filtered, hub, state, kill_existing, snap.elevated, actions)
+                }
+                ConnGroupMode::ByApp => {
+                    render_grouped_by_app(ui, p, &filtered, hub, kill_existing)
+                }
+                ConnGroupMode::ByIp => {
+                    render_grouped_by_ip(ui, p, &filtered, hub, kill_existing)
+                }
+            };
+            if or.is_some() {
+                actions.open_rule = or;
+            }
+        });
+        if let Some(ref sel) = selected_conn {
+            if show_drawer {
+                ui.add_space(4.0);
+                render_connection_inspector(ui, p, sel, hub, state, kill_existing, snap.elevated, drawer_w, avail_h, actions);
+            }
         }
-        ConnGroupMode::ByApp => {
-            render_grouped_by_app(ui, p, &filtered, hub, kill_existing)
-        }
-        ConnGroupMode::ByIp => {
-            render_grouped_by_ip(ui, p, &filtered, hub, kill_existing)
-        }
-    }
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_flat_table(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -353,8 +659,29 @@ fn render_flat_table(
     state: &mut ConnectionsViewState,
     kill_existing: bool,
     elevated: bool,
+    actions: &mut ConnectionsViewAction,
 ) -> Option<OpenRuleRequest> {
     let mut open_rule = None;
+
+    // Optionally collapse duplicate ephemeral sockets sharing (pid, local_ip, remote_ip, remote_port, proto, direction).
+    let mut display_rows: Vec<(&LiveConnection, usize)> = Vec::with_capacity(rows.len());
+    if state.group_duplicates {
+        let mut seen_idx: std::collections::HashMap<(u32, &str, &str, u16, ProtocolType, Direction), usize> =
+            std::collections::HashMap::new();
+        for &c in rows {
+            let gk = (c.pid, c.local_ip.as_str(), c.remote_ip.as_str(), c.remote_port, c.protocol, c.direction);
+            if let Some(&pos) = seen_idx.get(&gk) {
+                display_rows[pos].1 += 1;
+            } else {
+                seen_idx.insert(gk, display_rows.len());
+                display_rows.push((c, 1));
+            }
+        }
+    } else {
+        for &c in rows {
+            display_rows.push((c, 1));
+        }
+    }
 
     egui::Frame::none()
         .fill(p.card)
@@ -372,8 +699,8 @@ fn render_flat_table(
                         sort_hdr(ui, p, state, ConnSortCol::Proto, "Proto", 44.0);
                         sort_hdr(ui, p, state, ConnSortCol::State, "State", 84.0);
                         sort_hdr(ui, p, state, ConnSortCol::RemoteIp, "Remote IP", 122.0);
-                        sort_hdr(ui, p, state, ConnSortCol::Port, "Port", 46.0);
-                        sort_hdr(ui, p, state, ConnSortCol::Domain, "Domain / Provider", 180.0);
+                        sort_hdr(ui, p, state, ConnSortCol::Port, "Port / Svc", 86.0);
+                        sort_hdr(ui, p, state, ConnSortCol::Domain, "Domain / Provider", 176.0);
                         sort_hdr(ui, p, state, ConnSortCol::Rate, "Rate ↑/↓", 92.0);
                         sort_hdr(ui, p, state, ConnSortCol::Sent, "Sent", 66.0);
                         sort_hdr(ui, p, state, ConnSortCol::Recv, "Recv", 66.0);
@@ -391,9 +718,9 @@ fn render_flat_table(
             egui::ScrollArea::both()
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
-                .show_rows(ui, row_h, rows.len(), |ui, range| {
+                .show_rows(ui, row_h, display_rows.len(), |ui, range| {
                     for idx in range {
-                        let c = rows[idx];
+                        let (c, dup_count) = display_rows[idx];
                         let is_sel = state.selected_key.as_deref() == Some(c.key.as_str());
                         let is_blocked = c.matched_rule_action == Some(RuleAction::Block);
                         let base_row = p.row_bg(is_sel, false, idx % 2 == 1);
@@ -418,31 +745,80 @@ fn render_flat_table(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                                    // App + PID
-                                    let app_lbl = format!("{} ({})", c.process_name, c.pid);
-                                    if ui
+                                    // App + PID + Direction arrow
+                                    let dir_sym = if c.direction == Direction::Inbound {
+                                        "↓"
+                                    } else {
+                                        "↑"
+                                    };
+                                    let app_lbl = if dup_count > 1 {
+                                        format!("{dir_sym} {} ({}) ×{dup_count}", c.process_name, c.pid)
+                                    } else {
+                                        format!("{dir_sym} {} ({})", c.process_name, c.pid)
+                                    };
+                                    let app_resp = ui
                                         .add_sized(
                                             [140.0, 20.0],
                                             egui::Label::new(
                                                 egui::RichText::new(app_lbl)
                                                     .size(11.0)
-                                                    .color(if is_blocked { p.red } else { p.text }),
+                                                    .color(if is_blocked {
+                                                        p.red
+                                                    } else if c.direction == Direction::Inbound {
+                                                        p.amber
+                                                    } else {
+                                                        p.text
+                                                    }),
                                             )
                                             .truncate()
                                             .sense(egui::Sense::click()),
                                         )
                                         .on_hover_text(format!(
-                                            "{}\nLocal: {}:{}\nFirst seen: {}\nEncryption: {}",
+                                            "{}\nDirection: {}\nLocal: {}:{}\nFirst seen: {} · Seen: ×{}\nEncryption: {}\nClick to open Inspector · Right-click for menu",
                                             c.process_path,
+                                            c.direction,
                                             c.local_ip,
                                             c.local_port,
                                             format_time_hms(c.first_seen_ms),
+                                            c.seen_count.max(1),
                                             c.encryption
-                                        ))
-                                        .clicked()
-                                    {
+                                        ));
+                                    if app_resp.clicked() {
                                         state.selected_key = Some(c.key.clone());
                                     }
+                                    app_resp.context_menu(|ui| {
+                                        if ui.button("Inspect Connection").clicked() {
+                                            state.selected_key = Some(c.key.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Copy Remote IP:Port").clicked() {
+                                            ui.ctx().copy_text(format!("{}:{}", c.remote_ip, c.remote_port));
+                                            state.status_msg = Some(format!("Copied {}:{}", c.remote_ip, c.remote_port));
+                                            ui.close_menu();
+                                        }
+                                        if let Some(ref dom) = c.remote_domain {
+                                            if ui.button("Copy Domain").clicked() {
+                                                ui.ctx().copy_text(dom.clone());
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        if c.remote_port != 0 && !c.is_local && ui.button("Traceroute to IP").clicked() {
+                                            state.selected_key = Some(c.key.clone());
+                                            hub.traceroute.start(&c.remote_ip);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button(format!("Go to Process (PID {})", c.pid)).clicked() {
+                                            actions.goto_process_pid = Some(c.pid);
+                                            ui.close_menu();
+                                        }
+                                        if let Some(rid) = c.matched_rule_id {
+                                            if ui.button(format!("Go to Rule #{rid}")).clicked() {
+                                                actions.goto_rule_id = Some(rid);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
 
                                     // Proto
                                     let pcol = if c.protocol == ProtocolType::Udp {
@@ -481,54 +857,98 @@ fn render_flat_table(
                                         .truncate(),
                                     );
 
-                                    // Remote IP
+                                    // Remote IP (click also selects row for Inspector)
+                                    if ui
+                                        .add_sized(
+                                            [122.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(&c.remote_ip)
+                                                    .font(mono(10.5))
+                                                    .color(if c.is_local { p.text_muted } else { p.text }),
+                                            )
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.selected_key = Some(c.key.clone());
+                                    }
+
+                                    // Port + known service label
+                                    let port_lbl = if c.remote_port == 0 {
+                                        match c.service_name.as_deref() {
+                                            Some(svc) => format!(":{} · {svc}", c.local_port),
+                                            None => format!(":{}", c.local_port),
+                                        }
+                                    } else {
+                                        match c.service_name.as_deref() {
+                                            Some(svc) => format!("{} · {svc}", c.remote_port),
+                                            None => c.remote_port.to_string(),
+                                        }
+                                    };
                                     ui.add_sized(
-                                        [122.0, 20.0],
+                                        [86.0, 20.0],
                                         egui::Label::new(
-                                            egui::RichText::new(&c.remote_ip)
-                                                .font(mono(10.5))
-                                                .color(if c.is_local { p.text_muted } else { p.text }),
+                                            egui::RichText::new(port_lbl)
+                                                .font(mono(10.0))
+                                                .color(if c.service_name.is_some() { p.text } else { p.text_muted }),
                                         )
                                         .truncate(),
                                     );
 
-                                    // Port
-                                    ui.add_sized(
-                                        [46.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(if c.remote_port == 0 {
-                                                format!(":{}", c.local_port)
-                                            } else {
-                                                c.remote_port.to_string()
-                                            })
-                                            .font(mono(10.5))
-                                            .color(p.text_muted),
-                                        ),
-                                    );
-
-                                    // Domain / Provider
-                                    let dom_txt = match &c.remote_domain {
+                                    // Domain / Provider + optional DoH/DoT/Direct-IP or reconnect tag
+                                    let base_dom = match &c.remote_domain {
                                         Some(d) => d.clone(),
                                         None => c.provider.clone(),
                                     };
-                                    ui.add_sized(
-                                        [180.0, 20.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(&dom_txt)
-                                                .font(mono(10.0))
-                                                .color(if c.remote_domain.is_some() {
-                                                    p.cyan
-                                                } else {
-                                                    p.text_muted
-                                                }),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(format!(
-                                        "Domain: {}\nProvider: {}",
+                                    let dom_txt = match c.dns_tag {
+                                        Some(DnsSecurityTag::DoH) => format!("[DoH] {base_dom}"),
+                                        Some(DnsSecurityTag::DoT) => format!("[DoT] {base_dom}"),
+                                        Some(DnsSecurityTag::DirectIp) if c.seen_count >= 10 => {
+                                            format!("[IP ×{}] {base_dom}", c.seen_count)
+                                        }
+                                        Some(DnsSecurityTag::DirectIp) => format!("[IP] {base_dom}"),
+                                        None if c.seen_count >= 10 => {
+                                            format!("{base_dom} ×{}", c.seen_count)
+                                        }
+                                        None => base_dom,
+                                    };
+                                    let dom_col = match c.dns_tag {
+                                        Some(DnsSecurityTag::DoH | DnsSecurityTag::DoT) => p.amber,
+                                        _ if c.remote_domain.is_some() => p.cyan,
+                                        _ => p.text_muted,
+                                    };
+                                    let mut hover = format!(
+                                        "Domain: {}\nProvider: {}\nSeen this session: ×{}",
                                         c.remote_domain.as_deref().unwrap_or("—"),
-                                        c.provider
-                                    ));
+                                        c.provider,
+                                        c.seen_count.max(1)
+                                    );
+                                    if c.remote_aliases.len() > 1 {
+                                        hover.push_str(&format!(
+                                            "\nAliases: {}",
+                                            c.remote_aliases.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                                        ));
+                                    }
+                                    if let Some(tag) = c.dns_tag {
+                                        hover.push_str(&format!("\n{}: {}", tag.short_label(), tag.description()));
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            [176.0, 20.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(&dom_txt)
+                                                    .font(mono(10.0))
+                                                    .color(dom_col),
+                                            )
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text(hover)
+                                        .clicked()
+                                    {
+                                        state.selected_key = Some(c.key.clone());
+                                    }
 
                                     // Live Rate
                                     let rate_txt = if c.tx_rate_bps + c.rx_rate_bps > 0.0 {
@@ -911,10 +1331,22 @@ fn render_dns_cache_tab(
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut state.dns_search)
-                .hint_text("Search domain, IP, provider...")
-                .desired_width(260.0),
+                .hint_text("Search domain, alias, IP, provider...")
+                .desired_width(250.0),
         );
-        if ui.button("Clear Cache").clicked() {
+        ui.selectable_value(&mut state.dns_show_log, false, format!("Cache ({})", snap.dns_entries.len()));
+        ui.selectable_value(
+            &mut state.dns_show_log,
+            true,
+            format!("Observation Log ({})", snap.dns_observations.len()),
+        );
+        if ui.small_button("Export CSV").clicked() {
+            match export_dns_csv(&snap.dns_entries) {
+                Ok(path) => state.status_msg = Some(format!("DNS CSV saved: {path}")),
+                Err(e) => state.status_msg = Some(format!("DNS export failed: {e}")),
+            }
+        }
+        if ui.small_button("Clear Cache").clicked() {
             hub.send(HubCommand::ClearDnsCache);
         }
         ui.label(
@@ -929,15 +1361,55 @@ fn render_dns_cache_tab(
     });
     ui.add_space(6.0);
 
-    let q = state.dns_search.trim().to_lowercase();
+    let terms: Vec<String> = state
+        .dns_search
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+
+    if state.dns_show_log {
+        let obs_list: Vec<_> = snap
+            .dns_observations
+            .iter()
+            .filter(|o| {
+                terms.iter().all(|q| {
+                    o.domain.to_lowercase().contains(q)
+                        || o.ip.to_lowercase().contains(q)
+                        || o.provider.to_lowercase().contains(q)
+                        || o.record_type.to_lowercase().contains(q)
+                })
+            })
+            .collect();
+        p.card_frame_compact().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(ui.available_height().max(240.0))
+                .show_rows(ui, 24.0, obs_list.len(), |ui, range| {
+                    for i in range {
+                        let o = obs_list[i];
+                        ui.horizontal(|ui| {
+                            ui.add_sized([68.0, 20.0], egui::Label::new(egui::RichText::new(format_time_hms(o.timestamp_ms)).font(mono(9.5)).color(p.text_dim)));
+                            badge_pill(ui, o.record_type, p.purple);
+                            ui.add_sized([250.0, 20.0], egui::Label::new(egui::RichText::new(&o.domain).font(mono(10.5)).color(p.cyan)).truncate());
+                            ui.add_sized([150.0, 20.0], egui::Label::new(egui::RichText::new(&o.ip).font(mono(10.5))));
+                            ui.label(egui::RichText::new(&o.provider).size(10.5).color(p.text_muted));
+                        });
+                    }
+                });
+        });
+        return open_rule;
+    }
+
     let list: Vec<_> = snap
         .dns_entries
         .iter()
         .filter(|e| {
-            q.is_empty()
-                || e.primary_domain.to_lowercase().contains(&q)
-                || e.ip.to_lowercase().contains(&q)
-                || e.provider.to_lowercase().contains(&q)
+            terms.iter().all(|q| {
+                e.primary_domain.to_lowercase().contains(q)
+                    || e.all_domains.iter().any(|a| a.to_lowercase().contains(q))
+                    || e.ip.to_lowercase().contains(q)
+                    || e.provider.to_lowercase().contains(q)
+                    || e.record_type.to_lowercase().contains(q)
+            })
         })
         .collect();
 
@@ -948,21 +1420,42 @@ fn render_dns_cache_tab(
                 for i in range {
                     let e = list[i];
                     ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [250.0, 20.0],
+                        let alias_cnt = e.all_domains.len().saturating_sub(1);
+                        let dom_lbl = if alias_cnt > 0 {
+                            format!("{} (+{alias_cnt})", e.primary_domain)
+                        } else {
+                            e.primary_domain.clone()
+                        };
+                        let resp = ui.add_sized(
+                            [260.0, 20.0],
                             egui::Label::new(
-                                egui::RichText::new(&e.primary_domain)
+                                egui::RichText::new(dom_lbl)
                                     .font(mono(10.5))
                                     .color(p.cyan),
                             )
                             .truncate(),
                         );
+                        if alias_cnt > 0 {
+                            resp.on_hover_text(format!("All names / CNAMEs:\n{}", e.all_domains.join("\n")));
+                        }
                         ui.add_sized(
-                            [150.0, 20.0],
+                            [146.0, 20.0],
                             egui::Label::new(egui::RichText::new(&e.ip).font(mono(10.5))),
                         );
                         ui.add_sized(
-                            [130.0, 20.0],
+                            [42.0, 20.0],
+                            egui::Label::new(egui::RichText::new(e.record_type).font(mono(9.5)).color(p.purple)),
+                        );
+                        let ttl_txt = e
+                            .ttl_secs
+                            .map(|t| format!("{t}s"))
+                            .unwrap_or_else(|| "—".to_string());
+                        ui.add_sized(
+                            [48.0, 20.0],
+                            egui::Label::new(egui::RichText::new(ttl_txt).font(mono(9.5)).color(p.text_dim)),
+                        );
+                        ui.add_sized(
+                            [120.0, 20.0],
                             egui::Label::new(
                                 egui::RichText::new(&e.provider)
                                     .size(11.0)
@@ -1113,29 +1606,35 @@ fn export_connections_csv(conns: &[LiveConnection]) -> std::io::Result<String> {
         chrono::Local::now().format("%Y%m%d_%H%M%S")
     ));
     let mut out = String::from(
-        "pid,process_name,process_path,protocol,ip_version,state,local_ip,local_port,remote_ip,remote_port,domain,provider,bytes_sent,bytes_recv,tx_bps,rx_bps,rtt_ms,rule_action\n",
+        "pid,process_name,process_path,protocol,ip_version,direction,state,local_ip,local_port,remote_ip,remote_port,service,domain,provider,dns_tag,seen_count,bytes_sent,bytes_recv,tx_bps,rx_bps,rtt_ms,rule_action\n",
     );
     for c in conns {
         let dom = c.remote_domain.as_deref().unwrap_or("");
+        let svc = c.service_name.as_deref().unwrap_or("");
+        let dtag = c.dns_tag.map(DnsSecurityTag::short_label).unwrap_or("");
         let rtt = c.rtt_ms.map(|r| format!("{r:.1}")).unwrap_or_default();
         let act = c
             .matched_rule_action
             .map(|a| a.to_string())
             .unwrap_or_else(|| "ALLOW".to_string());
         out.push_str(&format!(
-            "{},\"{}\",\"{}\",{},{},{},{},{},{},{},\"{}\",\"{}\",{},{},{:.1},{:.1},{},{}\n",
+            "{},\"{}\",\"{}\",{},{},{},{},{},{},{},{},\"{}\",\"{}\",\"{}\",\"{}\",{},{},{},{:.1},{:.1},{},{}\n",
             c.pid,
             c.process_name.replace('"', "\"\""),
             c.process_path.replace('"', "\"\""),
             c.protocol,
             c.ip_version,
+            c.direction,
             c.state.label(),
             c.local_ip,
             c.local_port,
             c.remote_ip,
             c.remote_port,
+            svc.replace('"', "\"\""),
             dom.replace('"', "\"\""),
             c.provider.replace('"', "\"\""),
+            dtag,
+            c.seen_count,
             c.bytes_sent,
             c.bytes_recv,
             c.tx_rate_bps,
@@ -1146,6 +1645,324 @@ fn export_connections_csv(conns: &[LiveConnection]) -> std::io::Result<String> {
     }
     std::fs::write(&path, out)?;
     Ok(path.display().to_string())
+}
+
+fn export_dns_csv(entries: &[crate::dns_cache::DnsCacheEntry]) -> std::io::Result<String> {
+    let mut path = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    path.push(format!(
+        "rustytrace_dns_cache_{}.csv",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    ));
+    let mut out = String::from("primary_domain,ip,record_type,ttl_secs,provider,source,all_aliases\n");
+    for e in entries {
+        let ttl = e.ttl_secs.map(|t| t.to_string()).unwrap_or_default();
+        let aliases = e.all_domains.join("; ");
+        out.push_str(&format!(
+            "\"{}\",{},{},{},\"{}\",\"{}\",\"{}\"\n",
+            e.primary_domain.replace('"', "\"\""),
+            e.ip,
+            e.record_type,
+            ttl,
+            e.provider.replace('"', "\"\""),
+            e.source,
+            aliases.replace('"', "\"\""),
+        ));
+    }
+    std::fs::write(&path, out)?;
+    Ok(path.display().to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_connection_inspector(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    c: &LiveConnection,
+    hub: &TelemetryHub,
+    state: &mut ConnectionsViewState,
+    kill_existing: bool,
+    elevated: bool,
+    width: f32,
+    height: f32,
+    actions: &mut ConnectionsViewAction,
+) {
+    ui.allocate_ui(Vec2::new(width, height), |ui| {
+        p.card_frame_compact().show(ui, |ui| {
+            ui.set_width((width - 14.0).max(200.0));
+            ui.set_min_height((height - 14.0).max(200.0));
+            egui::ScrollArea::vertical()
+                .max_height((height - 16.0).max(180.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Connection Inspector")
+                                .strong()
+                                .size(12.5)
+                                .color(p.accent),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Close inspector").clicked() {
+                                state.selected_key = None;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    let dir_col = if c.direction == Direction::Inbound { p.amber } else { p.cyan };
+                    ui.horizontal_wrapped(|ui| {
+                        badge_pill(
+                            ui,
+                            if c.direction == Direction::Inbound { "↓ INBOUND" } else { "↑ OUTBOUND" },
+                            dir_col,
+                        );
+                        badge_pill(ui, c.state.label(), if c.active { p.green } else { p.text_dim });
+                        if let Some(tag) = c.dns_tag {
+                            badge_pill(ui, tag.short_label(), p.amber).on_hover_text(tag.description());
+                        }
+                        if c.seen_count >= 2 {
+                            badge_pill(
+                                ui,
+                                &format!("×{} seen", c.seen_count),
+                                if c.seen_count >= 10 { p.amber } else { p.accent },
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let copy_row = |ui: &mut egui::Ui, label: &str, val: &str| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [62.0, 16.0],
+                                egui::Label::new(egui::RichText::new(label).font(mono(9.2)).color(p.text_dim)),
+                            );
+                            let resp = ui.add(
+                                egui::Label::new(egui::RichText::new(val).font(mono(9.8)).color(p.text))
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                            );
+                            if resp.on_hover_text(format!("{val}\nClick to copy")).clicked() {
+                                ui.ctx().copy_text(val.to_string());
+                            }
+                        });
+                    };
+
+                    copy_row(ui, "Process", &format!("{} (PID {})", c.process_name, c.pid));
+                    if !c.process_path.is_empty() {
+                        copy_row(ui, "Path", &c.process_path);
+                    }
+                    copy_row(ui, "Local", &format!("{}:{}", c.local_ip, c.local_port));
+                    copy_row(ui, "Remote", &format!("{}:{}", c.remote_ip, c.remote_port));
+                    if let Some(ref svc) = c.service_name {
+                        copy_row(ui, "Service", &format!("{svc} ({})", c.protocol));
+                    } else {
+                        copy_row(ui, "Proto", &format!("{} (IPv{})", c.protocol, c.ip_version));
+                    }
+                    if let Some(ref dom) = c.remote_domain {
+                        copy_row(ui, "Domain", dom);
+                    }
+                    copy_row(ui, "Provider", &c.provider);
+                    copy_row(ui, "Crypto", &c.encryption.to_string());
+                    copy_row(
+                        ui,
+                        "Traffic",
+                        &format!("↑{} / ↓{}", format_bytes(c.bytes_sent), format_bytes(c.bytes_recv)),
+                    );
+                    if let Some(rtt) = c.rtt_ms {
+                        copy_row(ui, "RTT", &format!("{rtt:.1} ms"));
+                    }
+                    copy_row(
+                        ui,
+                        "Seen",
+                        &format!("{} → {}", format_time_hms(c.first_seen_ms), format_time_hms(c.last_seen_ms)),
+                    );
+
+                    if c.remote_aliases.len() > 1 {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("DNS Aliases ({})", c.remote_aliases.len()))
+                                .font(mono(9.5))
+                                .color(p.text_muted),
+                        );
+                        for alias in c.remote_aliases.iter().take(6) {
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("  {alias}"))
+                                            .font(mono(9.2))
+                                            .color(p.cyan),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("Click to copy")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(alias.clone());
+                            }
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Go to Process").clicked() {
+                            actions.goto_process_pid = Some(c.pid);
+                        }
+                        if let Some(rid) = c.matched_rule_id {
+                            if ui.small_button(format!("Rule #{rid}")).clicked() {
+                                actions.goto_rule_id = Some(rid);
+                            }
+                        }
+                        if !c.is_local && c.remote_port != 0 {
+                            let url = format!("https://ipinfo.io/{}", c.remote_ip);
+                            ui.hyperlink_to("ipinfo.io ↗", url)
+                                .on_hover_text("Open IP lookup in your browser (manual click only)");
+                        }
+                    });
+
+                    if c.remote_port != 0 {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        let apath = if c.process_path.is_empty() {
+                            c.process_name.as_str()
+                        } else {
+                            c.process_path.as_str()
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Block App→IP").clicked() {
+                                let rule = AccessRule::new_app_ip(
+                                    hub.next_rule_id(),
+                                    apath,
+                                    &c.process_name,
+                                    &c.remote_ip,
+                                    RuleAction::Block,
+                                    RuleDirection::Both,
+                                    None,
+                                );
+                                hub.send(HubCommand::UpsertRule { rule, kill_existing });
+                            }
+                            if ui.small_button("Temp 15m").clicked() {
+                                let rule = AccessRule::new_app_ip(
+                                    hub.next_rule_id(),
+                                    apath,
+                                    &c.process_name,
+                                    &c.remote_ip,
+                                    RuleAction::Block,
+                                    RuleDirection::Both,
+                                    Some(900),
+                                );
+                                hub.send(HubCommand::UpsertRule { rule, kill_existing });
+                            }
+                            if ui.small_button("Custom Rule…").clicked() {
+                                actions.open_rule = Some(OpenRuleRequest {
+                                    process_path: apath.to_string(),
+                                    process_name: c.process_name.clone(),
+                                    remote_ip: Some(c.remote_ip.clone()),
+                                    remote_domain: c.remote_domain.clone(),
+                                    remote_port: Some(c.remote_port),
+                                });
+                            }
+                            if elevated && c.protocol == ProtocolType::Tcp && c.active {
+                                if ui.small_button("Kill Socket").clicked() {
+                                    hub.send(HubCommand::KillTcpConnection {
+                                        local_ip: c.local_ip.clone(),
+                                        local_port: c.local_port,
+                                        remote_ip: c.remote_ip.clone(),
+                                        remote_port: c.remote_port,
+                                    });
+                                }
+                            }
+                        });
+
+                        // On-demand native traceroute section
+                        if !c.is_local {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            let trace_snap = hub.traceroute.cached_for(&c.remote_ip);
+                            let running_this = trace_snap.as_ref().is_some_and(|t| t.running);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Traceroute")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if running_this {
+                                        if ui.small_button("Stop").clicked() {
+                                            hub.traceroute.cancel();
+                                        }
+                                        ui.spinner();
+                                    } else if ui
+                                        .small_button(if trace_snap.is_some() { "Re-run" } else { "Trace Route" })
+                                        .on_hover_text("Run native system traceroute (user-triggered)")
+                                        .clicked()
+                                    {
+                                        hub.traceroute.start(&c.remote_ip);
+                                    }
+                                });
+                            });
+                            if let Some(ts) = trace_snap {
+                                if let Some(ref err) = ts.error {
+                                    ui.label(egui::RichText::new(err).font(mono(9.2)).color(p.red));
+                                } else if ts.hops.is_empty() && ts.running {
+                                    ui.label(
+                                        egui::RichText::new("Probing hops…")
+                                            .font(mono(9.2))
+                                            .color(p.text_dim),
+                                    );
+                                } else {
+                                    ui.add_space(3.0);
+                                    for h in &ts.hops {
+                                        let rtt_s = h
+                                            .rtt_ms
+                                            .map(|r| {
+                                                if r < 1.0 {
+                                                    "<1ms".to_string()
+                                                } else {
+                                                    format!("{r:.0}ms")
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "*".to_string());
+                                        let label = match (&h.ip, &h.hostname) {
+                                            (Some(ip), Some(host)) => format!("{ip} ({host})"),
+                                            (Some(ip), None) => format!("{ip} · {}", h.provider),
+                                            (None, _) => "* (timeout)".to_string(),
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                [20.0, 15.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!("{:>2}", h.hop))
+                                                        .font(mono(8.8))
+                                                        .color(p.text_dim),
+                                                ),
+                                            );
+                                            ui.add_sized(
+                                                [40.0, 15.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new(rtt_s)
+                                                        .font(mono(8.8))
+                                                        .color(if h.timed_out { p.text_dim } else { p.green }),
+                                                ),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(label)
+                                                        .font(mono(8.8))
+                                                        .color(if h.timed_out { p.text_dim } else { p.text }),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        });
+    });
 }
 
 fn save_rtrace_snapshot(conns: &[LiveConnection]) -> Result<String, String> {

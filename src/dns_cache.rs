@@ -26,19 +26,47 @@ const DNS_NAME_PRIORITY_TOKENS: &[&str] = &[
     "netflix.com",
     "nflxvideo.net",
     "nflximg.net",
+    "nflxso.net",
+    "nflxext.com",
     "tiktokcdn.com",
     "tiktokv.com",
     "tiktok.com",
+    "byteoversea.com",
+    "ibyteimg.com",
+    "muscdn.com",
+    "disneyplus.com",
+    "disneystreaming.com",
+    "bamgrid.com",
+    "primevideo.com",
+    "amazonvideo.com",
+    "media-amazon.com",
+    "hbomax.com",
+    "max.com",
+    "hbo.com",
+    "hulu.com",
+    "hulustream.com",
+    "peacocktv.com",
+    "paramountplus.com",
+    "pluto.tv",
+    "crunchyroll.com",
+    "vimeo.com",
+    "vimeocdn.com",
+    "dailymotion.com",
+    "kick.com",
+    "rumble.com",
+    "streamable.com",
     // Social / Messaging
     "fbcdn.net",
     "facebook.com",
     "instagram.com",
+    "cdninstagram.com",
     "whatsapp.net",
     "video.twimg.com",
     "twimg.com",
     "twitter.com",
     "x.com",
     "redditmedia.com",
+    "redditstatic.com",
     "reddit.com",
     "redd.it",
     "telegram.org",
@@ -55,6 +83,10 @@ const DNS_NAME_PRIORITY_TOKENS: &[&str] = &[
     "riotgames.com",
     "battle.net",
     "akamaihd.net",
+    "akamaized.net",
+    "edgesuite.net",
+    "edgekey.net",
+    "akadns.net",
     // Dev & Cloud
     "github.com",
     "githubusercontent.com",
@@ -70,14 +102,19 @@ const DNS_NAME_PRIORITY_TOKENS: &[&str] = &[
     "cloudflarestream.com",
     "cloudfront.net",
     "cloudflare.com",
+    "cdnjs.cloudflare.com",
     "azureedge.net",
     "trafficmanager.net",
+    "msecnd.net",
     "fastly.net",
+    "fastlylb.net",
     "cdn77.org",
     "b-cdn.net",
+    "bunnycdn.com",
     "bunny.net",
     "jsdelivr.net",
     "unpkg.com",
+    "wp.com",
     // General CDN patterns
     "cdn",
     "hls",
@@ -106,12 +143,38 @@ const BROWSER_PROCESS_NAMES: &[&str] = &[
     "browser.exe",
     "chrome",
     "google-chrome",
+    "google-chrome-stable",
     "chromium",
+    "chromium-browser",
     "msedge",
+    "microsoft-edge",
     "firefox",
+    "firefox-bin",
     "brave",
+    "brave-browser",
+    "opera",
+    "vivaldi",
+    "vivaldi-bin",
+    "librewolf",
     "safari",
 ];
+
+/// Metadata per cached IP: (ttl_secs, record_type)
+static DNS_IP_META: LazyLock<RwLock<HashMap<String, (Option<u32>, &'static str)>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Timestamped offline observation log of newly discovered `(timestamp_ms, ip, domain, record_type)` mappings.
+static DNS_OBSERVATION_LOG: LazyLock<Mutex<(VecDeque<DnsObservation>, HashSet<(String, String)>)>> =
+    LazyLock::new(|| Mutex::new((VecDeque::with_capacity(256), HashSet::new())));
+
+#[derive(Debug, Clone)]
+pub struct DnsObservation {
+    pub timestamp_ms: u64,
+    pub ip: String,
+    pub domain: String,
+    pub record_type: &'static str,
+    pub provider: String,
+}
 
 /// Cached DNS name mappings: IP -> list of (name, rank)
 static DNS_NAME_CACHE: LazyLock<RwLock<HashMap<String, Vec<(String, u32)>>>> =
@@ -147,6 +210,8 @@ pub struct DnsCacheEntry {
     pub all_domains: Vec<String>,
     pub provider: String,
     pub source: &'static str,
+    pub record_type: &'static str,
+    pub ttl_secs: Option<u32>,
 }
 
 /// Rank a DNS name by priority (lower = higher priority)
@@ -171,7 +236,9 @@ pub fn ensure_reverse_dns_worker() {
             .name(format!("rt-rdns-{idx}"))
             .spawn(|| loop {
                 let next_ip = {
-                    let mut q = REVERSE_DNS_QUEUE.lock().unwrap();
+                    let mut q = REVERSE_DNS_QUEUE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     q.0.pop_front()
                 };
                 match next_ip {
@@ -202,11 +269,17 @@ pub fn enqueue_reverse_dns(ip: &str) {
     if clean.is_empty() || is_special_non_routable_for_rdns(clean) {
         return;
     }
-    if REVERSE_DNS_CACHE.read().unwrap().contains_key(clean) {
+    if REVERSE_DNS_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(clean)
+    {
         return;
     }
     ensure_reverse_dns_worker();
-    let mut q = REVERSE_DNS_QUEUE.lock().unwrap();
+    let mut q = REVERSE_DNS_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if q.0.len() < 256 && q.1.insert(clean.to_string()) {
         q.0.push_back(clean.to_string());
     }
@@ -377,7 +450,9 @@ fn perform_ptr_lookup(_ip_str: &str) -> Option<String> {
 /// Refresh the OS DNS name cache safely (rate-limited, never spawns visible console windows).
 pub fn refresh_dns_cache() {
     {
-        let last_refresh = DNS_CACHE_LAST_REFRESH.lock().unwrap();
+        let last_refresh = DNS_CACHE_LAST_REFRESH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(t) = *last_refresh {
             if t.elapsed() < DNS_CACHE_REFRESH_INTERVAL {
                 return;
@@ -386,16 +461,25 @@ pub fn refresh_dns_cache() {
     }
 
     let mut ip_to_names: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ip_meta: HashMap<String, (Option<u32>, &'static str)> = HashMap::new();
 
     #[cfg(windows)]
     {
         parse_windows_hosts_file(&mut ip_to_names);
-        parse_windows_displaydns(&mut ip_to_names);
+        for ip in ip_to_names.keys() {
+            ip_meta.entry(ip.clone()).or_insert((None, "HOSTS"));
+        }
+        parse_windows_displaydns_with_meta(&mut ip_to_names, &mut ip_meta);
     }
 
     #[cfg(unix)]
     {
         parse_unix_hosts_file(&mut ip_to_names);
+        for ip in ip_to_names.keys() {
+            ip_meta.entry(ip.clone()).or_insert((None, "HOSTS"));
+        }
+        #[cfg(target_os = "linux")]
+        parse_linux_resolvectl(&mut ip_to_names, &mut ip_meta);
     }
 
     let mut domain_to_ips: HashMap<String, Vec<String>> = HashMap::new();
@@ -421,9 +505,42 @@ pub fn refresh_dns_cache() {
         ranked_cache.insert(ip, ranked);
     }
 
+    // Record newly observed primary (ip, domain) mappings in the offline observation log.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Ok(mut obs) = DNS_OBSERVATION_LOG.lock() {
+        for (ip, ranked) in &ranked_cache {
+            if let Some((primary, _)) = ranked.first() {
+                if obs.1.len() > 8192 {
+                    obs.1.clear();
+                }
+                if obs.1.insert((ip.clone(), primary.clone())) {
+                    let rtype = ip_meta
+                        .get(ip)
+                        .map(|m| m.1)
+                        .unwrap_or_else(|| if ip.contains(':') { "AAAA" } else { "A" });
+                    obs.0.push_front(DnsObservation {
+                        timestamp_ms: now_ms,
+                        ip: ip.clone(),
+                        domain: primary.clone(),
+                        record_type: rtype,
+                        provider: infer_provider_from_ip(ip).unwrap_or("External").to_string(),
+                    });
+                    if obs.0.len() > 1000 {
+                        obs.0.pop_back();
+                    }
+                }
+            }
+        }
+    }
+
     // Merge into cache instead of discarding recently seen entries abruptly (cap at 16k).
     {
-        let mut cache = DNS_NAME_CACHE.write().unwrap();
+        let mut cache = DNS_NAME_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if cache.len() > 16_384 {
             cache.clear();
         }
@@ -432,7 +549,18 @@ pub fn refresh_dns_cache() {
         }
     }
     {
-        let mut dcache = DOMAIN_TO_IPS_CACHE.write().unwrap();
+        let mut meta = DNS_IP_META.write().unwrap_or_else(|e| e.into_inner());
+        if meta.len() > 16_384 {
+            meta.clear();
+        }
+        for (ip, m) in ip_meta {
+            meta.insert(ip, m);
+        }
+    }
+    {
+        let mut dcache = DOMAIN_TO_IPS_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if dcache.len() > 16_384 {
             dcache.clear();
         }
@@ -446,7 +574,9 @@ pub fn refresh_dns_cache() {
         }
     }
 
-    *DNS_CACHE_LAST_REFRESH.lock().unwrap() = Some(Instant::now());
+    *DNS_CACHE_LAST_REFRESH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
 #[cfg(windows)]
@@ -490,8 +620,58 @@ fn parse_hosts_content(content: &str, ip_to_names: &mut HashMap<String, Vec<Stri
     }
 }
 
+/// Decode Windows console output using the system OEM codepage (`CP_OEMCP`) so localized
+/// German/French/European labels (e.g. `Gültigkeitsdauer`, `Durée de vie`) survive intact.
 #[cfg(windows)]
-fn parse_windows_displaydns(ip_to_names: &mut HashMap<String, Vec<String>>) {
+fn decode_windows_oem(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    const CP_OEMCP: u32 = 1;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    let len_i32 = bytes.len().min(i32::MAX as usize) as i32;
+    let needed = unsafe {
+        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len_i32, std::ptr::null_mut(), 0)
+    };
+    if needed <= 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            len_i32,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        String::from_utf16_lossy(&wide[..written as usize])
+    }
+}
+
+#[cfg(windows)]
+fn parse_windows_displaydns_with_meta(
+    ip_to_names: &mut HashMap<String, Vec<String>>,
+    ip_meta: &mut HashMap<String, (Option<u32>, &'static str)>,
+) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -501,16 +681,115 @@ fn parse_windows_displaydns(ip_to_names: &mut HashMap<String, Vec<String>>) {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
+        Ok(out) if out.status.success() => decode_windows_oem(&out.stdout),
         _ => return,
     };
 
-    parse_displaydns_output(&output, ip_to_names);
+    parse_displaydns_output_with_meta(&output, ip_to_names, ip_meta);
 }
 
-/// Parse `ipconfig /displaydns` output (English & German locales supported).
+#[cfg(target_os = "linux")]
+fn parse_linux_resolvectl(
+    ip_to_names: &mut HashMap<String, Vec<String>>,
+    ip_meta: &mut HashMap<String, (Option<u32>, &'static str)>,
+) {
+    let out = match std::process::Command::new("resolvectl")
+        .args(["show-cache"])
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        _ => return,
+    };
+    parse_resolvectl_output(&out, ip_to_names, ip_meta);
+}
+
+/// Parse `resolvectl show-cache` lines (`domain IN A|AAAA|CNAME target`) with CNAME propagation.
+pub fn parse_resolvectl_output(
+    output: &str,
+    ip_to_names: &mut HashMap<String, Vec<String>>,
+    ip_meta: &mut HashMap<String, (Option<u32>, &'static str)>,
+) {
+    let mut cname_to_aliases: HashMap<String, Vec<String>> = HashMap::new();
+    let mut direct_records: Vec<(String, String, &'static str)> = Vec::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 || !parts[1].eq_ignore_ascii_case("IN") {
+            continue;
+        }
+        let owner = parts[0].trim_end_matches('.').to_lowercase();
+        let rtype = parts[2].to_ascii_uppercase();
+        let target = parts[3].trim_end_matches('.').to_lowercase();
+        if owner.is_empty() || target.is_empty() {
+            continue;
+        }
+        match rtype.as_str() {
+            "CNAME" => {
+                cname_to_aliases.entry(target).or_default().push(owner);
+            }
+            "A" => {
+                if target.parse::<Ipv4Addr>().is_ok() {
+                    direct_records.push((target, owner, "A"));
+                }
+            }
+            "AAAA" => {
+                let clean = strip_ipv6_scope(&target);
+                if clean.parse::<Ipv6Addr>().is_ok() {
+                    direct_records.push((clean.to_string(), owner, "AAAA"));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (ip, owner, rtype) in direct_records {
+        let mut all = collect_cname_chain(&owner, &cname_to_aliases);
+        all.push(owner);
+        ip_to_names.entry(ip.clone()).or_default().extend(all);
+        ip_meta.entry(ip).or_insert((None, rtype));
+    }
+}
+
+fn collect_cname_chain(
+    canonical: &str,
+    target_to_aliases: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(canonical.to_string());
+    queue.push_back(canonical.to_string());
+    while let Some(cur) = queue.pop_front() {
+        if out.len() >= 16 {
+            break;
+        }
+        if let Some(aliases) = target_to_aliases.get(&cur) {
+            for a in aliases {
+                if visited.insert(a.clone()) {
+                    out.push(a.clone());
+                    queue.push_back(a.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse `ipconfig /displaydns` output (English, German & French locales, with CNAME propagation).
 pub fn parse_displaydns_output(output: &str, ip_to_names: &mut HashMap<String, Vec<String>>) {
+    let mut meta = HashMap::new();
+    parse_displaydns_output_with_meta(output, ip_to_names, &mut meta);
+}
+
+/// Parse `ipconfig /displaydns` output capturing TTL, record type (`A`/`AAAA`), and CNAME alias chains.
+pub fn parse_displaydns_output_with_meta(
+    output: &str,
+    ip_to_names: &mut HashMap<String, Vec<String>>,
+    ip_meta: &mut HashMap<String, (Option<u32>, &'static str)>,
+) {
     let mut current_name = String::new();
+    let mut current_ttl: Option<u32> = None;
+    let mut current_rtype: Option<u16> = None;
+    let mut cname_to_aliases: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pending_ips: Vec<(String, String, Option<u32>, &'static str)> = Vec::new();
 
     for line in output.lines() {
         let line = line.trim();
@@ -535,6 +814,8 @@ pub fn parse_displaydns_output(output: &str, ip_to_names: &mut HashMap<String, V
             || label_norm == "nomdenregistrement"
         {
             current_name = value_clean;
+            current_ttl = None;
+            current_rtype = None;
             continue;
         }
 
@@ -542,13 +823,62 @@ pub fn parse_displaydns_output(output: &str, ip_to_names: &mut HashMap<String, V
             continue;
         }
 
+        if label_norm == "recordtype"
+            || label_norm == "eintragstyp"
+            || label_norm == "typedenregistrement"
+        {
+            current_rtype = value_clean.parse::<u16>().ok();
+            continue;
+        }
+
+        if label_norm == "timetolive"
+            || label_norm == "gültigkeitsdauer"
+            || label_norm == "gultigkeitsdauer"
+            || label_norm == "duréedevie"
+            || label_norm == "dureedevie"
+        {
+            current_ttl = value_clean.parse::<u32>().ok();
+            continue;
+        }
+
+        if label_norm.contains("cname") || current_rtype == Some(5) {
+            if !value_clean.contains(' ')
+                && value_clean.contains('.')
+                && value_clean != current_name
+                && extract_ips(&value_clean).is_empty()
+            {
+                cname_to_aliases
+                    .entry(value_clean)
+                    .or_default()
+                    .push(current_name.clone());
+                continue;
+            }
+        }
+
         // Only collect A / AAAA record values (not TTL/Section numbers)
         for candidate in extract_ips(&value_clean) {
-            ip_to_names
-                .entry(candidate)
-                .or_default()
-                .push(current_name.clone());
+            let rtype = if candidate.contains(':') { "AAAA" } else { "A" };
+            pending_ips.push((candidate, current_name.clone(), current_ttl, rtype));
         }
+    }
+
+    for (ip, owner, ttl, rtype) in pending_ips {
+        let mut names = collect_cname_chain(&owner, &cname_to_aliases);
+        names.push(owner);
+        ip_to_names.entry(ip.clone()).or_default().extend(names);
+        ip_meta
+            .entry(ip)
+            .and_modify(|e| {
+                if let Some(t) = ttl {
+                    e.0 = Some(e.0.map_or(t, |prev| prev.max(t)));
+                }
+                if e.1 == "HOSTS" {
+                    // Preserve HOSTS tag when explicitly overridden
+                } else {
+                    e.1 = rtype;
+                }
+            })
+            .or_insert((ttl, rtype));
     }
 }
 
@@ -639,6 +969,123 @@ pub fn get_dns_name(ip: &str) -> Option<String> {
     None
 }
 
+/// Return all cached forward/PTR hostnames for `ip` (ordered best priority first).
+pub fn get_all_dns_names(ip: &str) -> Vec<String> {
+    let clean = strip_ipv6_scope(ip);
+    let mut out = Vec::new();
+    if let Ok(cache) = DNS_NAME_CACHE.read() {
+        if let Some(entries) = cache.get(clean) {
+            for (name, _) in entries {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+        }
+    }
+    if let Ok(rcache) = REVERSE_DNS_CACHE.read() {
+        if let Some(Some(host)) = rcache.get(clean) {
+            if !out.contains(host) {
+                out.push(host.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Return true if an IP has a forward DNS cache entry (not solely reverse PTR).
+pub fn has_forward_dns_name(ip: &str) -> bool {
+    let clean = strip_ipv6_scope(ip);
+    DNS_NAME_CACHE
+        .read()
+        .is_ok_and(|c| c.get(clean).is_some_and(|v| !v.is_empty()))
+}
+
+/// Well-known public DoH resolver IPs and domains (offline check).
+pub fn is_known_doh_resolver(ip: &str, domain: Option<&str>) -> bool {
+    let clean = strip_ipv6_scope(ip);
+    const DOH_IPS: &[&str] = &[
+        "1.1.1.1",
+        "1.0.0.1",
+        "1.1.1.2",
+        "1.0.0.2",
+        "1.1.1.3",
+        "1.0.0.3",
+        "8.8.8.8",
+        "8.8.4.4",
+        "9.9.9.9",
+        "149.112.112.112",
+        "94.140.14.14",
+        "94.140.15.15",
+        "208.67.222.222",
+        "208.67.220.220",
+        "45.90.28.0",
+        "45.90.30.0",
+        "2606:4700:4700::1111",
+        "2606:4700:4700::1001",
+        "2001:4860:4860::8888",
+        "2001:4860:4860::8844",
+        "2620:fe::fe",
+        "2620:fe::9",
+    ];
+    if DOH_IPS.contains(&clean) {
+        return true;
+    }
+    if let Some(d) = domain {
+        let dl = d.to_lowercase();
+        const DOH_HOSTS: &[&str] = &[
+            "cloudflare-dns.com",
+            "mozilla.cloudflare-dns.com",
+            "dns.google",
+            "dns.quad9.net",
+            "dns.adguard-dns.com",
+            "dns.adguard.com",
+            "dns.nextdns.io",
+            "doh.opendns.com",
+            "doh.cleanbrowsing.org",
+            "dns.mullvad.net",
+        ];
+        if DOH_HOSTS
+            .iter()
+            .any(|h| dl == *h || dl.ends_with(&format!(".{h}")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tag DoT (port 853), DoH (port 443 to known public resolver), or Direct IP (public IP without
+/// forward DNS from a non-browser process).
+pub fn classify_dns_tag(
+    remote_ip: &str,
+    remote_port: u16,
+    domain: Option<&str>,
+    is_local: bool,
+    process_name: &str,
+) -> Option<crate::types::DnsSecurityTag> {
+    if is_local || remote_port == 0 {
+        return None;
+    }
+    if remote_port == 853 {
+        return Some(crate::types::DnsSecurityTag::DoT);
+    }
+    if remote_port == 443 && is_known_doh_resolver(remote_ip, domain) {
+        return Some(crate::types::DnsSecurityTag::DoH);
+    }
+    if domain.is_none() && !has_forward_dns_name(remote_ip) && !is_browser_process(process_name) {
+        return Some(crate::types::DnsSecurityTag::DirectIp);
+    }
+    None
+}
+
+/// Snapshot the offline ring buffer of newly discovered domain→IP observations (newest first).
+pub fn snapshot_observations() -> Vec<DnsObservation> {
+    DNS_OBSERVATION_LOG
+        .lock()
+        .map(|g| g.0.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
 /// Check if a process is a known browser (commonly using DoH/DoT).
 pub fn is_browser_process(process_name: &str) -> bool {
     let lower = process_name.to_lowercase();
@@ -689,15 +1136,30 @@ pub fn infer_provider_from_ip(ip: &str) -> Option<&'static str> {
                 }
                 // Google
                 (8, 8) => Some("Google DNS"),
+                (64, 233) if (160..=191).contains(&c) => Some("Google / YouTube"),
+                (66, 102) if c <= 15 => Some("Google / YouTube"),
+                (66, 249) if (64..=95).contains(&c) => Some("Google / YouTube"),
+                (72, 14) if c >= 192 => Some("Google / YouTube"),
+                (108, 177) if c <= 127 => Some("Google / YouTube"),
+                (209, 85) if c >= 128 => Some("Google / YouTube"),
+                (216, 58) if (192..=223).contains(&c) => Some("Google / YouTube"),
+                (216, 239) if (32..=63).contains(&c) => Some("Google / YouTube"),
                 (142, 250..=251)
                 | (172, 217)
                 | (172, 253)
-                | (216, 58)
-                | (216, 239)
+                | (173, 194)
                 | (74, 125)
-                | (64, 233)
                 | (34, 0..=127)
                 | (35, 184..=247) => Some("Google / YouTube"),
+                // Public DNS providers
+                (94, 140) if (14..=15).contains(&c) => Some("AdGuard DNS"),
+                (208, 67) if matches!(c, 220 | 222) => Some("OpenDNS"),
+                (45, 90) if matches!(c, 28 | 30) => Some("NextDNS"),
+                (149, 112) if c == 112 => Some("Quad9 DNS"),
+                // BunnyCDN / Oracle / Vultr
+                (89, 187) | (185, 93) => Some("BunnyCDN"),
+                (129, 146..=159) | (132, 145) | (140, 238) => Some("Oracle Cloud"),
+                (45, 32) | (45, 63) | (45, 76..=77) | (108, 61) => Some("Vultr"),
                 // Microsoft / Azure
                 (13, 64..=107)
                 | (20, 0..=255)
@@ -765,9 +1227,11 @@ pub fn infer_provider_from_ip(ip: &str) -> Option<&'static str> {
             }
             match (seg[0], seg[1]) {
                 (0x2606, 0x4700) => Some("Cloudflare"),
-                (0x2001, 0x4860) | (0x2607, 0xf8b0) | (0x2a00, 0x1450) => {
-                    Some("Google / YouTube")
-                }
+                (0x2001, 0x4860)
+                | (0x2404, 0x6800)
+                | (0x2607, 0xf8b0)
+                | (0x2a00, 0x1450)
+                | (0x2c0f, 0xfb50) => Some("Google / YouTube"),
                 (0x2603, _) | (0x2620, 0x01ec) | (0x2a01, 0x0111) => Some("Microsoft / Azure"),
                 (0x2a03, 0x2880) => Some("Meta"),
                 (0x2a04, 0x4e40..=0x4e4f) => Some("Fastly CDN"),
@@ -811,20 +1275,28 @@ pub fn snapshot_cache_entries() -> Vec<DnsCacheEntry> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
 
+    let meta_snap = DNS_IP_META.read().ok();
     if let Ok(cache) = DNS_NAME_CACHE.read() {
         for (ip, ranked) in cache.iter() {
             if let Some((primary, _)) = ranked.first() {
                 seen.insert(ip.clone());
+                let (ttl_secs, record_type) = meta_snap
+                    .as_ref()
+                    .and_then(|m| m.get(ip).copied())
+                    .unwrap_or_else(|| (None, if ip.contains(':') { "AAAA" } else { "A" }));
                 entries.push(DnsCacheEntry {
                     ip: ip.clone(),
                     primary_domain: primary.clone(),
                     all_domains: ranked.iter().map(|(n, _)| n.clone()).collect(),
                     provider: infer_provider_from_ip(ip).unwrap_or("External").to_string(),
-                    source: "DNS Cache",
+                    source: if record_type == "HOSTS" { "Hosts" } else { "DNS Cache" },
+                    record_type,
+                    ttl_secs,
                 });
             }
         }
     }
+    drop(meta_snap);
 
     if let Ok(rcache) = REVERSE_DNS_CACHE.read() {
         for (ip, maybe_host) in rcache.iter() {
@@ -838,6 +1310,8 @@ pub fn snapshot_cache_entries() -> Vec<DnsCacheEntry> {
                     all_domains: vec![host.clone()],
                     provider: infer_provider_from_ip(ip).unwrap_or("External").to_string(),
                     source: "Reverse PTR",
+                    record_type: "PTR",
+                    ttl_secs: None,
                 });
             }
         }
@@ -863,6 +1337,13 @@ pub fn clear_cache() {
     }
     if let Ok(mut d) = DOMAIN_TO_IPS_CACHE.write() {
         d.clear();
+    }
+    if let Ok(mut m) = DNS_IP_META.write() {
+        m.clear();
+    }
+    if let Ok(mut o) = DNS_OBSERVATION_LOG.lock() {
+        o.0.clear();
+        o.1.clear();
     }
     if let Ok(mut r) = REVERSE_DNS_CACHE.write() {
         r.clear();
@@ -939,5 +1420,104 @@ mod tests {
     fn test_extract_ips_strips_scope() {
         let ips = extract_ips("fe80::1%14 10.0.0.1");
         assert_eq!(ips, vec!["fe80::1", "10.0.0.1"]);
+    }
+
+    #[test]
+    fn test_displaydns_cname_ttl_and_resolvectl() {
+        let sample = r#"
+    Record Name . . . . . : www.youtube.com
+    Record Type . . . . . : 5
+    Time To Live  . . . . : 300
+    CNAME Record  . . . . : youtube-ui.l.google.com
+
+    Record Name . . . . . : youtube-ui.l.google.com
+    Record Type . . . . . : 1
+    Time To Live  . . . . : 180
+    A (Host) Record . . . : 142.250.185.78
+"#;
+        let mut map = HashMap::new();
+        let mut meta = HashMap::new();
+        parse_displaydns_output_with_meta(sample, &mut map, &mut meta);
+        let names = map.get("142.250.185.78").expect("IP mapped");
+        assert!(names.contains(&"www.youtube.com".to_string()));
+        assert!(names.contains(&"youtube-ui.l.google.com".to_string()));
+        assert_eq!(meta.get("142.250.185.78"), Some(&(Some(180), "A")));
+
+        let resolv = "\
+app.example.com IN CNAME edge.example.net\n\
+edge.example.net IN A 93.184.216.34\n\
+v6.example.net IN AAAA 2606:2800:220:1:248:1893:25c8:1946\n";
+        let mut rmap = HashMap::new();
+        let mut rmeta = HashMap::new();
+        parse_resolvectl_output(resolv, &mut rmap, &mut rmeta);
+        let rnames = rmap.get("93.184.216.34").unwrap();
+        assert!(rnames.contains(&"app.example.com".to_string()));
+        assert!(rnames.contains(&"edge.example.net".to_string()));
+        assert_eq!(rmeta.get("2606:2800:220:1:248:1893:25c8:1946"), Some(&(None, "AAAA")));
+    }
+
+    #[test]
+    fn test_doh_dot_direct_ip_and_listener_direction() {
+        use crate::platform::{port_service_name, resolve_listener_directions, RawConnection, SocketState};
+        use crate::types::{Direction, DnsSecurityTag, ProtocolType};
+
+        assert_eq!(port_service_name(443, ProtocolType::Tcp), Some("HTTPS"));
+        assert_eq!(port_service_name(443, ProtocolType::Udp), Some("QUIC"));
+        assert_eq!(port_service_name(3389, ProtocolType::Tcp), Some("RDP"));
+        assert_eq!(
+            classify_dns_tag("1.1.1.1", 443, None, false, "chrome.exe"),
+            Some(DnsSecurityTag::DoH)
+        );
+        assert_eq!(
+            classify_dns_tag("9.9.9.9", 853, None, false, "svchost.exe"),
+            Some(DnsSecurityTag::DoT)
+        );
+        assert_eq!(
+            classify_dns_tag("198.51.100.42", 4444, None, false, "beacon.exe"),
+            Some(DnsSecurityTag::DirectIp)
+        );
+        assert_eq!(
+            classify_dns_tag("198.51.100.42", 443, None, false, "chrome.exe"),
+            None
+        );
+
+        let mut conns = vec![
+            RawConnection {
+                key: "L".into(),
+                pid: 42,
+                protocol: ProtocolType::Tcp,
+                ip_version: 4,
+                local_ip: "0.0.0.0".into(),
+                local_port: 3389,
+                remote_ip: "0.0.0.0".into(),
+                remote_port: 0,
+                state: SocketState::Listen,
+                direction: Direction::Inbound,
+                bytes_sent: 0,
+                bytes_recv: 0,
+                rtt_ms: None,
+                has_byte_telemetry: false,
+                last_seen_ms: 0,
+            },
+            RawConnection {
+                key: "IN".into(),
+                pid: 42,
+                protocol: ProtocolType::Tcp,
+                ip_version: 4,
+                local_ip: "10.0.0.5".into(),
+                local_port: 3389,
+                remote_ip: "10.0.0.99".into(),
+                remote_port: 51234,
+                state: SocketState::Established,
+                direction: Direction::Outbound,
+                bytes_sent: 0,
+                bytes_recv: 0,
+                rtt_ms: None,
+                has_byte_telemetry: false,
+                last_seen_ms: 0,
+            },
+        ];
+        resolve_listener_directions(&mut conns);
+        assert_eq!(conns[1].direction, Direction::Inbound);
     }
 }
