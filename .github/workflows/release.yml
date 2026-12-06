@@ -264,7 +264,7 @@ jobs:
           tar -C stage -czf "${{ matrix.artifact }}" RustyTrace
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
@@ -290,7 +290,7 @@ jobs:
             image: archlinux:latest
     steps:
       - name: Download Linux artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: RustyTrace-Linux-x64.tar.gz
           path: artifacts
@@ -325,7 +325,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
