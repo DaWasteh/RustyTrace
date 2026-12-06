@@ -660,3 +660,238 @@ fn wcag_contrast_guarantees_custom_drive_colors_and_themes() {
         }
     }
 }
+
+// ── CPU Hybrid P/E & HT/SMT Topology + Glued Core Rect Geometry ─────────────
+
+#[test]
+fn cpu_topology_hybrid_non_ht_ht_three_tier_amd_and_solo() {
+    use rustytrace::tricorder::telemetry::{
+        build_cpu_topology, format_cpu_hint, is_amd_brand, parse_sysfs_cpu_list,
+    };
+
+    // 1. Intel Core Ultra 9 285K (Arrow Lake): 8P + 16E, NO Hyper-Threading, interleaved IDs
+    let mut arrow_raw: Vec<(u8, Vec<usize>)> = Vec::new();
+    for id in [22, 23, 10, 11, 12, 13, 0, 1] {
+        // Deliberately scrambled input order to prove deterministic sorting
+        arrow_raw.push((1, vec![id]));
+    }
+    for id in (14..=21).chain(2..=9) {
+        arrow_raw.push((0, vec![id]));
+    }
+    let arrow = build_cpu_topology(
+        is_amd_brand("Intel(R) Core(TM) Ultra 9 285K"),
+        1,
+        arrow_raw,
+        24,
+    );
+    assert!(arrow.is_hybrid);
+    assert!(!arrow.has_ht);
+    assert!(!arrow.is_amd);
+    assert_eq!(arrow.physical_cores, 24);
+    assert_eq!(arrow.logical_cores, 24);
+    assert_eq!(arrow.p_cores, 8);
+    assert_eq!(arrow.p_threads, 8);
+    assert_eq!(arrow.e_cores, 16);
+    assert_eq!(arrow.e_threads, 16);
+    assert!(arrow.p_logical.iter().all(|g| g.len() == 1));
+    let p_flat: Vec<usize> = arrow.p_logical.iter().flatten().copied().collect();
+    assert_eq!(p_flat, vec![0, 1, 10, 11, 12, 13, 22, 23]);
+    assert_eq!(fmt_ranges(&p_flat), "0-1,10-13,22-23");
+    assert_eq!(fmt_ranges(&arrow.e_logical), "2-9,14-21");
+    assert_eq!(format_cpu_hint(&arrow), "24C / 24T  ·  8P + 16E");
+
+    // 2. Intel Core i9-14900K (Raptor Lake): 8P (HT pairs) + 16E (solo)
+    let mut raptor_raw: Vec<(u8, Vec<usize>)> = (0..8)
+        .map(|i| (1, vec![i * 2 + 1, i * 2])) // reversed sibling order normalized
+        .collect();
+    for i in 16..32 {
+        raptor_raw.push((0, vec![i]));
+    }
+    let raptor = build_cpu_topology(false, 1, raptor_raw, 32);
+    assert!(raptor.is_hybrid);
+    assert!(raptor.has_ht);
+    assert_eq!(raptor.physical_cores, 24);
+    assert_eq!(raptor.logical_cores, 32);
+    assert_eq!(raptor.p_cores, 8);
+    assert_eq!(raptor.p_threads, 16);
+    assert_eq!(raptor.e_cores, 16);
+    assert_eq!(raptor.e_threads, 16);
+    assert_eq!(raptor.p_logical[0], vec![0, 1]);
+    assert!(raptor.p_logical.iter().all(|g| g.len() == 2));
+    assert_eq!(format_cpu_hint(&raptor), "24C / 32T  ·  8P (HT) + 16E");
+
+    // 3. Meteor Lake 3-tier efficiency class (6P HT eff=2, 8E solo eff=1, 2 LP-E solo eff=0)
+    let mut meteor_raw: Vec<(u8, Vec<usize>)> = (0..6)
+        .map(|i| (2, vec![i * 2, i * 2 + 1]))
+        .collect();
+    for i in 12..20 {
+        meteor_raw.push((1, vec![i]));
+    }
+    for i in 20..22 {
+        meteor_raw.push((0, vec![i]));
+    }
+    let meteor = build_cpu_topology(false, 1, meteor_raw, 22);
+    assert!(meteor.is_hybrid);
+    assert!(meteor.has_ht);
+    assert_eq!(meteor.p_cores, 6);
+    assert_eq!(meteor.p_threads, 12);
+    assert_eq!(meteor.e_cores, 10);
+    assert_eq!(meteor.e_threads, 10);
+
+    // 4. Selective per-core HT (2 paired P-cores + 2 solo P-cores + 4 solo E-cores)
+    let mixed = build_cpu_topology(
+        false,
+        1,
+        vec![
+            (1, vec![0, 1]),
+            (1, vec![2]),
+            (1, vec![3, 4]),
+            (1, vec![5]),
+            (0, vec![6]),
+            (0, vec![7]),
+            (0, vec![8]),
+            (0, vec![9]),
+        ],
+        10,
+    );
+    assert!(mixed.is_hybrid);
+    assert!(mixed.has_ht);
+    assert_eq!(mixed.p_cores, 4);
+    assert_eq!(mixed.p_threads, 6);
+    assert_eq!(
+        mixed.p_logical.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![2, 1, 2, 1]
+    );
+
+    // 5. AMD Zen SMT: varying scheduler EfficiencyClass MUST NOT mark AMD as hybrid P/E
+    let amd_brand = "AMD Ryzen 9 9950X 16-Core Processor";
+    assert!(is_amd_brand(amd_brand));
+    let amd_raw: Vec<(u8, Vec<usize>)> = (0..16)
+        .map(|i| ((i % 2) as u8, vec![i * 2, i * 2 + 1]))
+        .collect();
+    let amd = build_cpu_topology(is_amd_brand(amd_brand), 1, amd_raw, 32);
+    assert!(!amd.is_hybrid);
+    assert!(amd.has_ht);
+    assert!(amd.is_amd);
+    assert_eq!(amd.physical_cores, 16);
+    assert_eq!(amd.logical_cores, 32);
+    assert_eq!(amd.e_cores, 0);
+    assert!(amd.p_logical.iter().all(|g| g.len() == 2));
+    assert_eq!(format_cpu_hint(&amd), "16C / 32T  ·  SMT");
+
+    // 6. Homogeneous non-HT 6C/6T + dual-socket formatting + empty fallback + dedup
+    let solo_raw: Vec<(u8, Vec<usize>)> = (0..6).map(|i| (0, vec![i, i])).collect();
+    let solo = build_cpu_topology(false, 1, solo_raw, 6);
+    assert!(!solo.is_hybrid);
+    assert!(!solo.has_ht);
+    assert_eq!(solo.physical_cores, 6);
+    assert_eq!(solo.logical_cores, 6);
+    assert_eq!(format_cpu_hint(&solo), "6C / 6T");
+
+    let dual = build_cpu_topology(false, 2, vec![(0, vec![0, 1]), (0, vec![64, 65])], 4);
+    assert_eq!(format_cpu_hint(&dual), "2C / 4T  ·  2× Socket  ·  HT");
+
+    let fb = build_cpu_topology(false, 0, vec![], 8);
+    assert_eq!(fb.num_sockets, 1);
+    assert_eq!(fb.physical_cores, 8);
+    assert!(!fb.has_ht);
+
+    // 7. Linux sysfs CPU list parser (normal, whitespace, malformed, reversed, DoS guard)
+    assert_eq!(
+        parse_sysfs_cpu_list("0-1, 10-13, 22-23\n"),
+        vec![0, 1, 10, 11, 12, 13, 22, 23]
+    );
+    assert_eq!(parse_sysfs_cpu_list("2-9,14-21"), (2..=9).chain(14..=21).collect::<Vec<_>>());
+    assert!(parse_sysfs_cpu_list("").is_empty());
+    assert_eq!(parse_sysfs_cpu_list("10-2,abc,5,5,0-999999"), vec![5]);
+}
+
+#[test]
+fn core_grid_glues_ht_pairs_and_keeps_solo_cores_standalone() {
+    use eframe::egui::{Pos2, Rect, Vec2};
+    use rustytrace::ui::tricorder_view::compute_core_group_rects;
+
+    let area = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(1000.0, 200.0));
+
+    // 16 paired HT/SMT cores across 8 columns (2 bands)
+    let paired_sizes = vec![2usize; 16];
+    let paired = compute_core_group_rects(area, &paired_sizes, 8);
+    assert_eq!(paired.len(), 16);
+    for (outer, subs) in &paired {
+        assert_eq!(subs.len(), 2);
+        // Zero vertical gap between glued sibling threads (exact shared horizontal seam)
+        assert_eq!(subs[0].max.y, subs[1].min.y);
+        assert_eq!(subs[0].min.y, outer.min.y);
+        assert_eq!(subs[1].max.y, outer.max.y);
+        assert_eq!(subs[0].min.x, outer.min.x);
+        assert_eq!(subs[1].max.x, outer.max.x);
+    }
+    // Distinct horizontal gap between neighboring physical cores
+    let h_gap = paired[1].0.min.x - paired[0].0.max.x;
+    assert!(h_gap >= 6.0, "expected clear horizontal gap, got {h_gap}");
+    // Distinct vertical gap between Band 0 and Band 1 (unlike 0 px intra-pair seam!)
+    let band_gap = paired[8].0.min.y - paired[0].0.max.y;
+    assert!(band_gap >= 7.0, "expected clear inter-band gap, got {band_gap}");
+
+    // Solo cores (e.g. Arrow Lake 8P without HT) render as single undivided cards
+    let solo_sizes = vec![1usize; 8];
+    let solo = compute_core_group_rects(area, &solo_sizes, 8);
+    assert_eq!(solo.len(), 8);
+    for (outer, subs) in &solo {
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0], *outer);
+    }
+    assert!(solo[1].0.min.x - solo[0].0.max.x >= 4.5);
+
+    // Mixed selective-HT row: paired cores glue 2 panes, solo cores remain single full-height tiles
+    let mixed = compute_core_group_rects(area, &[2, 1, 2, 1], 4);
+    assert_eq!(mixed[0].1.len(), 2);
+    assert_eq!(mixed[0].1[0].max.y, mixed[0].1[1].min.y);
+    assert_eq!(mixed[1].1.len(), 1);
+    assert_eq!(mixed[1].1[0], mixed[1].0);
+    assert_eq!(mixed[2].1.len(), 2);
+    assert_eq!(mixed[3].1.len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_live_tricorder_topology_matches_system_info() {
+    use rustytrace::platform::windows::system_info::detect_core_topology_with_physical;
+    use rustytrace::platform::CoreKind;
+    use rustytrace::tricorder::telemetry::detect_host_cpu_topology;
+
+    let mut sys = sysinfo::System::new();
+    sys.refresh_cpu_list(sysinfo::CpuRefreshKind::nothing());
+    let brand = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().to_string())
+        .unwrap_or_default();
+    let logical = sys.cpus().len().max(1);
+
+    let topo = detect_host_cpu_topology(&brand);
+    let (kinds, sys_p, sys_e) = detect_core_topology_with_physical(logical, &brand);
+
+    assert_eq!(topo.logical_cores, logical);
+    assert!(topo.physical_cores >= 1 && topo.physical_cores <= topo.logical_cores);
+
+    if sys_p > 0 && sys_e > 0 {
+        assert!(
+            topo.is_hybrid,
+            "hybrid host ({brand}: {sys_p}P + {sys_e}E) must be flagged hybrid in Tricorder"
+        );
+        assert_eq!(topo.p_cores, sys_p, "P-core count mismatch for {brand}");
+        assert_eq!(topo.e_cores, sys_e, "E-core count mismatch for {brand}");
+        for grp in &topo.p_logical {
+            for &id in grp {
+                assert_eq!(kinds[id], CoreKind::Performance, "CPU #{id} should be P-core");
+            }
+        }
+        for &id in &topo.e_logical {
+            assert_eq!(kinds[id], CoreKind::Efficiency, "CPU #{id} should be E-core");
+        }
+    } else {
+        assert!(!topo.is_hybrid);
+        assert_eq!(topo.e_cores, 0);
+    }
+}

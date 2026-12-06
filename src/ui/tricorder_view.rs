@@ -1740,22 +1740,50 @@ impl TricorderViewState {
                         4.6,
                     );
                     let ht_color = ensure_contrast(
-                        themed_hex("#0077aa", tc.is_light, false),
+                        themed_hex("#38a8dc", tc.is_light, false),
                         tc.card_ht,
                         4.6,
                     );
                     let e_color = ensure_contrast(
-                        themed_hex("#ff007f", tc.is_light, false),
+                        themed_hex("#ff2a85", tc.is_light, false),
                         tc.bg,
                         4.6,
                     );
 
                     let p_flat: Vec<usize> =
                         topo.p_logical.iter().flat_map(|g| g.iter().copied()).collect();
+                    let p_has_ht = topo.p_logical.iter().any(|g| g.len() > 1);
+                    let p_all_ht = topo.p_logical.iter().all(|g| g.len() > 1);
+                    let p_min_col_w = 78.0f32;
+                    let e_min_col_w = 78.0f32;
+                    let max_e_cols = topo.e_cores.div_ceil(2).max(1);
+                    let p_cols = ((full_w / p_min_col_w).floor() as usize)
+                        .max(1)
+                        .min(topo.p_logical.len());
+                    let e_cols = ((full_w / e_min_col_w).floor() as usize)
+                        .max(1)
+                        .min(topo.e_logical.len())
+                        .min(max_e_cols);
+                    let p_bands = topo.p_logical.len().div_ceil(p_cols).max(1) as f32;
+                    let e_bands = topo.e_logical.len().div_ceil(e_cols).max(1) as f32;
+                    // Give P-cores gentle visual hierarchy (slightly taller than solo E-cores,
+                    // and extra room when P-cores carry glued HT sibling pairs).
+                    let p_weight = p_bands * if p_has_ht { 2.0 } else { 1.25 };
+                    let e_weight = e_bands;
+                    let p_frac = (p_weight / (p_weight + e_weight).max(0.1)).clamp(0.34, 0.66);
+
                     let sub_hdr_h = 18.0f32;
                     let rem = (allocated_h - sub_hdr_h * 2.0 - 14.0).max(40.0);
-                    let p_h = (rem * 0.5).floor();
+                    let p_h = (rem * p_frac).floor().max(20.0);
                     let e_h = (rem - p_h).max(20.0);
+
+                    let p_mode_note = if p_all_ht {
+                        "HT Pairs"
+                    } else if p_has_ht {
+                        "Mixed HT / Solo"
+                    } else {
+                        "Solo"
+                    };
 
                     // Performance Cores header
                     ui.horizontal(|ui| {
@@ -1768,15 +1796,22 @@ impl TricorderViewState {
                         paint_vec_icon(ui.painter(), ir, VecIcon::Bolt, bolt_col);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Performance Cores ({} Cores / {} Threads, log. CPUs {})",
+                                "Performance Cores  ·  {}P / {}T ({p_mode_note})  ·  CPUs {}",
                                 topo.p_cores,
                                 topo.p_threads,
                                 fmt_ranges(&p_flat)
                             ))
-                            .font(prop(12.0))
+                            .font(prop(11.8))
                             .strong()
                             .color(p_color),
                         );
+                        if p_has_ht && full_w >= 760.0 {
+                            ui.label(
+                                egui::RichText::new("Paired = 1 physical core (Primary + HT)")
+                                    .font(prop(9.5))
+                                    .color(tc.text_dim),
+                            );
+                        }
                     });
 
                     let p_groups: Vec<Vec<CoreCell>> = topo
@@ -1784,23 +1819,32 @@ impl TricorderViewState {
                         .iter()
                         .enumerate()
                         .map(|(ci, grp)| {
-                            let mut v = vec![CoreCell {
-                                logical_idx: grp[0],
-                                title: format!("P-Core {ci}"),
-                                tag: None,
-                                color: p_color,
-                                variant: CoreVariant::Standard,
-                            }];
-                            if grp.len() > 1 {
-                                v.push(CoreCell {
-                                    logical_idx: grp[1],
-                                    title: format!("P-Core {ci}"),
-                                    tag: Some("HT"),
-                                    color: ht_color,
-                                    variant: CoreVariant::Ht,
-                                });
-                            }
-                            v
+                            grp.iter()
+                                .enumerate()
+                                .map(|(ti, &logical_idx)| {
+                                    if ti == 0 {
+                                        CoreCell {
+                                            logical_idx,
+                                            title: format!("P{ci}"),
+                                            role_badge: Some("P"),
+                                            tag: None,
+                                            role_desc: "Performance Core",
+                                            color: p_color,
+                                            variant: CoreVariant::Performance,
+                                        }
+                                    } else {
+                                        CoreCell {
+                                            logical_idx,
+                                            title: format!("P{ci}"),
+                                            role_badge: None,
+                                            tag: Some("HT"),
+                                            role_desc: "Performance Core (HT Sibling)",
+                                            color: ht_color,
+                                            variant: CoreVariant::Ht,
+                                        }
+                                    }
+                                })
+                                .collect()
                         })
                         .collect();
                     paint_responsive_core_grid(
@@ -1808,7 +1852,7 @@ impl TricorderViewState {
                         tc,
                         &self.thread_histories,
                         &p_groups,
-                        100.0,
+                        p_min_col_w,
                         0,
                         p_h,
                         style,
@@ -1821,10 +1865,10 @@ impl TricorderViewState {
                     // Efficiency Cores header
                     ui.horizontal(|ui| {
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                        paint_vec_icon(ui.painter(), ir, VecIcon::Battery, tc.title_green);
+                        paint_vec_icon(ui.painter(), ir, VecIcon::Battery, e_color);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Efficiency Cores ({} Cores / {} Threads, log. CPUs {})",
+                                "Efficiency Cores  ·  {}E / {}T (Solo)  ·  CPUs {}",
                                 topo.e_cores,
                                 topo.e_threads,
                                 fmt_ranges(&topo.e_logical)
@@ -1842,20 +1886,21 @@ impl TricorderViewState {
                         .map(|(i, &t)| {
                             vec![CoreCell {
                                 logical_idx: t,
-                                title: format!("E-Core {i}"),
+                                title: format!("E{i}"),
+                                role_badge: Some("E"),
                                 tag: None,
+                                role_desc: "Efficiency Core",
                                 color: e_color,
                                 variant: CoreVariant::Efficiency,
                             }]
                         })
                         .collect();
-                    let max_e_cols = topo.e_cores.div_ceil(2).max(1);
                     paint_responsive_core_grid(
                         ui,
                         tc,
                         &self.thread_histories,
                         &e_groups,
-                        80.0,
+                        e_min_col_w,
                         max_e_cols,
                         e_h,
                         style,
@@ -1874,7 +1919,7 @@ impl TricorderViewState {
                     );
                     let smt_col = ensure_contrast(
                         themed_hex(
-                            if topo.is_amd { "#aa3300" } else { "#0077aa" },
+                            if topo.is_amd { "#d4551a" } else { "#38a8dc" },
                             tc.is_light,
                             false,
                         ),
@@ -1883,24 +1928,33 @@ impl TricorderViewState {
                     );
                     let brand = if topo.is_amd { "AMD Ryzen" } else { "Intel Core" };
                     let smt_lbl = if topo.is_amd { "SMT" } else { "HT" };
+                    let sib_desc = if topo.is_amd {
+                        "Physical Core (SMT Sibling)"
+                    } else {
+                        "Physical Core (HT Sibling)"
+                    };
 
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "{brand} Threads — {smt_lbl} Pairs (0–{})",
+                                "{brand}  ·  {}C / {}T ({smt_lbl} Pairs, CPUs 0-{})",
+                                topo.physical_cores,
+                                topo.logical_cores,
                                 topo.logical_cores.saturating_sub(1)
                             ))
                             .font(prop(11.5))
                             .strong()
                             .color(phys_col),
                         );
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Row 1 = Physical Cores  |  Row 2 = {smt_lbl} Siblings"
-                            ))
-                            .font(prop(9.5))
-                            .color(tc.text_dim),
-                        );
+                        if full_w >= 680.0 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Paired = 1 physical core (Primary + {smt_lbl})"
+                                ))
+                                .font(prop(9.5))
+                                .color(tc.text_dim),
+                            );
+                        }
                     });
 
                     let groups: Vec<Vec<CoreCell>> = if !topo.p_logical.is_empty() {
@@ -1908,23 +1962,32 @@ impl TricorderViewState {
                             .iter()
                             .enumerate()
                             .map(|(ci, grp)| {
-                                let mut v = vec![CoreCell {
-                                    logical_idx: grp[0],
-                                    title: format!("Core {ci}"),
-                                    tag: None,
-                                    color: phys_col,
-                                    variant: CoreVariant::Standard,
-                                }];
-                                if grp.len() > 1 {
-                                    v.push(CoreCell {
-                                        logical_idx: grp[1],
-                                        title: format!("Core {ci}"),
-                                        tag: Some(smt_lbl),
-                                        color: smt_col,
-                                        variant: CoreVariant::Ht,
-                                    });
-                                }
-                                v
+                                grp.iter()
+                                    .enumerate()
+                                    .map(|(ti, &logical_idx)| {
+                                        if ti == 0 {
+                                            CoreCell {
+                                                logical_idx,
+                                                title: format!("Core {ci}"),
+                                                role_badge: None,
+                                                tag: None,
+                                                role_desc: "Physical Core",
+                                                color: phys_col,
+                                                variant: CoreVariant::Standard,
+                                            }
+                                        } else {
+                                            CoreCell {
+                                                logical_idx,
+                                                title: format!("Core {ci}"),
+                                                role_badge: None,
+                                                tag: Some(smt_lbl),
+                                                role_desc: sib_desc,
+                                                color: smt_col,
+                                                variant: CoreVariant::Ht,
+                                            }
+                                        }
+                                    })
+                                    .collect()
                             })
                             .collect()
                     } else {
@@ -1934,14 +1997,18 @@ impl TricorderViewState {
                                     CoreCell {
                                         logical_idx: ci * 2,
                                         title: format!("Core {ci}"),
+                                        role_badge: None,
                                         tag: None,
+                                        role_desc: "Physical Core",
                                         color: phys_col,
                                         variant: CoreVariant::Standard,
                                     },
                                     CoreCell {
                                         logical_idx: ci * 2 + 1,
                                         title: format!("Core {ci}"),
+                                        role_badge: None,
                                         tag: Some(smt_lbl),
+                                        role_desc: sib_desc,
                                         color: smt_col,
                                         variant: CoreVariant::Ht,
                                     },
@@ -1955,7 +2022,7 @@ impl TricorderViewState {
                         tc,
                         &self.thread_histories,
                         &groups,
-                        100.0,
+                        92.0,
                         0,
                         gh,
                         style,
@@ -1972,27 +2039,33 @@ impl TricorderViewState {
                         tc.bg,
                         4.6,
                     );
-                    let brand = if topo.is_amd { "AMD Ryzen" } else { "Intel Core" };
-                    let kind = if topo.is_amd {
-                        "CCX Threads"
+                    let brand = if topo.is_amd { "AMD Ryzen" } else { "CPU" };
+                    let flat_ids: Vec<usize> = if !topo.p_logical.is_empty() {
+                        topo.p_logical.iter().flat_map(|g| g.iter().copied()).collect()
                     } else {
-                        "Threads"
+                        (0..topo.logical_cores).collect()
                     };
                     ui.label(
                         egui::RichText::new(format!(
-                            "{brand} {kind} (0–{})",
-                            topo.logical_cores.saturating_sub(1)
+                            "{brand}  ·  {}C / {}T (Solo Cores, CPUs {})",
+                            topo.physical_cores,
+                            topo.logical_cores,
+                            fmt_ranges(&flat_ids)
                         ))
-                        .font(prop(12.0))
+                        .font(prop(11.8))
                         .strong()
                         .color(col),
                     );
-                    let groups: Vec<Vec<CoreCell>> = (0..topo.logical_cores)
-                        .map(|i| {
+                    let groups: Vec<Vec<CoreCell>> = flat_ids
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, &logical_idx)| {
                             vec![CoreCell {
-                                logical_idx: i,
-                                title: format!("Thread {i}"),
+                                logical_idx,
+                                title: format!("Core {ci}"),
+                                role_badge: None,
                                 tag: None,
+                                role_desc: "Solo Core",
                                 color: col,
                                 variant: CoreVariant::Standard,
                             }]
@@ -2004,7 +2077,7 @@ impl TricorderViewState {
                         tc,
                         &self.thread_histories,
                         &groups,
-                        120.0,
+                        96.0,
                         0,
                         gh,
                         style,
@@ -3975,19 +4048,110 @@ fn paint_dashed_rect(p: &egui::Painter, r: Rect, color: Color32, dash: f32, gap:
 
 // ── CPU Core Grid Cells (`MasterMetricBox` variants) ────────────────────────
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CoreVariant {
+    Performance,
     Standard,
     Ht,
     Efficiency,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairSlot {
+    /// Standalone single-thread physical core (no HT/SMT siblings).
+    Solo,
+    /// Top primary thread of a glued HT/SMT physical core block.
+    PairTop,
+    /// Middle thread for theoretical >2-way SMT cores.
+    PairMiddle,
+    /// Bottom sibling thread of a glued HT/SMT physical core block.
+    PairBottom,
+}
+
 struct CoreCell {
     logical_idx: usize,
     title: String,
+    role_badge: Option<&'static str>,
     tag: Option<&'static str>,
+    role_desc: &'static str,
     color: Color32,
     variant: CoreVariant,
+}
+
+/// Compute `(outer_core_rect, per_thread_rects)` for every physical core group inside `grid_rect`.
+///
+/// - Adjacent physical cores are separated horizontally (`h_gap`) and vertically between bands
+///   (`band_v_gap`).
+/// - Hyperthreaded / SMT sibling threads within the same physical core (`size >= 2`) share exact
+///   horizontal boundaries (`sub[i].max.y == sub[i + 1].min.y`, 0 px gap) so they render glued
+///   together inside one continuous rounded frame.
+/// - Solo physical cores (`size == 1`) occupy a single undivided `outer_core_rect`.
+pub fn compute_core_group_rects(
+    grid_rect: Rect,
+    group_sizes: &[usize],
+    grid_cols: usize,
+) -> Vec<(Rect, Vec<Rect>)> {
+    if group_sizes.is_empty() {
+        return Vec::new();
+    }
+    let grid_cols = grid_cols.max(1);
+    let band_count = group_sizes.len().div_ceil(grid_cols).max(1);
+    let any_paired = group_sizes.iter().any(|&n| n >= 2);
+    let full_w = grid_rect.width().max(1.0);
+    let full_h = grid_rect.height().max(1.0);
+
+    let desired_h_gap = if any_paired { 6.5f32 } else { 5.0f32 };
+    let desired_band_gap = if any_paired { 7.5f32 } else { 4.5f32 };
+    let h_gap = if grid_cols > 1 {
+        desired_h_gap.min(((full_w - grid_cols as f32) / (grid_cols - 1) as f32).max(0.0))
+    } else {
+        0.0
+    };
+    let band_v_gap = if band_count > 1 {
+        desired_band_gap.min(((full_h - band_count as f32) / (band_count - 1) as f32).max(0.0))
+    } else {
+        0.0
+    };
+    let cell_w =
+        ((full_w - h_gap * grid_cols.saturating_sub(1) as f32) / grid_cols as f32).max(8.0);
+    let band_h =
+        ((full_h - band_v_gap * band_count.saturating_sub(1) as f32) / band_count as f32).max(12.0);
+
+    let mut out = Vec::with_capacity(group_sizes.len());
+    for (gi, &sz) in group_sizes.iter().enumerate() {
+        let gc = gi % grid_cols;
+        let band = gi / grid_cols;
+        let x = grid_rect.min.x + gc as f32 * (cell_w + h_gap);
+        let y = grid_rect.min.y + band as f32 * (band_h + band_v_gap);
+        let outer = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, band_h));
+        let subs = match sz {
+            0 => Vec::new(),
+            1 => vec![outer],
+            n => {
+                let y_at = |k: usize| -> f32 {
+                    if k == 0 {
+                        outer.min.y
+                    } else if k == n {
+                        outer.max.y
+                    } else {
+                        (outer.min.y + band_h * (k as f32 / n as f32))
+                            .round()
+                            .clamp(outer.min.y, outer.max.y)
+                    }
+                };
+                (0..n)
+                    .map(|ri| {
+                        Rect::from_min_max(
+                            Pos2::new(outer.min.x, y_at(ri)),
+                            Pos2::new(outer.max.x, y_at(ri + 1)),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        out.push((outer, subs));
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4013,40 +4177,30 @@ fn paint_responsive_core_grid(
     if max_cols > 0 {
         grid_cols = grid_cols.min(max_cols);
     }
-    let rows_per_group = groups.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    let band_count = groups.len().div_ceil(grid_cols).max(1);
-    let total_rows = (band_count * rows_per_group).max(1);
-
-    let h_gap = if grid_cols > 1 {
-        5.0f32.min(((full_w - grid_cols as f32) / (grid_cols - 1) as f32).max(0.0))
-    } else {
-        0.0
-    };
-    let v_gap = if total_rows > 1 {
-        4.0f32.min(((allocated_h - total_rows as f32) / (total_rows - 1) as f32).max(0.0))
-    } else {
-        0.0
-    };
-    let cell_w = ((full_w - h_gap * (grid_cols.saturating_sub(1)) as f32) / grid_cols as f32).max(8.0);
-    let cell_h =
-        ((allocated_h - v_gap * (total_rows.saturating_sub(1)) as f32) / total_rows as f32).max(10.0);
-    let needed_h =
-        (total_rows as f32 * cell_h + v_gap * total_rows.saturating_sub(1) as f32).max(allocated_h);
 
     let (grid_rect, _) = ui.allocate_exact_size(Vec2::new(full_w, allocated_h), Sense::hover());
-    let _ = needed_h;
     let clip_painter = ui.painter_at(grid_rect);
+    let sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
+    let layout = compute_core_group_rects(grid_rect, &sizes, grid_cols);
 
-    for (gi, group) in groups.iter().enumerate() {
-        let gc = gi % grid_cols;
-        let gr_base = (gi / grid_cols) * rows_per_group;
-        for (ri, cell) in group.iter().enumerate() {
-            let x = grid_rect.min.x + gc as f32 * (cell_w + h_gap);
-            let y = grid_rect.min.y + (gr_base + ri) as f32 * (cell_h + v_gap);
-            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
+    for (group, (outer_r, sub_rects)) in groups.iter().zip(layout.into_iter()) {
+        if outer_r.min.y >= grid_rect.max.y || group.is_empty() {
+            continue;
+        }
+        let is_paired = group.len() >= 2;
+        for (ri, (cell, r)) in group.iter().zip(sub_rects.iter().copied()).enumerate() {
             if r.min.y >= grid_rect.max.y {
                 continue;
             }
+            let slot = if !is_paired {
+                PairSlot::Solo
+            } else if ri == 0 {
+                PairSlot::PairTop
+            } else if ri + 1 == group.len() {
+                PairSlot::PairBottom
+            } else {
+                PairSlot::PairMiddle
+            };
             let draw_r = r.intersect(grid_rect);
             let resp = ui.interact(
                 draw_r,
@@ -4059,6 +4213,7 @@ fn paint_responsive_core_grid(
                 clip_painter.with_clip_rect(draw_r),
                 r,
                 cell,
+                slot,
                 hist,
                 pct,
                 tc,
@@ -4066,14 +4221,107 @@ fn paint_responsive_core_grid(
                 window,
                 hover_pos,
             );
+            let tag_suffix = cell.tag.map(|t| format!(" {t}")).unwrap_or_default();
             resp.on_hover_text(format!(
-                "{}{} (log. CPU #{})\nAuslastung: {pct:.1}%",
-                cell.title,
-                cell.tag.map(|t| format!(" {t}")).unwrap_or_default(),
-                cell.logical_idx
+                "{}{tag_suffix} · {}\nLogical CPU #{}\nUtilization: {pct:.1}%",
+                cell.title, cell.role_desc, cell.logical_idx
             ));
         }
+
+        // For hyperthreaded / SMT cores, weld the sibling lanes together with one shared outer
+        // frame, a continuous top accent bar, a left binding spine, and crisp internal seam lines.
+        if is_paired {
+            let primary = &group[0];
+            let pair_accent = ensure_contrast(primary.color, tc.card, 3.0);
+            let outer_draw = outer_r.intersect(grid_rect);
+            let op = clip_painter.with_clip_rect(outer_draw);
+            let top_bar = Rect::from_min_max(
+                Pos2::new(outer_r.min.x + 1.0, outer_r.min.y),
+                Pos2::new(outer_r.max.x - 1.0, (outer_r.min.y + 3.0).min(outer_r.max.y)),
+            );
+            op.rect_filled(
+                top_bar,
+                Rounding {
+                    nw: 4.5,
+                    ne: 4.5,
+                    sw: 0.0,
+                    se: 0.0,
+                },
+                pair_accent,
+            );
+            // Subtle vertical binding spine on the left edge linking both threads of 1 core
+            let spine = Rect::from_min_max(
+                Pos2::new(outer_r.min.x, outer_r.min.y + 1.0),
+                Pos2::new(
+                    (outer_r.min.x + 2.5).min(outer_r.max.x),
+                    outer_r.max.y - 1.0,
+                ),
+            );
+            op.rect_filled(
+                spine,
+                Rounding {
+                    nw: 4.0,
+                    ne: 0.0,
+                    sw: 4.0,
+                    se: 0.0,
+                },
+                with_alpha(pair_accent, if tc.is_light { 165 } else { 150 }),
+            );
+            // Internal hairline seam(s) separating glued sibling threads (0 px outer gap)
+            let seam_col = with_alpha(pair_accent, if tc.is_light { 125 } else { 115 });
+            for sub in sub_rects.iter().take(sub_rects.len().saturating_sub(1)) {
+                let sy = sub.max.y;
+                op.line_segment(
+                    [
+                        Pos2::new(outer_r.min.x + 2.5, sy),
+                        Pos2::new(outer_r.max.x - 1.0, sy),
+                    ],
+                    Stroke::new(1.0_f32, seam_col),
+                );
+            }
+            let border_col = blend_over(
+                with_alpha(pair_accent, if tc.is_light { 135 } else { 125 }),
+                tc.border_ht,
+            );
+            op.rect_stroke(
+                outer_r,
+                Rounding::same(5.0),
+                Stroke::new(1.2_f32, border_col),
+            );
+        }
     }
+}
+
+/// Draw a tiny high-contrast rounded micro-pill (`P`, `E`, `HT`, `SMT`) and return its width.
+fn paint_core_pill(
+    painter: &egui::Painter,
+    x: f32,
+    cy: f32,
+    text: &str,
+    font_size: f32,
+    accent: Color32,
+    card_bg: Color32,
+    is_light: bool,
+) -> f32 {
+    let pill_bg = blend_over(with_alpha(accent, if is_light { 34 } else { 44 }), card_bg);
+    let pill_fg = ensure_contrast(accent, pill_bg, 4.6);
+    let g = painter.layout_no_wrap(text.to_string(), mono(font_size), pill_fg);
+    let pad_x = 3.0f32;
+    let w = (g.size().x + pad_x * 2.0).ceil();
+    let h = (g.size().y + 1.5).max(font_size + 2.0).ceil();
+    let r = Rect::from_center_size(Pos2::new(x + w * 0.5, cy), Vec2::new(w, h));
+    painter.rect_filled(r, Rounding::same(2.5), pill_bg);
+    painter.rect_stroke(
+        r,
+        Rounding::same(2.5),
+        Stroke::new(0.75_f32, with_alpha(accent, if is_light { 125 } else { 135 })),
+    );
+    painter.galley(
+        Pos2::new(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5),
+        g,
+        pill_fg,
+    );
+    w
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4081,6 +4329,7 @@ fn paint_core_cell(
     painter: egui::Painter,
     rect: Rect,
     cell: &CoreCell,
+    slot: PairSlot,
     hist: Option<&SparkHistory>,
     pct: f32,
     tc: &TricorderColors,
@@ -4091,82 +4340,217 @@ fn paint_core_cell(
     let cell_bg = match cell.variant {
         CoreVariant::Efficiency => tc.card_eff,
         CoreVariant::Ht => tc.card_ht,
-        CoreVariant::Standard => tc.card,
+        CoreVariant::Performance | CoreVariant::Standard => tc.card,
     };
     let cell_text_col = ensure_contrast(cell.color, cell_bg, 4.6);
     let cell_bar_col = ensure_contrast(cell.color, cell_bg, 3.0);
-    match cell.variant {
-        CoreVariant::Efficiency => {
-            painter.rect_filled(rect, Rounding::same(3.0), tc.card_eff);
-            painter.rect_stroke(rect, Rounding::same(3.0), Stroke::new(1.0_f32, tc.border_eff));
-            let left_bar = Rect::from_min_max(
-                rect.min,
-                Pos2::new(rect.min.x + 3.0, rect.max.y),
+
+    match slot {
+        PairSlot::Solo => match cell.variant {
+            CoreVariant::Efficiency => {
+                let bcol = blend_over(
+                    with_alpha(cell_bar_col, if tc.is_light { 82 } else { 70 }),
+                    tc.border_eff,
+                );
+                painter.rect_filled(rect, Rounding::same(4.0), tc.card_eff);
+                painter.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, bcol));
+                let left_bar = Rect::from_min_max(
+                    rect.min,
+                    Pos2::new((rect.min.x + 3.0).min(rect.max.x), rect.max.y),
+                );
+                painter.rect_filled(
+                    left_bar,
+                    Rounding {
+                        nw: 4.0,
+                        ne: 0.0,
+                        sw: 4.0,
+                        se: 0.0,
+                    },
+                    cell_bar_col,
+                );
+            }
+            CoreVariant::Performance => {
+                let bcol = blend_over(
+                    with_alpha(cell_bar_col, if tc.is_light { 92 } else { 80 }),
+                    tc.border,
+                );
+                painter.rect_filled(rect, Rounding::same(5.0), tc.card);
+                painter.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, bcol));
+                let top_bar = Rect::from_min_max(
+                    Pos2::new(rect.min.x + 1.0, rect.min.y),
+                    Pos2::new(rect.max.x - 1.0, (rect.min.y + 3.0).min(rect.max.y)),
+                );
+                painter.rect_filled(
+                    top_bar,
+                    Rounding {
+                        nw: 4.5,
+                        ne: 4.5,
+                        sw: 0.0,
+                        se: 0.0,
+                    },
+                    cell_bar_col,
+                );
+            }
+            CoreVariant::Standard | CoreVariant::Ht => {
+                painter.rect_filled(rect, Rounding::same(5.0), cell_bg);
+                painter.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, tc.border));
+                let top_bar = Rect::from_min_max(
+                    Pos2::new(rect.min.x + 1.0, rect.min.y),
+                    Pos2::new(rect.max.x - 1.0, (rect.min.y + 3.0).min(rect.max.y)),
+                );
+                painter.rect_filled(
+                    top_bar,
+                    Rounding {
+                        nw: 4.5,
+                        ne: 4.5,
+                        sw: 0.0,
+                        se: 0.0,
+                    },
+                    cell_bar_col,
+                );
+            }
+        },
+        PairSlot::PairTop => {
+            painter.rect_filled(
+                rect,
+                Rounding {
+                    nw: 5.0,
+                    ne: 5.0,
+                    sw: 0.0,
+                    se: 0.0,
+                },
+                cell_bg,
             );
-            painter.rect_filled(left_bar, Rounding::same(2.0), cell_bar_col);
         }
-        CoreVariant::Ht => {
-            painter.rect_filled(rect, Rounding::same(5.0), tc.card_ht);
-            painter.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, tc.border_ht));
-            let top_bar = Rect::from_min_max(
-                Pos2::new(rect.min.x + 1.0, rect.min.y),
-                Pos2::new(rect.max.x - 1.0, rect.min.y + 2.0),
-            );
-            painter.rect_filled(top_bar, Rounding::same(2.0), cell_bar_col);
+        PairSlot::PairMiddle => {
+            painter.rect_filled(rect, Rounding::ZERO, cell_bg);
         }
-        CoreVariant::Standard => {
-            painter.rect_filled(rect, Rounding::same(5.0), tc.card);
-            painter.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, tc.border));
-            let top_bar = Rect::from_min_max(
-                Pos2::new(rect.min.x + 1.0, rect.min.y),
-                Pos2::new(rect.max.x - 1.0, rect.min.y + 3.0),
+        PairSlot::PairBottom => {
+            painter.rect_filled(
+                rect,
+                Rounding {
+                    nw: 0.0,
+                    ne: 0.0,
+                    sw: 5.0,
+                    se: 5.0,
+                },
+                cell_bg,
             );
-            painter.rect_filled(top_bar, Rounding::same(2.0), cell_bar_col);
         }
     }
 
-    let left_pad = if matches!(cell.variant, CoreVariant::Efficiency) {
+    let left_pad = if matches!(cell.variant, CoreVariant::Efficiency) || slot != PairSlot::Solo {
         6.0
+    } else {
+        5.0
+    };
+    let top_pad = if rect.height() < 34.0 {
+        2.5
+    } else if matches!(slot, PairSlot::PairMiddle | PairSlot::PairBottom) {
+        2.5
     } else {
         4.5
     };
-    let top_pad = if rect.height() < 34.0 { 3.0 } else { 4.5 };
-    let hdr_h = if rect.height() < 34.0 { 11.0 } else { 14.0 };
-    let fs = if rect.height() < 34.0 || rect.width() < 78.0 {
-        8.8
+    let hdr_h = if rect.height() < 34.0 { 11.5 } else { 14.0 };
+    let fs: f32 = if rect.height() < 34.0 || rect.width() < 86.0 {
+        8.6
     } else {
-        10.2
+        10.0
     };
+    let pill_fs: f32 = (fs - 1.6).max(6.8);
     let hdr_cy = rect.min.y + top_pad + hdr_h * 0.5;
 
     let pct_str = format!("{}%", pct as u32);
     let val_g = painter.layout_no_wrap(pct_str, mono(fs), tc.text_muted);
-    let label = match cell.tag {
-        Some(tag) => format!("{} {tag}", cell.title),
-        None => cell.title.clone(),
-    };
-    let max_tw = (rect.width() - left_pad - 4.5 - val_g.size().x - 3.0).max(8.0);
+    let val_x = rect.max.x - 4.5 - val_g.size().x;
+
+    let mut cur_x = rect.min.x + left_pad;
+    let right_limit = (val_x - 3.0).max(cur_x);
+
     if rect.width() >= 48.0 {
-        paint_clipped_text(
-            &painter,
-            Pos2::new(rect.min.x + left_pad, hdr_cy),
-            max_tw,
-            &label,
-            prop(fs),
-            cell_text_col,
-            true,
-        );
+        // Optional crisp `P` / `E` role pill badge on hybrid cores when space allows
+        if let Some(badge) = cell.role_badge {
+            if right_limit - cur_x >= 34.0 && rect.height() >= 26.0 {
+                let pw = paint_core_pill(
+                    &painter,
+                    cur_x,
+                    hdr_cy,
+                    badge,
+                    pill_fs,
+                    cell.color,
+                    cell_bg,
+                    tc.is_light,
+                );
+                cur_x += pw + 3.5;
+            }
+        }
+        // Title (`P0`, `E0`, `Core 0`)
+        let title_g = painter.layout_no_wrap(cell.title.clone(), prop(fs), cell_text_col);
+        let avail = (right_limit - cur_x).max(0.0);
+        if avail >= 8.0 {
+            if title_g.size().x <= avail {
+                let tw = title_g.size().x;
+                painter.galley(
+                    Pos2::new(cur_x, hdr_cy - title_g.size().y * 0.5),
+                    title_g,
+                    cell_text_col,
+                );
+                cur_x += tw + 3.0;
+            } else {
+                paint_clipped_text(
+                    &painter,
+                    Pos2::new(cur_x, hdr_cy),
+                    avail,
+                    &cell.title,
+                    prop(fs),
+                    cell_text_col,
+                    true,
+                );
+                cur_x = right_limit;
+            }
+        }
+        // Glued sibling pill (`HT` / `SMT`) right beside the core label
+        if let Some(tag) = cell.tag {
+            let est_w = (tag.len() as f32) * pill_fs * 0.65 + 7.0;
+            if right_limit - cur_x >= est_w && rect.height() >= 22.0 {
+                let pw = paint_core_pill(
+                    &painter,
+                    cur_x,
+                    hdr_cy,
+                    tag,
+                    pill_fs,
+                    cell.color,
+                    cell_bg,
+                    tc.is_light,
+                );
+                cur_x += pw + 3.0;
+            }
+        }
+        // Dim logical CPU index (`#10`) when plenty of horizontal space exists
+        let cpu_tag = format!("#{}", cell.logical_idx);
+        let cpu_g = painter.layout_no_wrap(cpu_tag, mono((fs - 1.1).max(7.2)), tc.text_dim);
+        if right_limit - cur_x >= cpu_g.size().x + 1.0 {
+            painter.galley(
+                Pos2::new(cur_x, hdr_cy - cpu_g.size().y * 0.5),
+                cpu_g,
+                tc.text_dim,
+            );
+        }
     }
+
     painter.galley(
-        Pos2::new(rect.max.x - 4.5 - val_g.size().x, hdr_cy - val_g.size().y * 0.5),
+        Pos2::new(val_x, hdr_cy - val_g.size().y * 0.5),
         val_g,
         tc.text_muted,
     );
 
     if let Some(h) = hist {
         let spark_r = Rect::from_min_max(
-            Pos2::new(rect.min.x + left_pad - 1.0, rect.min.y + top_pad + hdr_h + 1.0),
-            Pos2::new(rect.max.x - 3.0, rect.max.y - 2.5),
+            Pos2::new(
+                rect.min.x + left_pad - 1.0,
+                rect.min.y + top_pad + hdr_h + 1.0,
+            ),
+            Pos2::new(rect.max.x - 3.0, rect.max.y - 2.0),
         );
         paint_tricorder_sparkline(
             &painter,
@@ -4234,21 +4618,24 @@ fn collapsible_header(
         text_x += 10.0;
     }
 
+    let hint_g = right_hint.map(|h| ui.painter().layout_no_wrap(h.to_string(), mono(9.5), tc.text_dim));
+    let hint_reserve = hint_g
+        .as_ref()
+        .map_or(8.0, |g| g.size().x + 18.0);
+    let title_max_w = (rect.max.x - hint_reserve - text_x).max(40.0);
     paint_clipped_text(
         ui.painter(),
         Pos2::new(text_x, cy),
-        (w - 190.0).max(60.0),
+        title_max_w,
         title,
         prop(12.8),
         color,
         true,
     );
-    if let Some(hint) = right_hint {
-        ui.painter().text(
-            Pos2::new(rect.max.x - 6.0, cy),
-            Align2::RIGHT_CENTER,
-            hint,
-            mono(9.5),
+    if let Some(g) = hint_g {
+        ui.painter().galley(
+            Pos2::new(rect.max.x - 6.0 - g.size().x, cy - g.size().y * 0.5),
+            g,
             tc.text_dim,
         );
     }

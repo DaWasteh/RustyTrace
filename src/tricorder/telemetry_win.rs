@@ -16,9 +16,9 @@
 
 use crate::tricorder::power::cpu_package_power_from_pdh;
 use crate::tricorder::telemetry::{
-    publish_sample, sleep_interruptible, CpuTopology, DetectedGpu, DriveInfo, DriveSample,
-    GpuSample, SensorPoller, TricorderHardware, TricorderSample, AMD_IGPU_DEV_IDS, ARC_DMODEL,
-    VIRTUAL_GPU_NAMES,
+    build_cpu_topology, is_amd_brand, publish_sample, sleep_interruptible, CpuTopology,
+    DetectedGpu, DriveInfo, DriveSample, GpuSample, SensorPoller, TricorderHardware,
+    TricorderSample, AMD_IGPU_DEV_IDS, ARC_DMODEL, VIRTUAL_GPU_NAMES,
 };
 use chrono::Local;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,9 +45,10 @@ use windows::Win32::System::Registry::{
     KEY_READ, REG_BINARY, REG_DWORD, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformationEx, GetSystemFirmwareTable, GlobalMemoryStatusEx,
-    RelationProcessorCore, RelationProcessorPackage, FIRMWARE_TABLE_PROVIDER, MEMORYSTATUSEX,
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, GetSystemFirmwareTable,
+    GlobalMemoryStatusEx, RelationProcessorCore, RelationProcessorPackage,
+    FIRMWARE_TABLE_PROVIDER, GROUP_AFFINITY, LOGICAL_PROCESSOR_RELATIONSHIP, MEMORYSTATUSEX,
+    PROCESSOR_RELATIONSHIP, SYSTEM_CPU_SET_INFORMATION, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -230,12 +231,17 @@ fn count_processor_sockets() -> usize {
     let mut sockets = 0usize;
     let mut off = 0usize;
     while off + 8 <= total {
-        let info = unsafe { &*(raw_bytes.add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) };
-        let rec_size = info.Size as usize;
+        // Variable-length records may be smaller than `size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()`
+        // (whose union includes larger variants like GROUP_RELATIONSHIP), so read header fields directly.
+        let rel = unsafe {
+            std::ptr::read_unaligned(raw_bytes.add(off) as *const LOGICAL_PROCESSOR_RELATIONSHIP)
+        };
+        let rec_size =
+            unsafe { std::ptr::read_unaligned(raw_bytes.add(off + 4) as *const u32) } as usize;
         if rec_size < 8 || off.saturating_add(rec_size) > total {
             break;
         }
-        if info.Relationship == RelationProcessorPackage {
+        if rel == RelationProcessorPackage {
             sockets += 1;
         }
         off += rec_size;
@@ -243,8 +249,61 @@ fn count_processor_sockets() -> usize {
     sockets.max(1)
 }
 
-fn detect_cpu_topology(cpu_brand: &str) -> CpuTopology {
-    let is_amd = cpu_brand.contains("AMD") || cpu_brand.contains("AuthenticAMD");
+/// Query per-logical-CPU `(group, logical_idx_in_group, core_idx_in_group, efficiency_class)`
+/// entries from `GetSystemCpuSetInformation` as a fallback / efficiency-class cross-check.
+fn query_cpu_set_entries() -> Vec<(u16, usize, u8, u8)> {
+    let mut needed = 0u32;
+    unsafe {
+        let _ = GetSystemCpuSetInformation(None, 0, &mut needed, None, Some(0));
+    }
+    if needed == 0 {
+        return Vec::new();
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words.max(1)];
+    let ok = unsafe {
+        GetSystemCpuSetInformation(
+            Some(buf.as_mut_ptr() as *mut SYSTEM_CPU_SET_INFORMATION),
+            needed,
+            &mut needed,
+            None,
+            Some(0),
+        )
+        .as_bool()
+    };
+    if !ok {
+        return Vec::new();
+    }
+    let raw = buf.as_ptr() as *const u8;
+    let total = (needed as usize).min(buf.len() * std::mem::size_of::<u64>());
+    let min_sz = std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();
+    let mut entries = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= total {
+        let rec_size = unsafe { std::ptr::read_unaligned(raw.add(off) as *const u32) } as usize;
+        let rec_type = unsafe { std::ptr::read_unaligned(raw.add(off + 4) as *const i32) };
+        if rec_size < 8 || off.saturating_add(rec_size) > total {
+            break;
+        }
+        // CpuSetInformation == 0
+        if rec_type == 0 && rec_size >= min_sz {
+            let info =
+                unsafe { std::ptr::read_unaligned(raw.add(off) as *const SYSTEM_CPU_SET_INFORMATION) };
+            let cs = unsafe { info.Anonymous.CpuSet };
+            entries.push((
+                cs.Group,
+                cs.LogicalProcessorIndex as usize,
+                cs.CoreIndex,
+                cs.EfficiencyClass,
+            ));
+        }
+        off += rec_size;
+    }
+    entries
+}
+
+pub(crate) fn detect_cpu_topology(cpu_brand: &str) -> CpuTopology {
+    let is_amd = is_amd_brand(cpu_brand);
     let num_sockets = count_processor_sockets();
 
     let mut size = 0u32;
@@ -266,28 +325,41 @@ fn detect_cpu_topology(cpu_brand: &str) -> CpuTopology {
         if ok {
             let raw_bytes = buf.as_ptr() as *const u8;
             let total = (size as usize).min(buf.len() * std::mem::size_of::<u64>());
-            let min_hdr = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
-            let gm_size = std::mem::size_of::<windows::Win32::System::SystemInformation::GROUP_AFFINITY>();
+            // Exact byte offsets for `RelationProcessorCore` (`rec_size` is typically 48 bytes
+            // on x64, whereas the full `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` union is larger!).
+            let anon_off =
+                std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+            let eff_off = anon_off + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, EfficiencyClass);
+            let gc_off = anon_off + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupCount);
+            let gm_off = anon_off + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
+            let gm_size = std::mem::size_of::<GROUP_AFFINITY>();
             let mut off = 0usize;
             while off + 8 <= total {
-                let info = unsafe {
-                    &*(raw_bytes.add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
+                let rel = unsafe {
+                    std::ptr::read_unaligned(
+                        raw_bytes.add(off) as *const LOGICAL_PROCESSOR_RELATIONSHIP
+                    )
                 };
-                let rec_size = info.Size as usize;
+                let rec_size = unsafe {
+                    std::ptr::read_unaligned(raw_bytes.add(off + 4) as *const u32)
+                } as usize;
                 if rec_size < 8 || off.saturating_add(rec_size) > total {
                     break;
                 }
-                if info.Relationship == RelationProcessorCore && rec_size >= min_hdr {
-                    let proc = unsafe { &info.Anonymous.Processor };
-                    let eff = proc.EfficiencyClass;
-                    let masks_base =
-                        (proc.GroupMask.as_ptr() as usize).saturating_sub(raw_bytes as usize + off);
-                    let max_groups = rec_size.saturating_sub(masks_base) / gm_size.max(1);
-                    let group_count = (proc.GroupCount as usize).min(max_groups);
+                if rel == RelationProcessorCore && rec_size >= gm_off {
+                    let eff = unsafe { *raw_bytes.add(off + eff_off) };
+                    let raw_gc = unsafe {
+                        std::ptr::read_unaligned(raw_bytes.add(off + gc_off) as *const u16)
+                    } as usize;
+                    let max_groups = rec_size.saturating_sub(gm_off) / gm_size.max(1);
+                    let group_count = raw_gc.min(max_groups);
                     let mut logical = Vec::new();
-                    let masks_ptr = proc.GroupMask.as_ptr();
                     for gi in 0..group_count {
-                        let gm = unsafe { std::ptr::read_unaligned(masks_ptr.add(gi)) };
+                        let gm = unsafe {
+                            std::ptr::read_unaligned(
+                                raw_bytes.add(off + gm_off + gi * gm_size) as *const GROUP_AFFINITY,
+                            )
+                        };
                         let grp = gm.Group as usize;
                         let mask = gm.Mask as u64;
                         for bit in 0..64 {
@@ -306,77 +378,51 @@ fn detect_cpu_topology(cpu_brand: &str) -> CpuTopology {
         }
     }
 
-    if cores.is_empty() {
-        let logical = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        return CpuTopology {
-            is_hybrid: false,
-            is_amd,
-            has_ht: false,
-            num_sockets,
-            physical_cores: logical,
-            logical_cores: logical,
-            p_cores: logical,
-            p_threads: logical,
-            e_cores: 0,
-            e_threads: 0,
-            p_logical: (0..logical).map(|i| vec![i]).collect(),
-            e_logical: Vec::new(),
-        };
-    }
-
-    let physical_cores = cores.len();
-    let logical_cores: usize = cores.iter().map(|(_, g)| g.len()).sum();
-    let min_eff = cores.iter().map(|(e, _)| *e).min().unwrap_or(0);
-    let max_eff = cores.iter().map(|(e, _)| *e).max().unwrap_or(0);
-
-    if !is_amd && max_eff > min_eff {
-        let p_logical: Vec<Vec<usize>> = cores
-            .iter()
-            .filter(|(e, _)| *e == max_eff)
-            .map(|(_, g)| g.clone())
-            .collect();
-        let e_groups: Vec<&Vec<usize>> = cores
-            .iter()
-            .filter(|(e, _)| *e < max_eff)
-            .map(|(_, g)| g)
-            .collect();
-        let e_logical: Vec<usize> = e_groups.iter().flat_map(|g| g.iter().copied()).collect();
-        let p_threads: usize = p_logical.iter().map(Vec::len).sum();
-        CpuTopology {
-            is_hybrid: true,
-            is_amd,
-            has_ht: p_logical.iter().any(|g| g.len() > 1),
-            num_sockets,
-            physical_cores,
-            logical_cores,
-            p_cores: p_logical.len(),
-            p_threads,
-            e_cores: e_groups.len(),
-            e_threads: e_logical.len(),
-            p_logical,
-            e_logical,
-        }
-    } else {
-        let p_logical: Vec<Vec<usize>> = cores.into_iter().map(|(_, g)| g).collect();
-        let has_ht = logical_cores == 2 * physical_cores
-            || p_logical.iter().any(|g| g.len() > 1);
-        CpuTopology {
-            is_hybrid: false,
-            is_amd,
-            has_ht,
-            num_sockets,
-            physical_cores,
-            logical_cores,
-            p_cores: physical_cores,
-            p_threads: logical_cores,
-            e_cores: 0,
-            e_threads: 0,
-            p_logical,
-            e_logical: Vec::new(),
+    // Fallback or EfficiencyClass cross-check via `GetSystemCpuSetInformation`
+    let uniform_eff = cores
+        .iter()
+        .map(|(e, _)| *e)
+        .min()
+        == cores.iter().map(|(e, _)| *e).max();
+    if cores.is_empty() || (!is_amd && uniform_eff) {
+        let cs_entries = query_cpu_set_entries();
+        if !cs_entries.is_empty() {
+            if cores.is_empty() {
+                // Reconstruct physical cores grouped by (Group, CoreIndex).
+                let mut grouped: BTreeMap<(u16, u8), (u8, Vec<usize>)> = BTreeMap::new();
+                for (grp, lidx, cidx, eff) in cs_entries {
+                    let global_idx = (grp as usize) * 64 + lidx;
+                    let ent = grouped.entry((grp, cidx)).or_insert_with(|| (eff, Vec::new()));
+                    ent.0 = ent.0.max(eff);
+                    ent.1.push(global_idx);
+                }
+                cores = grouped.into_values().collect();
+            } else {
+                let cs_min = cs_entries.iter().map(|t| t.3).min().unwrap_or(0);
+                let cs_max = cs_entries.iter().map(|t| t.3).max().unwrap_or(0);
+                if cs_max > cs_min {
+                    let mut eff_by_cpu: HashMap<usize, u8> = HashMap::with_capacity(cs_entries.len());
+                    for (grp, lidx, _, eff) in cs_entries {
+                        eff_by_cpu.insert((grp as usize) * 64 + lidx, eff);
+                    }
+                    for (eff, logical) in &mut cores {
+                        if let Some(best) = logical
+                            .iter()
+                            .filter_map(|id| eff_by_cpu.get(id).copied())
+                            .max()
+                        {
+                            *eff = best;
+                        }
+                    }
+                }
+            }
         }
     }
+
+    let fallback_logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    build_cpu_topology(is_amd, num_sockets, cores, fallback_logical)
 }
 
 // ── Fast 30 Hz CPU Sampler (`NtQuerySystemInformation`) ─────────────────────

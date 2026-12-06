@@ -56,8 +56,9 @@ fn linux_read_cpu_brand() -> String {
 
 #[cfg(target_os = "linux")]
 fn linux_detect_topology(cpu_brand: &str) -> CpuTopology {
+    use crate::tricorder::telemetry::{build_cpu_topology, is_amd_brand, parse_sysfs_cpu_list};
     use std::collections::{BTreeMap, HashSet};
-    let is_amd = cpu_brand.contains("AMD") || cpu_brand.contains("AuthenticAMD");
+    let is_amd = is_amd_brand(cpu_brand);
     let mut cores: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     let mut packages: HashSet<usize> = HashSet::new();
     let mut caps: HashMap<usize, u32> = HashMap::new();
@@ -99,79 +100,50 @@ fn linux_detect_topology(cpu_brand: &str) -> CpuTopology {
         }
     }
 
-    for v in cores.values_mut() {
-        v.sort_unstable();
-    }
-    let num_sockets = packages.len().max(1);
-    if cores.is_empty() {
-        let n = std::thread::available_parallelism()
-            .map(|x| x.get())
-            .unwrap_or(4);
-        return CpuTopology {
-            is_amd,
-            num_sockets,
-            physical_cores: n,
-            logical_cores: n,
-            p_cores: n,
-            p_threads: n,
-            p_logical: (0..n).map(|i| vec![i]).collect(),
-            ..Default::default()
-        };
-    }
+    // Intel x86 hybrid CPUs on Linux expose PMU CPU masks (`/sys/devices/cpu_core/cpus` = P-cores,
+    // `/sys/devices/cpu_atom/cpus` = E-cores / LP-E-cores) rather than ARM `cpu_capacity`.
+    let x86_p_set: HashSet<usize> = std::fs::read_to_string("/sys/devices/cpu_core/cpus")
+        .map(|s| parse_sysfs_cpu_list(&s).into_iter().collect())
+        .unwrap_or_default();
+    let x86_e_set: HashSet<usize> = std::fs::read_to_string("/sys/devices/cpu_atom/cpus")
+        .map(|s| parse_sysfs_cpu_list(&s).into_iter().collect())
+        .unwrap_or_default();
+    let use_x86_pmu = !x86_p_set.is_empty() && !x86_e_set.is_empty();
 
-    let physical_cores = cores.len();
-    let logical_cores: usize = cores.values().map(Vec::len).sum();
-    let min_cap = caps.values().copied().min();
-    let max_cap = caps.values().copied().max();
+    let max_cap = caps.values().copied().max().unwrap_or(0);
+    let min_cap = caps.values().copied().min().unwrap_or(0);
+    let use_caps = !caps.is_empty() && max_cap > min_cap;
 
-    if !is_amd && min_cap.is_some() && max_cap > min_cap {
-        let p_cap = max_cap.unwrap_or(0);
-        let e_cap = min_cap.unwrap_or(0);
-        let mut p_logical = Vec::new();
-        let mut e_logical = Vec::new();
-        for threads in cores.into_values() {
-            let rep = caps.get(&threads[0]).copied().unwrap_or(0);
-            if rep <= e_cap && rep < p_cap {
-                e_logical.extend(threads);
+    let raw_cores: Vec<(u8, Vec<usize>)> = cores
+        .into_values()
+        .map(|mut threads| {
+            threads.sort_unstable();
+            let eff = if use_x86_pmu {
+                if threads.iter().any(|id| x86_p_set.contains(id)) {
+                    1
+                } else {
+                    0
+                }
+            } else if use_caps {
+                let rep = threads
+                    .iter()
+                    .filter_map(|id| caps.get(id).copied())
+                    .max()
+                    .unwrap_or(0);
+                // Keep 3-tier designs consistent: highest capacity tier = P-core (1), lower tiers = E-core (0).
+                if rep == max_cap { 1 } else { 0 }
             } else {
-                p_logical.push(threads);
-            }
-        }
-        let p_threads: usize = p_logical.iter().map(Vec::len).sum();
-        let e_threads = e_logical.len();
-        CpuTopology {
-            is_hybrid: true,
-            is_amd,
-            has_ht: p_logical.iter().any(|g| g.len() > 1),
-            num_sockets,
-            physical_cores,
-            logical_cores,
-            p_cores: p_logical.len(),
-            p_threads,
-            e_cores: e_threads,
-            e_threads,
-            p_logical,
-            e_logical,
-        }
-    } else {
-        let p_logical: Vec<Vec<usize>> = cores.into_values().collect();
-        let has_ht =
-            logical_cores == 2 * physical_cores || p_logical.iter().any(|g| g.len() > 1);
-        CpuTopology {
-            is_hybrid: false,
-            is_amd,
-            has_ht,
-            num_sockets,
-            physical_cores,
-            logical_cores,
-            p_cores: physical_cores,
-            p_threads: logical_cores,
-            e_cores: 0,
-            e_threads: 0,
-            p_logical,
-            e_logical: Vec::new(),
-        }
-    }
+                0
+            };
+            (eff, threads)
+        })
+        .collect();
+
+    let num_sockets = packages.len().max(1);
+    let fallback_logical = std::thread::available_parallelism()
+        .map(|x| x.get())
+        .unwrap_or(4);
+    build_cpu_topology(is_amd, num_sockets, raw_cores, fallback_logical)
 }
 
 #[cfg(target_os = "linux")]

@@ -369,7 +369,143 @@ pub(crate) fn publish_sample(slot: &Arc<Mutex<Option<TricorderSample>>>, sample:
     }
 }
 
-/// Compute human-friendly CPU hint text (`"24C / 24T  ·  8P + 16E"`).
+/// Return `true` when the CPU brand string identifies an AMD processor
+/// (guarded against false hybrid P/E classification from varying scheduler scores on Zen CPUs).
+pub fn is_amd_brand(cpu_brand: &str) -> bool {
+    cpu_brand.to_ascii_lowercase().contains("amd") || cpu_brand.contains("AuthenticAMD")
+}
+
+/// Parse a Linux sysfs CPU list such as `"0-1,10-13,22-23"` into sorted unique logical CPU IDs.
+pub fn parse_sysfs_cpu_list(raw: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in raw.trim().split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((a_s, b_s)) = tok.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a_s.trim().parse::<usize>(), b_s.trim().parse::<usize>()) {
+                // Guard against malformed huge ranges in synthetic/corrupt input
+                if a <= b && b - a <= 4096 {
+                    out.extend(a..=b);
+                }
+            }
+        } else if let Ok(v) = tok.parse::<usize>() {
+            out.push(v);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Build a normalized, deterministically ordered `CpuTopology` from per-physical-core
+/// `(efficiency_class, logical_cpu_ids)` records.
+///
+/// - Higher `efficiency_class` denotes Performance (P) cores; all lower classes (including both
+///   E-cores and LP-E-cores on 3-tier Meteor Lake / Arrow Lake-H designs) are grouped as E-cores.
+/// - Homogeneous AMD CPUs are never flagged as hybrid even if the OS exposes varying scheduler
+///   scores, while preserving true SMT sibling pairs (`group.len() >= 2`).
+/// - Non-HT hybrid CPUs (e.g. Intel Arrow Lake Core Ultra 200S) yield `is_hybrid = true` and
+///   `has_ht = false` with 1-element solo groups inside `p_logical`.
+pub fn build_cpu_topology(
+    is_amd: bool,
+    num_sockets: usize,
+    raw_cores: Vec<(u8, Vec<usize>)>,
+    fallback_logical: usize,
+) -> CpuTopology {
+    let num_sockets = num_sockets.max(1);
+    let mut cores: Vec<(u8, Vec<usize>)> = raw_cores
+        .into_iter()
+        .filter_map(|(eff, mut g)| {
+            g.sort_unstable();
+            g.dedup();
+            (!g.is_empty()).then_some((eff, g))
+        })
+        .collect();
+
+    if cores.is_empty() {
+        let logical = fallback_logical.max(1);
+        return CpuTopology {
+            is_hybrid: false,
+            is_amd,
+            has_ht: false,
+            num_sockets,
+            physical_cores: logical,
+            logical_cores: logical,
+            p_cores: logical,
+            p_threads: logical,
+            e_cores: 0,
+            e_threads: 0,
+            p_logical: (0..logical).map(|i| vec![i]).collect(),
+            e_logical: Vec::new(),
+        };
+    }
+
+    // Order physical cores deterministically by their lowest logical CPU index.
+    cores.sort_by_key(|(_, g)| g[0]);
+
+    let physical_cores = cores.len();
+    let logical_cores: usize = cores.iter().map(|(_, g)| g.len()).sum();
+    let min_eff = cores.iter().map(|(e, _)| *e).min().unwrap_or(0);
+    let max_eff = cores.iter().map(|(e, _)| *e).max().unwrap_or(0);
+
+    if !is_amd && max_eff > min_eff {
+        let p_logical: Vec<Vec<usize>> = cores
+            .iter()
+            .filter(|(e, _)| *e == max_eff)
+            .map(|(_, g)| g.clone())
+            .collect();
+        let e_groups: Vec<&Vec<usize>> = cores
+            .iter()
+            .filter(|(e, _)| *e < max_eff)
+            .map(|(_, g)| g)
+            .collect();
+        let e_logical: Vec<usize> = e_groups.iter().flat_map(|g| g.iter().copied()).collect();
+        let p_threads: usize = p_logical.iter().map(Vec::len).sum();
+        let has_ht = p_logical.iter().any(|g| g.len() > 1)
+            || e_groups.iter().any(|g| g.len() > 1);
+        CpuTopology {
+            is_hybrid: true,
+            is_amd,
+            has_ht,
+            num_sockets,
+            physical_cores,
+            logical_cores,
+            p_cores: p_logical.len(),
+            p_threads,
+            e_cores: e_groups.len(),
+            e_threads: e_logical.len(),
+            p_logical,
+            e_logical,
+        }
+    } else {
+        let p_logical: Vec<Vec<usize>> = cores.into_iter().map(|(_, g)| g).collect();
+        let has_ht = p_logical.iter().any(|g| g.len() > 1);
+        CpuTopology {
+            is_hybrid: false,
+            is_amd,
+            has_ht,
+            num_sockets,
+            physical_cores,
+            logical_cores,
+            p_cores: physical_cores,
+            p_threads: logical_cores,
+            e_cores: 0,
+            e_threads: 0,
+            p_logical,
+            e_logical: Vec::new(),
+        }
+    }
+}
+
+/// Detect the live Windows host's Tricorder CPU topology for the given brand string.
+#[cfg(windows)]
+pub fn detect_host_cpu_topology(cpu_brand: &str) -> CpuTopology {
+    backend::detect_cpu_topology(cpu_brand)
+}
+
+/// Compute human-friendly CPU hint text (`"24C / 24T  ·  8P + 16E"` or `"24C / 32T  ·  8P (HT) + 16E"`).
 pub fn format_cpu_hint(topo: &CpuTopology) -> String {
     let sock_txt = if topo.num_sockets > 1 {
         format!("  ·  {}× Socket", topo.num_sockets)
@@ -378,7 +514,11 @@ pub fn format_cpu_hint(topo: &CpuTopology) -> String {
     };
     let mut hint = format!("{}C / {}T{sock_txt}", topo.physical_cores, topo.logical_cores);
     if topo.is_hybrid {
-        hint.push_str(&format!("  ·  {}P + {}E", topo.p_cores, topo.e_cores));
+        if topo.has_ht {
+            hint.push_str(&format!("  ·  {}P (HT) + {}E", topo.p_cores, topo.e_cores));
+        } else {
+            hint.push_str(&format!("  ·  {}P + {}E", topo.p_cores, topo.e_cores));
+        }
     } else if topo.has_ht {
         hint.push_str(if topo.is_amd {
             "  ·  SMT"
