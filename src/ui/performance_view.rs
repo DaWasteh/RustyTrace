@@ -24,6 +24,7 @@ pub enum PerfTarget {
     Gpu(usize),
     Nic(String),
     DiskIo,
+    Disk(String),
     PowerThermals,
 }
 
@@ -44,6 +45,7 @@ impl Default for PerformanceViewState {
 #[derive(Default)]
 pub struct PerformanceOutcome {
     pub navigate_to: Option<NavView>,
+    pub goto_process_pid: Option<u32>,
     pub graph_style_changed: bool,
     pub toggle_summary_view: bool,
 }
@@ -211,12 +213,12 @@ pub fn render(
                         ui.add_space(5.0);
                     }
 
-                    // Disk I/O
+                    // Disk I/O (aggregate) + per-physical-disk selector tiles
                     if selector_tile(
                         ui,
                         p,
                         strip_w - 6.0,
-                        "Disk I/O",
+                        "Disk I/O (All)",
                         &format!(
                             "R {}  W {}",
                             format_rate_compact(snap.disk_total_read_bps),
@@ -232,6 +234,37 @@ pub fn render(
                         state.selected = PerfTarget::DiskIo;
                     }
                     ui.add_space(5.0);
+
+                    for pd in &snap.physical_disks {
+                        let dlog = snap
+                            .disk_io_logs
+                            .get(&pd.instance)
+                            .map(|l| &l.active_pct)
+                            .unwrap_or(&empty_log);
+                        let short: String = format!("Disk {}", pd.instance).chars().take(19).collect();
+                        let sub = format!(
+                            "{:.0}% · R {} W {}",
+                            pd.active_pct,
+                            format_rate_compact(pd.read_bps),
+                            format_rate_compact(pd.write_bps)
+                        );
+                        if selector_tile(
+                            ui,
+                            p,
+                            strip_w - 6.0,
+                            &short,
+                            &sub,
+                            p.orange,
+                            dlog,
+                            Some(100.0),
+                            state.selected == PerfTarget::Disk(pd.instance.clone()),
+                            style,
+                            axis,
+                        ) {
+                            state.selected = PerfTarget::Disk(pd.instance.clone());
+                        }
+                        ui.add_space(5.0);
+                    }
 
                     // Network adapters (top 6 active / non-empty)
                     for nic in snap.nics.iter().take(6) {
@@ -300,7 +333,11 @@ pub fn render(
                         out.toggle_summary_view |= dbl;
                     }
                     PerfTarget::Memory => {
-                        out.toggle_summary_view |= render_memory_detail(ui, p, snap, style, axis);
+                        let (dbl, jump_pid) = render_memory_detail(ui, p, snap, style, axis);
+                        out.toggle_summary_view |= dbl;
+                        if jump_pid.is_some() {
+                            out.goto_process_pid = jump_pid;
+                        }
                     }
                     PerfTarget::Gpu(idx) => {
                         out.toggle_summary_view |=
@@ -311,7 +348,16 @@ pub fn render(
                             render_nic_detail(ui, p, snap, name, style, axis);
                     }
                     PerfTarget::DiskIo => {
-                        out.toggle_summary_view |= render_disk_detail(ui, p, snap, style, axis);
+                        let (dbl, pick_disk) = render_disk_detail(ui, p, snap, style, axis);
+                        out.toggle_summary_view |= dbl;
+                        if let Some(inst) = pick_disk {
+                            state.selected = PerfTarget::Disk(inst);
+                        }
+                    }
+                    PerfTarget::Disk(inst) => {
+                        let inst_c = inst.clone();
+                        out.toggle_summary_view |=
+                            render_single_disk_detail(ui, p, snap, &inst_c, style, axis);
                     }
                     PerfTarget::PowerThermals => render_power_thermals(ui, p, snap),
                 });
@@ -436,11 +482,16 @@ fn render_cpu_detail(
 
         if *show_all_cores && !snap.per_core_pct.is_empty() {
             ui.add_space(12.0);
-            ui.label(
-                egui::RichText::new("Logical Processor Activity (P = Performance, E = Efficiency, C = Standard)")
-                    .size(11.5)
-                    .color(p.text_muted),
-            );
+            let parked_cnt = snap.parked_cores.iter().filter(|&&b| b).count();
+            let core_hdr = if parked_cnt > 0 {
+                format!(
+                    "Logical Processor Activity (P = Performance, E = Efficiency, C = Standard · {parked_cnt} parked)"
+                )
+            } else {
+                "Logical Processor Activity (P = Performance, E = Efficiency, C = Standard)"
+                    .to_string()
+            };
+            ui.label(egui::RichText::new(core_hdr).size(11.5).color(p.text_muted));
             ui.add_space(6.0);
             let n = snap.per_core_pct.len();
             let avail_w = ui.available_width();
@@ -470,8 +521,9 @@ fn render_cpu_detail(
                             .unwrap_or(CoreKind::Standard);
                         let pct = snap.per_core_pct[c];
                         let freq = snap.per_core_freq_mhz.get(c).copied().unwrap_or(0);
+                        let parked = snap.parked_cores.get(c).copied().unwrap_or(false);
                         let hist = snap.per_core_log.get(c).unwrap_or(&empty);
-                        core_tile_log(ui, p, tw, th, c, kind, pct, freq, hist, style, axis);
+                        core_tile_log(ui, p, tw, th, c, kind, pct, freq, parked, hist, style, axis);
                     }
                 });
                 ui.add_space(gap);
@@ -488,8 +540,9 @@ fn render_memory_detail(
     snap: &TelemetrySnapshot,
     style: GraphStyle,
     axis: TimeAxisMode,
-) -> bool {
+) -> (bool, Option<u32>) {
     let mut dbl_clicked = false;
+    let mut goto_pid: Option<u32> = None;
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Memory").size(18.0).strong());
@@ -519,15 +572,77 @@ fn render_memory_detail(
         }
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Memory Composition").size(11.5).color(p.text_muted));
-        segmented_bar(
-            ui,
-            p,
-            24.0,
-            snap.ram_pct / 100.0,
-            with_alpha(p.purple, 195),
-            &format!("In Use: {} ({:.1}%)", format_bytes(snap.ram_used_bytes), snap.ram_pct),
-            &format!("Available: {}", format_bytes(snap.ram_available_bytes)),
-        );
+        let has_comp = snap.sys_perf.standby_bytes > 0 || snap.sys_perf.modified_bytes > 0;
+        if has_comp && snap.ram_total_bytes > 0 {
+            let total = snap.ram_total_bytes as f64;
+            let modified = snap.sys_perf.modified_bytes.min(snap.ram_total_bytes);
+            let standby = snap.sys_perf.standby_bytes.min(snap.ram_available_bytes);
+            let free = if snap.sys_perf.free_bytes > 0 {
+                snap.sys_perf.free_bytes.min(snap.ram_available_bytes)
+            } else {
+                snap.ram_available_bytes.saturating_sub(standby)
+            };
+            let in_use = snap
+                .ram_total_bytes
+                .saturating_sub(modified.saturating_add(standby).saturating_add(free));
+            let segs = [
+                ("In Use", in_use, p.purple),
+                ("Modified", modified, p.amber),
+                ("Standby", standby, p.cyan),
+                ("Free", free, with_alpha(p.green, 120)),
+            ];
+            let bar_w = ui.available_width().max(120.0);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(bar_w, 24.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, Rounding::same(4.0), p.chart_bg);
+            let mut x = rect.min.x;
+            for (_, bytes, col) in segs {
+                let sw = ((bytes as f64 / total) * rect.width() as f64) as f32;
+                if sw > 0.5 {
+                    let sr = Rect::from_min_max(
+                        Pos2::new(x, rect.min.y),
+                        Pos2::new((x + sw).min(rect.max.x), rect.max.y),
+                    );
+                    painter.rect_filled(sr, Rounding::same(0.0), with_alpha(col, 200));
+                    x += sw;
+                }
+            }
+            painter.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, p.border));
+            resp.on_hover_text(format!(
+                "In Use: {} ({:.1}%)\nModified: {} ({:.1}%)\nStandby (Cached): {} ({:.1}%)\nFree: {} ({:.1}%)",
+                format_bytes(in_use),
+                in_use as f64 / total * 100.0,
+                format_bytes(modified),
+                modified as f64 / total * 100.0,
+                format_bytes(standby),
+                standby as f64 / total * 100.0,
+                format_bytes(free),
+                free as f64 / total * 100.0,
+            ));
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, bytes, col) in segs {
+                    let (sw_r, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                    ui.painter().rect_filled(sw_r, 2.0, col);
+                    ui.label(
+                        egui::RichText::new(format!("{lbl}: {}", format_bytes(bytes)))
+                            .font(mono(9.5))
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(6.0);
+                }
+            });
+        } else {
+            segmented_bar(
+                ui,
+                p,
+                24.0,
+                snap.ram_pct / 100.0,
+                with_alpha(p.purple, 195),
+                &format!("In Use: {} ({:.1}%)", format_bytes(snap.ram_used_bytes), snap.ram_pct),
+                &format!("Available: {}", format_bytes(snap.ram_available_bytes)),
+            );
+        }
         if snap.sys_perf.commit_limit_bytes > 0 {
             ui.add_space(6.0);
             let cfrac = (snap.sys_perf.commit_total_bytes as f64
@@ -605,20 +720,32 @@ fn render_memory_detail(
         }
 
         ui.add_space(12.0);
-        ui.label(egui::RichText::new("Top Memory Consumers").strong().size(12.5));
+        ui.label(
+            egui::RichText::new("Top Memory Consumers (click to open in Processes)")
+                .strong()
+                .size(12.5),
+        );
         ui.add_space(4.0);
         let mut by_mem: Vec<&crate::telemetry::RichProcess> = snap.processes.iter().collect();
         by_mem.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
         let top_m = by_mem.first().map(|x| x.memory_bytes).unwrap_or(1).max(1) as f32;
         for pr in by_mem.into_iter().take(10) {
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [180.0, 18.0],
-                    egui::Label::new(
-                        egui::RichText::new(format!("{} ({})", pr.name, pr.pid)).size(11.0),
+                let lbl_resp = ui
+                    .add_sized(
+                        [180.0, 18.0],
+                        egui::Label::new(
+                            egui::RichText::new(format!("{} ({})", pr.name, pr.pid))
+                                .size(11.0)
+                                .color(p.accent),
+                        )
+                        .truncate()
+                        .sense(Sense::click()),
                     )
-                    .truncate(),
-                );
+                    .on_hover_text("Click to inspect process in Processes view");
+                if lbl_resp.clicked() {
+                    goto_pid = Some(pr.pid);
+                }
                 segmented_bar(
                     ui,
                     p,
@@ -634,7 +761,7 @@ fn render_memory_detail(
             });
         }
     });
-    dbl_clicked
+    (dbl_clicked, goto_pid)
 }
 
 fn render_gpu_detail(
@@ -738,7 +865,45 @@ fn render_gpu_detail(
                     None,
                 );
             });
-            if g.vram_total_bytes > 0 {
+            if g.vram_total_bytes > 0 && g.shared_total_bytes > 0 {
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    oscilloscope_single_log(
+                        &mut cols[0],
+                        p,
+                        98.0,
+                        &el.vram_pct,
+                        p.cyan,
+                        Some(100.0),
+                        |v| format!("{v:.0}%"),
+                        &format!(
+                            "Dedicated VRAM ({} / {})",
+                            format_bytes(g.vram_used_bytes),
+                            format_bytes(g.vram_total_bytes)
+                        ),
+                        style,
+                        axis,
+                        None,
+                    );
+                    oscilloscope_single_log(
+                        &mut cols[1],
+                        p,
+                        98.0,
+                        &el.shared_vram_pct,
+                        p.accent,
+                        Some(100.0),
+                        |v| format!("{v:.0}%"),
+                        &format!(
+                            "Shared GPU Memory ({} / {})",
+                            format_bytes(g.shared_used_bytes),
+                            format_bytes(g.shared_total_bytes)
+                        ),
+                        style,
+                        axis,
+                        None,
+                    );
+                });
+            } else if g.vram_total_bytes > 0 {
                 ui.add_space(6.0);
                 oscilloscope_single_log(
                     ui,
@@ -752,6 +917,25 @@ fn render_gpu_detail(
                         "Dedicated GPU Memory ({} / {})",
                         format_bytes(g.vram_used_bytes),
                         format_bytes(g.vram_total_bytes)
+                    ),
+                    style,
+                    axis,
+                    None,
+                );
+            } else if g.shared_total_bytes > 0 {
+                ui.add_space(6.0);
+                oscilloscope_single_log(
+                    ui,
+                    p,
+                    98.0,
+                    &el.shared_vram_pct,
+                    p.accent,
+                    Some(100.0),
+                    |v| format!("{v:.0}%"),
+                    &format!(
+                        "Shared GPU Memory ({} / {})",
+                        format_bytes(g.shared_used_bytes),
+                        format_bytes(g.shared_total_bytes)
                     ),
                     style,
                     axis,
@@ -933,8 +1117,9 @@ fn render_disk_detail(
     snap: &TelemetrySnapshot,
     style: GraphStyle,
     axis: TimeAxisMode,
-) -> bool {
+) -> (bool, Option<String>) {
     let mut dbl_clicked = false;
+    let mut pick_disk: Option<String> = None;
     p.card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -984,6 +1169,13 @@ fn render_disk_detail(
                     .inner_margin(egui::Margin::symmetric(10.0, 5.0))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("Open Graph →")
+                                .on_hover_text("Inspect live per-disk oscilloscope")
+                                .clicked()
+                            {
+                                pick_disk = Some(pd.instance.clone());
+                            }
                             ui.label(
                                 egui::RichText::new(format!("Disk {}", pd.instance))
                                     .font(mono(11.0))
@@ -1039,6 +1231,102 @@ fn render_disk_detail(
             );
             ui.add_space(6.0);
         }
+    });
+    (dbl_clicked, pick_disk)
+}
+
+fn render_single_disk_detail(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    instance: &str,
+    style: GraphStyle,
+    axis: TimeAxisMode,
+) -> bool {
+    let Some(pd) = snap.physical_disks.iter().find(|d| d.instance == instance) else {
+        ui.label("Physical disk no longer present.");
+        return false;
+    };
+    let mut dbl_clicked = false;
+    let empty = LogSeriesSnapshot::default();
+    let logs = snap.disk_io_logs.get(instance);
+    let r_log = logs.map(|l| &l.read_bps).unwrap_or(&empty);
+    let w_log = logs.map(|l| &l.write_bps).unwrap_or(&empty);
+    let a_log = logs.map(|l| &l.active_pct).unwrap_or(&empty);
+
+    p.card_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Physical Disk {instance}"))
+                    .size(17.5)
+                    .strong(),
+            );
+            badge_pill(
+                ui,
+                &format!("Active {:.0}%", pd.active_pct),
+                p.heat_color(pd.active_pct),
+            );
+            badge_pill(ui, "HARDWARE", p.green);
+        });
+        ui.add_space(8.0);
+        if oscilloscope_single_log(
+            ui,
+            p,
+            145.0,
+            a_log,
+            p.orange,
+            Some(100.0),
+            |v| format!("{v:.0}%"),
+            "Active Time (%)",
+            style,
+            axis,
+            None,
+        )
+        .double_clicked()
+        {
+            dbl_clicked = true;
+        }
+        ui.add_space(8.0);
+        if oscilloscope_dual_log(
+            ui,
+            p,
+            165.0,
+            "Read",
+            r_log,
+            p.amber,
+            "Write",
+            w_log,
+            p.orange,
+            None,
+            |v| format_rate(v as f64),
+            style,
+            axis,
+        )
+        .double_clicked()
+        {
+            dbl_clicked = true;
+        }
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            stat_box(ui, p, "Read Rate", &format_rate(pd.read_bps), p.amber);
+            stat_box(ui, p, "Write Rate", &format_rate(pd.write_bps), p.orange);
+            stat_box(ui, p, "Read IOPS", &format!("{:.0}/s", pd.read_iops), p.text);
+            stat_box(ui, p, "Write IOPS", &format!("{:.0}/s", pd.write_iops), p.text);
+            stat_box(
+                ui,
+                p,
+                "Queue Depth",
+                &format!("{:.1}", pd.queue_depth),
+                if pd.queue_depth > 4.0 { p.amber } else { p.green },
+            );
+            stat_box(
+                ui,
+                p,
+                "Active Time",
+                &format!("{:.1}%", pd.active_pct),
+                p.heat_color(pd.active_pct),
+            );
+        });
     });
     dbl_clicked
 }

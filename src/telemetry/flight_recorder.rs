@@ -10,6 +10,8 @@ pub enum SpikeKind {
     MemoryHigh,
     NetworkBurst,
     ConnectionBurst,
+    DiskBurst,
+    GpuSpike,
 }
 
 impl SpikeKind {
@@ -19,6 +21,8 @@ impl SpikeKind {
             SpikeKind::MemoryHigh => "High RAM",
             SpikeKind::NetworkBurst => "Net Burst",
             SpikeKind::ConnectionBurst => "Conn Burst",
+            SpikeKind::DiskBurst => "Disk Burst",
+            SpikeKind::GpuSpike => "GPU Spike",
         }
     }
 }
@@ -64,6 +68,8 @@ pub struct FlightFrame {
     pub process_count: usize,
     pub active_rules: usize,
     pub spikes: Vec<SpikeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_note: Option<String>,
     pub top_processes_cpu: Vec<FlightProcessEntry>,
     pub top_processes_net: Vec<FlightProcessEntry>,
     pub top_destinations: Vec<FlightDestinationEntry>,
@@ -85,6 +91,7 @@ pub struct FlightRecorder {
     pub recording: bool,
     pub cpu_spike_threshold: f32,
     rolling_net_bps: f64,
+    rolling_disk_bps: f64,
     prev_conn_count: usize,
 }
 
@@ -102,6 +109,7 @@ impl FlightRecorder {
                 80.0
             },
             rolling_net_bps: 0.0,
+            rolling_disk_bps: 0.0,
             prev_conn_count: 0,
         }
     }
@@ -128,7 +136,21 @@ impl FlightRecorder {
     pub fn clear(&mut self) {
         self.frames.clear();
         self.rolling_net_bps = 0.0;
+        self.rolling_disk_bps = 0.0;
         self.prev_conn_count = 0;
+    }
+
+    /// Tag the most recently recorded frame with a manual user bookmark label.
+    pub fn drop_marker(&mut self, note: String) -> Option<u64> {
+        let clean = note.trim();
+        let label = if clean.is_empty() {
+            "Bookmark".to_string()
+        } else {
+            clean.chars().take(80).collect()
+        };
+        let last = self.frames.back_mut()?;
+        last.marker_note = Some(label);
+        Some(last.seq)
     }
 
     /// Append a new frame and run automatic anomaly/spike tagging.
@@ -166,6 +188,26 @@ impl FlightRecorder {
         if self.prev_conn_count > 0 && frame.active_connections >= self.prev_conn_count + 20 {
             spikes.push(SpikeKind::ConnectionBurst);
         }
+        let dr = if frame.disk_read_bps.is_finite() && frame.disk_read_bps >= 0.0 {
+            frame.disk_read_bps
+        } else {
+            0.0
+        };
+        let dw = if frame.disk_write_bps.is_finite() && frame.disk_write_bps >= 0.0 {
+            frame.disk_write_bps
+        } else {
+            0.0
+        };
+        let total_disk = dr + dw;
+        if self.frames.len() >= 5
+            && total_disk > 50.0 * 1024.0 * 1024.0
+            && total_disk > self.rolling_disk_bps * 3.5
+        {
+            spikes.push(SpikeKind::DiskBurst);
+        }
+        if frame.top_gpu_pct.is_some_and(|g| g.is_finite() && g >= 92.0) {
+            spikes.push(SpikeKind::GpuSpike);
+        }
         frame.spikes = spikes;
 
         self.rolling_net_bps = if !self.rolling_net_bps.is_finite() || self.rolling_net_bps == 0.0 {
@@ -173,6 +215,12 @@ impl FlightRecorder {
         } else {
             self.rolling_net_bps * 0.85 + total_net * 0.15
         };
+        self.rolling_disk_bps =
+            if !self.rolling_disk_bps.is_finite() || self.rolling_disk_bps == 0.0 {
+                total_disk
+            } else {
+                self.rolling_disk_bps * 0.85 + total_disk * 0.15
+            };
         self.prev_conn_count = frame.active_connections;
 
         if self.frames.len() >= self.capacity {
@@ -239,6 +287,7 @@ mod tests {
             process_count: 10,
             active_rules: 0,
             spikes: Vec::new(),
+            marker_note: None,
             top_processes_cpu: Vec::new(),
             top_processes_net: Vec::new(),
             top_destinations: Vec::new(),

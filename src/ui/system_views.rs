@@ -15,15 +15,61 @@ use crate::ui::theme::{mono, with_alpha, ThemePalette};
 use eframe::egui::{self, Stroke, Vec2};
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistorySortCol {
+    App,
+    #[default]
+    CpuTime,
+    PeakRam,
+    NetSent,
+    NetRecv,
+    Conns,
+    UniqueIps,
+    DiskRead,
+    DiskWrite,
+    Active,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SvcSortCol {
+    #[default]
+    DisplayName,
+    Name,
+    Status,
+    Pid,
+    Startup,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppsSortCol {
+    #[default]
+    Name,
+    Version,
+    Publisher,
+    Size,
+    Installed,
+}
+
 pub struct SystemViewsState {
     pub history_search: String,
+    pub focus_history_search: bool,
+    pub history_sort: HistorySortCol,
+    pub history_asc: bool,
     pub svc_search: String,
+    pub focus_svc_search: bool,
     pub svc_running_only: bool,
+    pub svc_sort: SvcSortCol,
+    pub svc_asc: bool,
     pub startup_search: String,
+    pub focus_startup_search: bool,
     pub apps_tab_users: bool,
     pub apps_search: String,
+    pub focus_apps_search: bool,
+    pub apps_sort: AppsSortCol,
+    pub apps_asc: bool,
     pub scan_path: String,
     pub bench_dir: String,
+    pub status_msg: Option<(bool, String)>,
     svc_requested: bool,
     startup_requested: bool,
     apps_requested: bool,
@@ -39,13 +85,24 @@ impl Default for SystemViewsState {
         let default_bench = std::env::temp_dir().display().to_string();
         Self {
             history_search: String::new(),
+            focus_history_search: false,
+            history_sort: HistorySortCol::CpuTime,
+            history_asc: false,
             svc_search: String::new(),
+            focus_svc_search: false,
             svc_running_only: false,
+            svc_sort: SvcSortCol::DisplayName,
+            svc_asc: true,
             startup_search: String::new(),
+            focus_startup_search: false,
             apps_tab_users: false,
             apps_search: String::new(),
+            focus_apps_search: false,
+            apps_sort: AppsSortCol::Name,
+            apps_asc: true,
             scan_path: default_scan,
             bench_dir: default_bench,
+            status_msg: None,
             svc_requested: false,
             startup_requested: false,
             apps_requested: false,
@@ -63,6 +120,7 @@ pub fn render_app_history(
     hub: &TelemetryHub,
     state: &mut SystemViewsState,
 ) {
+    let mut do_export = false;
     p.card_frame_compact().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             section_heading(
@@ -75,22 +133,30 @@ pub fn render_app_history(
                     format_time_hms(snap.app_history_since_ms)
                 )),
             );
-            ui.add(
+            let sr = ui.add(
                 egui::TextEdit::singleline(&mut state.history_search)
                     .hint_text("Filter app...")
                     .desired_width(210.0),
             );
+            if state.focus_history_search {
+                sr.request_focus();
+                state.focus_history_search = false;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Reset History").clicked() {
                     hub.send(HubCommand::ResetAppHistory);
                 }
+                if ui.button("Export CSV").clicked() {
+                    do_export = true;
+                }
             });
         });
+        draw_status_banner(ui, p, state);
     });
 
     ui.add_space(6.0);
     let q = state.history_search.trim().to_lowercase();
-    let rows: Vec<_> = snap
+    let mut rows: Vec<_> = snap
         .app_history
         .iter()
         .filter(|e| {
@@ -99,6 +165,33 @@ pub fn render_app_history(
                 || e.exe_path.to_lowercase().contains(&q)
         })
         .collect();
+    rows.sort_by(|a, b| {
+        let ord = match state.history_sort {
+            HistorySortCol::App => a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()),
+            HistorySortCol::CpuTime => a
+                .cpu_seconds
+                .partial_cmp(&b.cpu_seconds)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            HistorySortCol::PeakRam => a.peak_memory_bytes.cmp(&b.peak_memory_bytes),
+            HistorySortCol::NetSent => a.net_sent_bytes.cmp(&b.net_sent_bytes),
+            HistorySortCol::NetRecv => a.net_recv_bytes.cmp(&b.net_recv_bytes),
+            HistorySortCol::Conns => a.connections_seen.cmp(&b.connections_seen),
+            HistorySortCol::UniqueIps => a.remote_ips.len().cmp(&b.remote_ips.len()),
+            HistorySortCol::DiskRead => a.disk_read_bytes.cmp(&b.disk_read_bytes),
+            HistorySortCol::DiskWrite => a.disk_write_bytes.cmp(&b.disk_write_bytes),
+            HistorySortCol::Active => a
+                .active_seconds
+                .partial_cmp(&b.active_seconds)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        };
+        if state.history_asc { ord } else { ord.reverse() }
+    });
+    if do_export {
+        state.status_msg = match export_app_history_csv(&rows) {
+            Ok(path) => Some((true, format!("Exported {} app(s) to {path}", rows.len()))),
+            Err(e) => Some((false, format!("Export failed: {e}"))),
+        };
+    }
 
     egui::Frame::none()
         .fill(p.card)
@@ -110,15 +203,16 @@ pub fn render_app_history(
                 .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        hdr(ui, p, "Application", 190.0);
-                        hdr(ui, p, "CPU Time", 90.0);
-                        hdr(ui, p, "Peak RAM", 86.0);
-                        hdr(ui, p, "Net Sent", 84.0);
-                        hdr(ui, p, "Net Recv", 84.0);
-                        hdr(ui, p, "Unique IPs", 76.0);
-                        hdr(ui, p, "Disk Read", 84.0);
-                        hdr(ui, p, "Disk Write", 84.0);
-                        hdr(ui, p, "Active", 76.0);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::App, "Application", 180.0, true);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::CpuTime, "CPU Time", 86.0, false);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::PeakRam, "Peak RAM", 84.0, false);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::NetSent, "Net Sent", 82.0, false);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::NetRecv, "Net Recv", 82.0, false);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::Conns, "Conns", 62.0, false);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::UniqueIps, "IPs", 52.0, false);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::DiskRead, "Disk Read", 82.0, false);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::DiskWrite, "Disk Write", 82.0, false);
+                        sort_btn(ui, p, &mut state.history_sort, &mut state.history_asc, HistorySortCol::Active, "Active", 72.0, false);
                     });
                 });
 
@@ -133,29 +227,35 @@ pub fn render_app_history(
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add_sized(
-                                        [190.0, 19.0],
+                                        [180.0, 19.0],
                                         egui::Label::new(
                                             egui::RichText::new(&e.display_name).size(11.5),
                                         )
                                         .truncate(),
                                     )
                                     .on_hover_text(&e.exe_path);
-                                    mono_cell(ui, &format_cpu_time(e.cpu_seconds), 90.0, p.accent);
-                                    mono_cell(ui, &format_bytes(e.peak_memory_bytes), 86.0, p.purple);
-                                    mono_cell(ui, &format_bytes(e.net_sent_bytes), 84.0, p.cyan);
-                                    mono_cell(ui, &format_bytes(e.net_recv_bytes), 84.0, p.green);
+                                    mono_cell(ui, &format_cpu_time(e.cpu_seconds), 86.0, p.accent);
+                                    mono_cell(ui, &format_bytes(e.peak_memory_bytes), 84.0, p.purple);
+                                    mono_cell(ui, &format_bytes(e.net_sent_bytes), 82.0, p.cyan);
+                                    mono_cell(ui, &format_bytes(e.net_recv_bytes), 82.0, p.green);
+                                    mono_cell(
+                                        ui,
+                                        &e.connections_seen.to_string(),
+                                        62.0,
+                                        if e.connections_seen == 0 { p.text_dim } else { p.accent },
+                                    );
                                     mono_cell(
                                         ui,
                                         &e.remote_ips.len().to_string(),
-                                        76.0,
+                                        52.0,
                                         if e.remote_ips.is_empty() { p.text_dim } else { p.text },
                                     );
-                                    mono_cell(ui, &format_bytes(e.disk_read_bytes), 84.0, p.text_muted);
-                                    mono_cell(ui, &format_bytes(e.disk_write_bytes), 84.0, p.text_muted);
+                                    mono_cell(ui, &format_bytes(e.disk_read_bytes), 82.0, p.text_muted);
+                                    mono_cell(ui, &format_bytes(e.disk_write_bytes), 82.0, p.text_muted);
                                     mono_cell(
                                         ui,
                                         &format_uptime(e.active_seconds as u64),
-                                        76.0,
+                                        72.0,
                                         p.text_dim,
                                     );
                                 });
@@ -173,12 +273,14 @@ pub fn render_services(
     snap: &TelemetrySnapshot,
     hub: &TelemetryHub,
     state: &mut SystemViewsState,
-) {
+) -> Option<u32> {
     if !snap.services_loaded && !state.svc_requested {
         state.svc_requested = true;
         hub.send(HubCommand::RefreshServices);
     }
 
+    let mut goto_pid: Option<u32> = None;
+    let mut do_export = false;
     let running_count = snap.services.iter().filter(|s| s.running).count();
     p.card_frame_compact().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -191,26 +293,34 @@ pub fn render_services(
                     snap.services.len()
                 )),
             );
-            ui.add(
+            let sr = ui.add(
                 egui::TextEdit::singleline(&mut state.svc_search)
                     .hint_text("Search service name...")
                     .desired_width(220.0),
             );
+            if state.focus_svc_search {
+                sr.request_focus();
+                state.focus_svc_search = false;
+            }
             ui.checkbox(&mut state.svc_running_only, "Running only");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Refresh").clicked() {
                     hub.send(HubCommand::RefreshServices);
+                }
+                if ui.button("Export CSV").clicked() {
+                    do_export = true;
                 }
                 if !snap.elevated {
                     badge_pill(ui, "Admin needed to Start/Stop", p.amber);
                 }
             });
         });
+        draw_status_banner(ui, p, state);
     });
 
     ui.add_space(6.0);
     let q = state.svc_search.trim().to_lowercase();
-    let rows: Vec<_> = snap
+    let mut rows: Vec<_> = snap
         .services
         .iter()
         .filter(|s| {
@@ -218,9 +328,26 @@ pub fn render_services(
                 && (q.is_empty()
                     || s.name.to_lowercase().contains(&q)
                     || s.display_name.to_lowercase().contains(&q)
-                    || s.description.to_lowercase().contains(&q))
+                    || s.description.to_lowercase().contains(&q)
+                    || s.pid.map(|v| v.to_string().contains(&q)).unwrap_or(false))
         })
         .collect();
+    rows.sort_by(|a, b| {
+        let ord = match state.svc_sort {
+            SvcSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SvcSortCol::DisplayName => a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()),
+            SvcSortCol::Status => a.running.cmp(&b.running).then_with(|| a.status.cmp(&b.status)),
+            SvcSortCol::Pid => a.pid.unwrap_or(0).cmp(&b.pid.unwrap_or(0)),
+            SvcSortCol::Startup => a.startup_type.to_lowercase().cmp(&b.startup_type.to_lowercase()),
+        };
+        if state.svc_asc { ord } else { ord.reverse() }
+    });
+    if do_export {
+        state.status_msg = match export_services_csv(&rows) {
+            Ok(path) => Some((true, format!("Exported {} service(s) to {path}", rows.len()))),
+            Err(e) => Some((false, format!("Export failed: {e}"))),
+        };
+    }
 
     egui::Frame::none()
         .fill(p.card)
@@ -232,11 +359,11 @@ pub fn render_services(
                 .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        hdr(ui, p, "Service Name", 175.0);
-                        hdr(ui, p, "Display Name", 240.0);
-                        hdr(ui, p, "Status", 95.0);
-                        hdr(ui, p, "PID", 58.0);
-                        hdr(ui, p, "Startup", 105.0);
+                        sort_btn(ui, p, &mut state.svc_sort, &mut state.svc_asc, SvcSortCol::Name, "Service Name", 175.0, true);
+                        sort_btn(ui, p, &mut state.svc_sort, &mut state.svc_asc, SvcSortCol::DisplayName, "Display Name", 240.0, true);
+                        sort_btn(ui, p, &mut state.svc_sort, &mut state.svc_asc, SvcSortCol::Status, "Status", 95.0, false);
+                        sort_btn(ui, p, &mut state.svc_sort, &mut state.svc_asc, SvcSortCol::Pid, "PID", 58.0, true);
+                        sort_btn(ui, p, &mut state.svc_sort, &mut state.svc_asc, SvcSortCol::Startup, "Startup", 105.0, true);
                         hdr(ui, p, "Controls", 150.0);
                     });
                 });
@@ -246,13 +373,13 @@ pub fn render_services(
                 .show_rows(ui, 25.0, rows.len(), |ui, range| {
                     for i in range {
                         let s = rows[i];
-                        egui::Frame::none()
+                        let row_resp = egui::Frame::none()
                             .fill(p.row_bg(false, false, i % 2 == 1))
                             .inner_margin(egui::Margin::symmetric(8.0, 2.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     mono_cell(ui, &s.name, 175.0, p.text);
-                                    ui.add_sized(
+                                    let dresp = ui.add_sized(
                                         [240.0, 19.0],
                                         egui::Label::new(
                                             egui::RichText::new(&s.display_name)
@@ -261,6 +388,9 @@ pub fn render_services(
                                         )
                                         .truncate(),
                                     );
+                                    if !s.description.is_empty() {
+                                        dresp.on_hover_text(&s.description);
+                                    }
                                     ui.add_sized(
                                         [95.0, 19.0],
                                         egui::Label::new(
@@ -270,12 +400,24 @@ pub fn render_services(
                                         )
                                         .truncate(),
                                     );
-                                    mono_cell(
-                                        ui,
-                                        &s.pid.map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
-                                        58.0,
-                                        p.text_muted,
-                                    );
+                                    if let Some(pid) = s.pid.filter(|&v| v > 0) {
+                                        let presp = ui
+                                            .add_sized(
+                                                [58.0, 19.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new(pid.to_string())
+                                                        .font(mono(10.0))
+                                                        .color(p.accent),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text("Click to jump to process");
+                                        if presp.clicked() {
+                                            goto_pid = Some(pid);
+                                        }
+                                    } else {
+                                        mono_cell(ui, "—", 58.0, p.text_dim);
+                                    }
                                     mono_cell(ui, &s.startup_type, 105.0, p.text_dim);
 
                                     if s.running {
@@ -310,10 +452,62 @@ pub fn render_services(
                                         });
                                     }
                                 });
-                            });
+                            })
+                            .response;
+                        row_resp.interact(egui::Sense::click()).context_menu(|ui| {
+                            ui.label(egui::RichText::new(&s.name).strong().size(11.0));
+                            ui.separator();
+                            if s.running {
+                                if ui
+                                    .add_enabled(snap.elevated, egui::Button::new("Stop Service"))
+                                    .clicked()
+                                {
+                                    hub.send(HubCommand::ControlService {
+                                        name: s.name.clone(),
+                                        action: ServiceAction::Stop,
+                                    });
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .add_enabled(snap.elevated, egui::Button::new("Restart Service"))
+                                    .clicked()
+                                {
+                                    hub.send(HubCommand::ControlService {
+                                        name: s.name.clone(),
+                                        action: ServiceAction::Restart,
+                                    });
+                                    ui.close_menu();
+                                }
+                            } else if ui
+                                .add_enabled(snap.elevated, egui::Button::new("Start Service"))
+                                .clicked()
+                            {
+                                hub.send(HubCommand::ControlService {
+                                    name: s.name.clone(),
+                                    action: ServiceAction::Start,
+                                });
+                                ui.close_menu();
+                            }
+                            if let Some(pid) = s.pid.filter(|&v| v > 0) {
+                                if ui.button(format!("Go to Process (PID {pid}) →")).clicked() {
+                                    goto_pid = Some(pid);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Copy Service Name").clicked() {
+                                ui.ctx().copy_text(s.name.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy Display Name").clicked() {
+                                ui.ctx().copy_text(s.display_name.clone());
+                                ui.close_menu();
+                            }
+                        });
                     }
                 });
         });
+    goto_pid
 }
 
 // ── 3. Startup Apps ─────────────────────────────────────────────────────────
@@ -330,6 +524,7 @@ pub fn render_startup_apps(
         hub.send(HubCommand::RefreshStartup);
     }
 
+    let mut do_export = false;
     p.card_frame_compact().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             section_heading(
@@ -338,17 +533,25 @@ pub fn render_startup_apps(
                 "Startup Applications",
                 Some(&format!("{} entries", snap.startup_apps.len())),
             );
-            ui.add(
+            let sr = ui.add(
                 egui::TextEdit::singleline(&mut state.startup_search)
                     .hint_text("Search name or command...")
                     .desired_width(240.0),
             );
+            if state.focus_startup_search {
+                sr.request_focus();
+                state.focus_startup_search = false;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Refresh").clicked() {
                     hub.send(HubCommand::RefreshStartup);
                 }
+                if ui.button("Export CSV").clicked() {
+                    do_export = true;
+                }
             });
         });
+        draw_status_banner(ui, p, state);
     });
 
     ui.add_space(6.0);
@@ -363,6 +566,12 @@ pub fn render_startup_apps(
                 || e.scope.to_lowercase().contains(&q)
         })
         .collect();
+    if do_export {
+        state.status_msg = match export_startup_csv(&rows) {
+            Ok(path) => Some((true, format!("Exported {} startup item(s) to {path}", rows.len()))),
+            Err(e) => Some((false, format!("Export failed: {e}"))),
+        };
+    }
 
     egui::Frame::none()
         .fill(p.card)
@@ -666,6 +875,7 @@ pub fn render_users_and_apps(
         hub.send(HubCommand::RefreshInstalledApps);
     }
 
+    let mut do_export_apps = false;
     p.card_frame_compact().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
@@ -680,11 +890,15 @@ pub fn render_users_and_apps(
             );
             ui.separator();
             if !state.apps_tab_users {
-                ui.add(
+                let sr = ui.add(
                     egui::TextEdit::singleline(&mut state.apps_search)
                         .hint_text("Search application, publisher, version...")
                         .desired_width(250.0),
                 );
+                if state.focus_apps_search {
+                    sr.request_focus();
+                    state.focus_apps_search = false;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Refresh").clicked() {
@@ -694,8 +908,12 @@ pub fn render_users_and_apps(
                         hub.send(HubCommand::RefreshInstalledApps);
                     }
                 }
+                if !state.apps_tab_users && ui.button("Export CSV").clicked() {
+                    do_export_apps = true;
+                }
             });
         });
+        draw_status_banner(ui, p, state);
     });
 
     ui.add_space(6.0);
@@ -736,7 +954,7 @@ pub fn render_users_and_apps(
         });
     } else {
         let q = state.apps_search.trim().to_lowercase();
-        let rows: Vec<_> = snap
+        let mut rows: Vec<_> = snap
             .installed_apps
             .iter()
             .filter(|a| {
@@ -746,6 +964,22 @@ pub fn render_users_and_apps(
                     || a.version.to_lowercase().contains(&q)
             })
             .collect();
+        rows.sort_by(|a, b| {
+            let ord = match state.apps_sort {
+                AppsSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                AppsSortCol::Version => a.version.to_lowercase().cmp(&b.version.to_lowercase()),
+                AppsSortCol::Publisher => a.publisher.to_lowercase().cmp(&b.publisher.to_lowercase()),
+                AppsSortCol::Size => a.size_kb.unwrap_or(0).cmp(&b.size_kb.unwrap_or(0)),
+                AppsSortCol::Installed => a.install_date.cmp(&b.install_date),
+            };
+            if state.apps_asc { ord } else { ord.reverse() }
+        });
+        if do_export_apps {
+            state.status_msg = match export_installed_apps_csv(&rows) {
+                Ok(path) => Some((true, format!("Exported {} app(s) to {path}", rows.len()))),
+                Err(e) => Some((false, format!("Export failed: {e}"))),
+            };
+        }
 
         egui::Frame::none()
             .fill(p.card)
@@ -757,11 +991,11 @@ pub fn render_users_and_apps(
                     .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            hdr(ui, p, "Application / Package", 300.0);
-                            hdr(ui, p, "Version", 130.0);
-                            hdr(ui, p, "Publisher", 220.0);
-                            hdr(ui, p, "Size", 86.0);
-                            hdr(ui, p, "Installed", 86.0);
+                            sort_btn(ui, p, &mut state.apps_sort, &mut state.apps_asc, AppsSortCol::Name, "Application / Package", 300.0, true);
+                            sort_btn(ui, p, &mut state.apps_sort, &mut state.apps_asc, AppsSortCol::Version, "Version", 130.0, true);
+                            sort_btn(ui, p, &mut state.apps_sort, &mut state.apps_asc, AppsSortCol::Publisher, "Publisher", 220.0, true);
+                            sort_btn(ui, p, &mut state.apps_sort, &mut state.apps_asc, AppsSortCol::Size, "Size", 86.0, false);
+                            sort_btn(ui, p, &mut state.apps_sort, &mut state.apps_asc, AppsSortCol::Installed, "Installed", 86.0, false);
                         });
                     });
                 egui::ScrollArea::both()
@@ -821,7 +1055,60 @@ pub fn render_hardware_and_benchmarks(
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         p.card_frame().show(ui, |ui| {
-            section_heading(ui, p, "System & Hardware Properties", Some(&hw.hostname));
+            ui.horizontal(|ui| {
+                section_heading(ui, p, "System & Hardware Properties", Some(&hw.hostname));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Copy Specs")
+                        .on_hover_text("Copy system & hardware summary to clipboard")
+                        .clicked()
+                    {
+                        let gpus_txt = if snap.gpus.is_empty() {
+                            "None".to_string()
+                        } else {
+                            snap.gpus
+                                .iter()
+                                .map(|g| {
+                                    format!(
+                                        "{} ({}, VRAM {})",
+                                        g.name,
+                                        g.vendor,
+                                        format_bytes(g.vram_total_bytes)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        };
+                        let specs = format!(
+                            "Host: {}\nOS: {} ({})\nKernel/Arch: {} · {}\nCPU: {} ({} socket, {}P/{}L, P:{} E:{})\nCaches: L1 {} · L2 {} · L3 {}\nRAM/Swap: {} / {}\nGPU(s): {}\nMotherboard: {}\nBIOS: {}\nFirewall: {}\nTelemetry: {}",
+                            hw.hostname,
+                            hw.os_name,
+                            hw.os_version,
+                            hw.kernel_version,
+                            hw.architecture,
+                            hw.cpu_brand,
+                            hw.cpu_sockets.max(1),
+                            hw.cpu_physical_cores,
+                            hw.cpu_logical_cores,
+                            hw.p_core_count,
+                            hw.e_core_count,
+                            format_bytes(hw.l1_cache_bytes),
+                            format_bytes(hw.l2_cache_bytes),
+                            format_bytes(hw.l3_cache_bytes),
+                            format_bytes(hw.total_memory_bytes),
+                            format_bytes(hw.total_swap_bytes),
+                            gpus_txt,
+                            hw.motherboard,
+                            hw.bios,
+                            hw.firewall_backend,
+                            hw.network_telemetry_mode
+                        );
+                        ui.ctx().copy_text(specs);
+                        state.status_msg = Some((true, "Copied hardware specs to clipboard.".to_string()));
+                    }
+                });
+            });
+            draw_status_banner(ui, p, state);
             ui.add_space(6.0);
             egui::Grid::new("hw_info_grid")
                 .num_columns(2)
@@ -1029,4 +1316,148 @@ fn kv(ui: &mut egui::Ui, p: &ThemePalette, k: &str, v: &str) {
     ui.label(egui::RichText::new(k).size(11.5).color(p.text_muted));
     ui.label(egui::RichText::new(v).font(mono(11.0)).color(p.text));
     ui.end_row();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sort_btn<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    cur: &mut T,
+    asc: &mut bool,
+    col: T,
+    label: &str,
+    w: f32,
+    default_asc: bool,
+) {
+    let active = *cur == col;
+    let txt = if active {
+        format!("{label} {}", if *asc { "▲" } else { "▼" })
+    } else {
+        label.to_string()
+    };
+    let resp = ui.add_sized(
+        [w, 18.0],
+        egui::Button::new(
+            egui::RichText::new(txt)
+                .font(mono(10.0))
+                .color(if active { p.accent } else { p.text_muted }),
+        )
+        .frame(false),
+    );
+    if resp.clicked() {
+        if active {
+            *asc = !*asc;
+        } else {
+            *cur = col;
+            *asc = default_asc;
+        }
+    }
+}
+
+fn draw_status_banner(ui: &mut egui::Ui, p: &ThemePalette, state: &mut SystemViewsState) {
+    if let Some((ok, ref msg)) = state.status_msg.clone() {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(msg)
+                    .font(mono(9.5))
+                    .color(if ok { p.green } else { p.red }),
+            );
+            if ui.small_button("×").clicked() {
+                state.status_msg = None;
+            }
+        });
+    }
+}
+
+fn csv_esc(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn csv_export_path(prefix: &str) -> PathBuf {
+    let mut path = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+    path.push(format!(
+        "{prefix}_{}.csv",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    ));
+    path
+}
+
+fn export_app_history_csv(rows: &[&crate::core::app_history::AppHistoryEntry]) -> std::io::Result<String> {
+    let path = csv_export_path("rustytrace_app_history");
+    let mut out = String::from(
+        "app,exe_path,cpu_seconds,peak_memory_bytes,net_sent_bytes,net_recv_bytes,connections_seen,unique_ips,disk_read_bytes,disk_write_bytes,active_seconds\n",
+    );
+    for e in rows {
+        out.push_str(&format!(
+            "{},{},{:.2},{},{},{},{},{},{},{},{:.0}\n",
+            csv_esc(&e.display_name),
+            csv_esc(&e.exe_path),
+            e.cpu_seconds,
+            e.peak_memory_bytes,
+            e.net_sent_bytes,
+            e.net_recv_bytes,
+            e.connections_seen,
+            e.remote_ips.len(),
+            e.disk_read_bytes,
+            e.disk_write_bytes,
+            e.active_seconds,
+        ));
+    }
+    std::fs::write(&path, out)?;
+    Ok(path.display().to_string())
+}
+
+fn export_services_csv(rows: &[&crate::platform::ServiceEntry]) -> std::io::Result<String> {
+    let path = csv_export_path("rustytrace_services");
+    let mut out = String::from("name,display_name,status,running,pid,startup_type,description\n");
+    for s in rows {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{}\n",
+            csv_esc(&s.name),
+            csv_esc(&s.display_name),
+            csv_esc(&s.status),
+            s.running,
+            s.pid.map(|v| v.to_string()).unwrap_or_default(),
+            csv_esc(&s.startup_type),
+            csv_esc(&s.description),
+        ));
+    }
+    std::fs::write(&path, out)?;
+    Ok(path.display().to_string())
+}
+
+fn export_startup_csv(rows: &[&crate::platform::StartupEntry]) -> std::io::Result<String> {
+    let path = csv_export_path("rustytrace_startup");
+    let mut out = String::from("name,enabled,scope,command\n");
+    for e in rows {
+        out.push_str(&format!(
+            "{},{},{},{}\n",
+            csv_esc(&e.name),
+            e.enabled,
+            csv_esc(&e.scope),
+            csv_esc(&e.command),
+        ));
+    }
+    std::fs::write(&path, out)?;
+    Ok(path.display().to_string())
+}
+
+fn export_installed_apps_csv(rows: &[&crate::platform::InstalledApp]) -> std::io::Result<String> {
+    let path = csv_export_path("rustytrace_installed_apps");
+    let mut out = String::from("name,version,publisher,size_kb,install_date,install_location\n");
+    for a in rows {
+        out.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            csv_esc(&a.name),
+            csv_esc(&a.version),
+            csv_esc(&a.publisher),
+            a.size_kb.map(|v| v.to_string()).unwrap_or_default(),
+            csv_esc(&a.install_date),
+            csv_esc(&a.install_location),
+        ));
+    }
+    std::fs::write(&path, out)?;
+    Ok(path.display().to_string())
 }

@@ -70,6 +70,9 @@ pub struct RichProcess {
     pub active_connections: usize,
     pub unique_remote_ips: usize,
     pub run_time_secs: u64,
+    pub thread_count: u32,
+    pub handle_count: u32,
+    pub is_hung: bool,
     pub priority: Option<ProcessPriority>,
     pub has_block_rule: bool,
     pub has_allow_rule: bool,
@@ -159,6 +162,15 @@ pub struct GpuEngineLogs {
     pub eng_video: LogSeriesSnapshot,
     pub eng_compute: LogSeriesSnapshot,
     pub vram_pct: LogSeriesSnapshot,
+    pub shared_vram_pct: LogSeriesSnapshot,
+}
+
+/// Per-physical-disk logarithmic peak-preserving I/O history series.
+#[derive(Debug, Clone, Default)]
+pub struct DiskIoLogs {
+    pub read_bps: LogSeriesSnapshot,
+    pub write_bps: LogSeriesSnapshot,
+    pub active_pct: LogSeriesSnapshot,
 }
 
 /// Per-rule session hit counters shown in the Firewall Rules view.
@@ -191,6 +203,7 @@ pub struct TelemetrySnapshot {
     // Hardware & static properties
     pub hardware: HardwareInfo,
     pub core_kinds: Vec<CoreKind>,
+    pub parked_cores: Vec<bool>,
 
     // CPU
     pub cpu_global_pct: f32,
@@ -237,6 +250,7 @@ pub struct TelemetrySnapshot {
     // Disks (hardware PDH \PhysicalDisk when available, fallback to process I/O)
     pub disks: Vec<DiskMetric>,
     pub physical_disks: Vec<PhysicalDiskPerf>,
+    pub disk_io_logs: HashMap<String, DiskIoLogs>,
     pub disk_io_is_hardware: bool,
     pub disk_total_read_bps: f64,
     pub disk_total_write_bps: f64,
@@ -311,6 +325,7 @@ impl Default for TelemetrySnapshot {
             etw_events: 0,
             hardware: HardwareInfo::default(),
             core_kinds: Vec::new(),
+            parked_cores: Vec::new(),
             cpu_global_pct: 0.0,
             cpu_kernel_pct: None,
             cpu_freq_mhz: 0,
@@ -347,6 +362,7 @@ impl Default for TelemetrySnapshot {
             top_app_log: Vec::new(),
             disks: Vec::new(),
             physical_disks: Vec::new(),
+            disk_io_logs: HashMap::new(),
             disk_io_is_hardware: false,
             disk_total_read_bps: 0.0,
             disk_total_write_bps: 0.0,
@@ -448,6 +464,7 @@ pub enum HubCommand {
     SetFlightRecording(bool),
     ClearFlightRecorder,
     ImportFlightFrames(Vec<FlightFrame>),
+    DropFlightMarker(String),
     UpdateConfig {
         refresh_ms: u64,
         reverse_dns: bool,
@@ -664,8 +681,13 @@ fn run_hub_loop(
     let mut disk_w_log = LogTimeSeries::tmog_default();
     let mut gpu_hist: Vec<RingSeries> = Vec::new();
     let mut gpu_log: Vec<LogTimeSeries> = Vec::new();
-    // Per-GPU (3D, Copy, Video, Compute, VRAM %) LogTimeSeries
-    let mut gpu_eng_log: Vec<[LogTimeSeries; 5]> = Vec::new();
+    // Per-GPU (3D, Copy, Video, Compute, Dedicated VRAM %, Shared VRAM %) LogTimeSeries
+    let mut gpu_eng_log: Vec<[LogTimeSeries; 6]> = Vec::new();
+    // Per-physical-disk (read_bps, write_bps, active_pct) LogTimeSeries
+    let mut disk_per_dev_log: HashMap<String, [LogTimeSeries; 3]> = HashMap::new();
+    let mut cached_hung_pids: HashSet<u32> = HashSet::new();
+    let mut cached_parked_cores: Vec<bool> = vec![false; logical_cores];
+    let mut cached_th_counts: HashMap<u32, (u32, u32)> = HashMap::new();
     let mut nic_hist: HashMap<String, (RingSeries, RingSeries, LogTimeSeries, LogTimeSeries)> =
         HashMap::new();
     let mut proc_hist: HashMap<
@@ -920,6 +942,7 @@ fn run_hub_loop(
                 LogTimeSeries::compact(),
                 LogTimeSeries::compact(),
                 LogTimeSeries::compact(),
+                LogTimeSeries::compact(),
             ]);
         }
         for (i, g) in gpus.iter().enumerate() {
@@ -942,6 +965,13 @@ fn run_hub_loop(
                     0.0
                 };
                 engs[4].push(now_ms, vp);
+                let sp = if g.shared_total_bytes > 0 {
+                    (g.shared_used_bytes as f64 / g.shared_total_bytes as f64 * 100.0)
+                        .clamp(0.0, 100.0) as f32
+                } else {
+                    0.0
+                };
+                engs[5].push(now_ms, sp);
             }
         }
 
@@ -1550,6 +1580,11 @@ fn run_hub_loop(
             ..Default::default()
         };
         let norm_div = logical_cores as f32;
+        if tick % 2 == 1 {
+            cached_hung_pids = platform::sample_hung_pids();
+            cached_parked_cores = platform::sample_parked_cores(logical_cores);
+            cached_th_counts = platform::sample_process_thread_handle_counts();
+        }
 
         for (pid, p) in sys.processes() {
             let pid_u = pid.as_u32();
@@ -1692,6 +1727,9 @@ fn run_hub_loop(
                 active_connections: nconns,
                 unique_remote_ips: nips.len(),
                 run_time_secs: safe_run_time,
+                thread_count: cached_th_counts.get(&pid_u).map(|t| t.0).unwrap_or(0),
+                handle_count: cached_th_counts.get(&pid_u).map(|t| t.1).unwrap_or(0),
+                is_hung: cached_hung_pids.contains(&pid_u),
                 priority: None, // fetched lazily in Process Inspector to save OpenProcess calls
                 has_block_rule: has_block,
                 has_allow_rule: has_allow,
@@ -1728,6 +1766,36 @@ fn run_hub_loop(
             disk_total_write_bps = physical_disks.iter().map(|d| d.write_bps).sum();
             disk_io_is_hardware = true;
         }
+        let live_disk_names: HashSet<String> =
+            physical_disks.iter().map(|d| d.instance.clone()).collect();
+        for pd in &physical_disks {
+            let entry = disk_per_dev_log
+                .entry(pd.instance.clone())
+                .or_insert_with(|| {
+                    [
+                        LogTimeSeries::tmog_default(),
+                        LogTimeSeries::tmog_default(),
+                        LogTimeSeries::compact(),
+                    ]
+                });
+            entry[0].push(now_ms, pd.read_bps.max(0.0) as f32);
+            entry[1].push(now_ms, pd.write_bps.max(0.0) as f32);
+            entry[2].push(now_ms, pd.active_pct.clamp(0.0, 100.0));
+        }
+        disk_per_dev_log.retain(|k, _| live_disk_names.contains(k));
+        let disk_io_logs: HashMap<String, DiskIoLogs> = disk_per_dev_log
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    DiskIoLogs {
+                        read_bps: v[0].snapshot(),
+                        write_bps: v[1].snapshot(),
+                        active_pct: v[2].snapshot(),
+                    },
+                )
+            })
+            .collect();
 
         disk_r_hist.push(disk_total_read_bps as f32);
         disk_w_hist.push(disk_total_write_bps as f32);
@@ -1815,6 +1883,7 @@ fn run_hub_loop(
             process_count: processes.len(),
             active_rules: rules.iter().filter(|r| r.enabled && !r.is_expired()).count(),
             spikes: Vec::new(),
+            marker_note: None,
             top_processes_cpu: top_proc_cpu,
             top_processes_net: top_proc_net,
             top_destinations: top_dest_flight,
@@ -1868,6 +1937,7 @@ fn run_hub_loop(
             etw_events: net_mon.etw_events_captured(),
             hardware: hw,
             core_kinds: core_kinds.clone(),
+            parked_cores: cached_parked_cores.clone(),
             cpu_global_pct: cpu_global,
             cpu_kernel_pct,
             cpu_freq_mhz,
@@ -1898,6 +1968,7 @@ fn run_hub_loop(
                     eng_video: a[2].snapshot(),
                     eng_compute: a[3].snapshot(),
                     vram_pct: a[4].snapshot(),
+                    shared_vram_pct: a[5].snapshot(),
                 })
                 .collect(),
             nics,
@@ -1913,6 +1984,7 @@ fn run_hub_loop(
             top_app_log,
             disks: disk_list,
             physical_disks,
+            disk_io_logs,
             disk_io_is_hardware,
             disk_total_read_bps,
             disk_total_write_bps,
@@ -2299,6 +2371,10 @@ fn handle_command(
                 format!("Loaded {count} Flight Recorder frame(s) (paused for replay)"),
             ))
         }
+        HubCommand::DropFlightMarker(note) => match flight_recorder.drop_marker(note) {
+            Some(seq) => Some((true, format!("Dropped Flight Recorder marker on frame #{seq}"))),
+            None => Some((false, "No recorded frame available to bookmark yet.".to_string())),
+        },
         HubCommand::UpdateConfig {
             refresh_ms,
             reverse_dns,

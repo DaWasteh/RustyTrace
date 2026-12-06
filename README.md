@@ -6,7 +6,7 @@
 
 > Cross-platform network monitor, per-app/per-IP kernel firewall, task manager, and 30 FPS hardware dashboard written in Rust with `egui`.
 
-![Version](https://img.shields.io/badge/version-1.0.6-4da3ff?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.0.7-4da3ff?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
@@ -33,10 +33,10 @@ RustyTrace combines three native tools in one executable (`eframe` / `egui` — 
 ## Features
 
 ### Network Monitoring & Kernel Firewall
-- **Dashboard (`Ctrl+1`)** — CPU, RAM, GPU, Network Tx/Rx, active connections, and block-rule KPIs, dual live oscilloscopes, top talkers, top destinations with 1-click Permanent/Temporary block, and live firewall event feed.
-- **Traffic Graph (`Ctrl+2`)** — draggable and zoomable App-to-Destination (IP/Domain or Provider) map in **Columns** or **Radial** layout, animated packet-flow pulses, dashed red blocked edges, click inspector with 1-click block, multi-app bandwidth timeline, and protocol/provider charts.
-- **Connections & DNS (`Ctrl+3`)** — live deduplicated TCP/UDP (IPv4 & IPv6) table with Flat / By App / By IP grouping, kernel bytes & RTT (when elevated), inline `Block` (permanent), `Temp ▾` (`1m`–`24h`), `Kill` socket, CSV export, `.rtrace` save/load, OS DNS cache browser, and interactive domain suffix/regex matcher.
-- **Firewall Rules (`Ctrl+4`)** — per-app + IP/CIDR, per-app + domain (auto-synced resolved IPs), entire app, or global IP/domain rules; port and port-range; TCP/UDP/ICMP/ANY; Outbound/Inbound/Both; permanent (surviving reboot) or temporary (dynamic session with live TTL countdown bar, `+15m`, `Make Perm`, automatic expiry). Enforcement badges show actual kernel status (`WFP PERM`, `WFP TEMP`, `NFT APP`, `HOST IP`, `NEEDS ADMIN`, `WAIT APP`, `WAIT DNS`).
+- **Dashboard (`Ctrl+1`)** — CPU, RAM, GPU, Network Tx/Rx, active connections (`↑out ↓in · listen`), and block-rule KPIs, dual live oscilloscopes, top talkers, top destinations with 1-click Permanent/Temporary block, and live firewall event feed.
+- **Traffic Graph (`Ctrl+2`)** — draggable and zoomable App-to-Destination (IP/Domain or Provider) map in **Columns** or **Radial** layout, NIC adapter filter, multi-term search, animated packet-flow pulses (with reverse-animated amber pulses for inbound traffic), dashed red blocked edges, click inspector with 1-click block, multi-app bandwidth timeline, and protocol/provider charts.
+- **Connections & DNS (`Ctrl+3`)** — live TCP/UDP (IPv4 & IPv6) table with Flat / By App / By IP grouping, `LISTEN`-matched inbound/outbound direction filter, port-to-service names, NIC adapter filter, `External only`, `DoH/Direct` security tags, duplicate collapse (`×N`), right-click context menu, side **Connection Detail Inspector** drawer (click-to-copy fields, DNS aliases, live async Traceroute, `Go to Process`, `Rule #N`, click-only `ipinfo.io` link), `.rtrace` save & interactive offline replay, OS DNS cache (TTL, record type, CNAME alias chains, offline Observation Log + CSV export), and interactive Domain Pattern Matcher (`=exact`, suffix, strict `*.wildcard`, `/regex/flags`).
+- **Firewall Rules (`Ctrl+4`)** — per-app + IP/CIDR, per-app + domain (`=exact`, suffix, strict subdomain `*.wildcard`, `/regex/flags`), entire app, or global IP/domain rules; port and port-range; TCP/UDP/ICMP/ANY; Outbound/Inbound/Both; permanent or temporary (TTL countdown bar, `+15m`, `Make Perm`, automatic expiry). Includes priority reordering (`▲`/`▼`), conflict & shadowing warnings (`CONFLICT` / `SHADOWED`), per-rule session hit counters, collapsible **What-If Rule Simulator**, TOML/JSON backup export & import, local blocklist import (`hosts`, Adblock `||domain^` / `@@||allow^`, plain domains, IP/CIDR), and built-in offline presets (DoH, DoT, non-LAN SMB, Telnet). Enforcement badges show actual kernel status (`WFP PERM`, `WFP TEMP`, `NFT APP`, `HOST IP`, `NEEDS ADMIN`, `WAIT APP`, `WAIT DNS`).
 
 ### System Tricorder (`Ctrl+T`)
 - **Non-Blocking Sensor Threads** — driver-backed sensors (ADLX, NVML, Energy Meter, GPU memory, physical disk I/O) run on dedicated pollers with stale-data expiry (`2 s` / `5 s`) so a slow driver cannot stall the UI. Polling automatically drops to low overhead on other tabs and pauses while hidden in the tray.
@@ -75,14 +75,14 @@ RustyTrace combines three native tools in one executable (`eframe` / `egui` — 
 
 ### System Monitor
 - **Logarithmic Time Axis (`[ Log | Lin ]`)** — cascading 15-tier power-of-2 `LogTimeSeries` (>24 days @ 1 Hz in ~25 KB per series) compresses older samples toward the left instead of dropping them. Brief spikes are preserved via exact max-pooling and drawn as a translucent `avg..max` band.
-- **Processes (`Ctrl+5`)** — persistent `(pid, start_time)` identity, Flat / Tree (ancestor-preserving search) / Grouped views, CPU & RAM heat bars, per-process network rates, self-monitoring pill, Process Inspector drawer (copyable command line, sparklines, open sockets with per-IP block, End Task, End Tree with confirmation, Suspend/Resume, Priority incl. `Realtime`, CPU Affinity modal with P/E-core presets, Windows 11 EcoQoS Efficiency Mode, Open Folder), and **Run New Task (`Ctrl+Shift+R`)**.
-- **Performance (`Ctrl+6`)** — left sparkline strip for CPU (with `Kernel Times` red overlay, cache/socket/thread/handle boxes, and P/E-core grid), Memory (committed, cached, paged/non-paged pools), per-GPU 4-quadrant engine + VRAM charts, network adapters, physical disk I/O counters, and power/thermals. Double-click any graph for Summary View (`Esc` to exit).
-- **Flight Recorder (`Ctrl+7`)** — rolling background ring buffer with automatic CPU/RAM/Network/Connection spike markers, logarithmic timeline scrubber, pause/rewind/step/jump-to-spike replay, historical process & destination snapshots, and `.rtflight.json` export.
-- **App History** — persistent per-app CPU time, peak RAM, Disk R/W, Network Tx/Rx, and unique remote IPs contacted.
-- **Services (`Ctrl+8`) & Startup Apps** — async OS service listing (`Start` / `Stop` / `Restart`) and non-destructive startup toggles (`StartupApproved` on Windows, XDG `.desktop` on Linux, `LaunchAgents` on macOS).
+- **Processes (`Ctrl+5`)** — persistent `(pid, start_time)` identity, Flat / Tree (ancestor-preserving search) / Grouped views, multi-term search, CPU & RAM heat bars, per-process Threads & Handles and optional split Disk R/W (`Columns ▾`), hung-window `NOT RESPONDING` badges (Windows), right-click context menu, CSV export, self-monitoring pill, Process Inspector drawer (Copy Details, clickable Parent PID, cross-view jumps to Connections / Traffic Graph / Services, sparklines, open sockets, End Task / End Tree with confirmation, Suspend/Resume, Priority incl. `Realtime`, CPU Affinity modal with P/E-core presets, Windows 11 EcoQoS Efficiency Mode, Open Folder), and **Run New Task (`Ctrl+Shift+R`)**.
+- **Performance (`Ctrl+6`)** — left sparkline strip for CPU (with `Kernel Times` red overlay, cache/socket/thread/handle boxes, and P/E-core grid with `PARKED` core indicators), Memory (stacked `In Use | Modified | Standby | Free` composition bar, committed/cached/pool stats, clickable Top Memory Consumers), per-GPU 4-quadrant engine + Dedicated & Shared VRAM charts, aggregate and per-physical-disk oscilloscopes (Windows PDH & Linux `/proc/diskstats`), network adapters, and power/thermals. Double-click any graph for Summary View (`Esc` to exit).
+- **Flight Recorder (`Ctrl+7`)** — rolling background ring buffer with automatic CPU/RAM/Network/Connection/Disk/GPU spike detection, manual bookmark markers (`Drop Marker`), logarithmic timeline scrubber, pause/rewind/step (`←`/`→`/`Space`)/jump-to-spike replay, historical process & destination snapshots, and `.rtflight.json` export & import.
+- **App History** — sortable persistent per-app CPU time, peak RAM, Disk R/W, Network Tx/Rx, connections seen, and unique remote IPs, with CSV export.
+- **Services (`Ctrl+8`) & Startup Apps** — sortable async OS service listing (`Start` / `Stop` / `Restart`, clickable PID → Process, right-click menu, CSV export) and non-destructive startup toggles (`StartupApproved` on Windows, XDG `.desktop` on Linux, `LaunchAgents` on macOS) with CSV export.
 - **Storage & SMART (`Ctrl+9`)** — mounted volumes, SMART/NVMe health counters, and cancellable async disk-space treemap.
-- **Users & Installed Apps** — active OS sessions and installed software/package inventory.
-- **Info & Benchmarks** — hardware/BIOS/cache specs and built-in CPU (1T/MT), 256 MB/buffer (512 MB working set) Memory bandwidth, and direct unbuffered Disk sequential R/W benchmarks.
+- **Users & Installed Apps** — active OS sessions and sortable installed software/package inventory with CSV export.
+- **Info & Benchmarks** — hardware/BIOS/cache specs (`Copy Specs`) and built-in CPU (1T/MT), 256 MB/buffer (512 MB working set) Memory bandwidth, and direct unbuffered Disk sequential R/W benchmarks.
 - **5 Themes (WCAG AA)** — `Obsidian Dark`, `Phosphor Green (CRT)`, `Amber CRT`, `Blueprint Blue`, and `Daylight Light`.
 - **10 Graph Styles** — `Oscilloscope`, `Tricorder Classic`, `Smooth`, `Stepped`, `Line Only`, `Neon Glow`, `Bars`, `LED Meter`, `Heatmap`, and `Impulse / Dots`, stored per view (with **Apply to All** and **Reset Defaults** in Settings).
 - **Update Speed, Always on Top & Mini-Mode** — quick selector for `High (250 ms)`, `Normal (1000 ms)`, `Low (2500 ms)`, or `Pause / Freeze UI`, **Pin** (always on top), and compact floating Mini-Mode (`Ctrl+M`).
@@ -90,13 +90,29 @@ RustyTrace combines three native tools in one executable (`eframe` / `egui` — 
 
 ---
 
-## Credits
+## Shoutouts & Credits
 
-This project builds on ideas and specifications from:
+Only external third-party projects and feature ideas are listed here (exact attribution per feature):
 
-- **Dave Plummer — [Task Manager OG (TMOG)](https://tmog.org/)** ([`@davepl`](https://github.com/davepl)) — The system monitor views are inspired by TMOG's design: native performance, logarithmic peak-preserving history, Kernel Times overlay, 4-quadrant GPU engine charts, Flight Recorder, and accurate sensor reporting (unavailable sensors stay `N/A`). *RustyTrace is an independent Rust implementation and is not affiliated with or endorsed by Dave Plummer or TMOG.*
-- **Freak288 ([`nextscript`](https://github.com/nextscript))** — Core DNS cache ranking (`ipconfig /displaydns`, streaming priority tokens, DoH/DoT browser detection, IP-range inference) is adapted from [NetWatch-Map](https://github.com/nextscript/NetWatch-Map); the `DomainSuffixTrie` + `RegexIndex` domain matcher is inspired by `PyGuardDNS`.
-- **[System Tricorder](https://github.com/DaWasteh/System-Tricorder)** — The integrated Tricorder tab is a Rust port compatible with `~/.tricorder_layout.json` and follows its config-sanitization, layout-migration, dormant-tile, and CPU power-aggregation invariants (specified in Lean 4 upstream).
+### **Dave Plummer** — [Task Manager OG (TMOG)](https://tmog.org/) ([`@davepl`](https://github.com/davepl))
+
+| Area | Features inspired by TMOG |
+|---|---|
+| **Time Axis** | Logarithmic peak-preserving time axis (`[ Log \| Lin ]` cascading 15-tier `LogTimeSeries` with `avg..max` spike preservation) |
+| **Performance** | `Kernel Times` red CPU overlay, parked CPU core indicator (`PARKED`), P-Core / E-Core topology grid, stacked Memory composition bar (`In Use \| Modified \| Standby \| Free`), 2×2 4-quadrant GPU engine + Dedicated/Shared VRAM charts, per-physical-disk oscilloscopes & `\PhysicalDisk` / `/proc/diskstats` counters, L1/L2/L3 cache & pool boxes, and double-click **Summary View** |
+| **Processes** | Persistent `(pid, start_time)` identity across PID reuse, Flat / ancestor-preserving Tree / Grouped views, hung-window `NOT RESPONDING` detection, per-process Threads/Handles & split Disk R/W columns, CPU Affinity modal with P/E-core presets, End Process Tree, `Realtime` priority, Windows EcoQoS Efficiency Mode, Process Inspector & self-monitoring footprint badge |
+| **Flight Recorder** | Rolling background telemetry ring buffer with automatic CPU / RAM / Net / Conn / Disk / GPU spike markers, manual bookmark markers, frame-locked pause / rewind / step replay, and `.rtflight.json` export & import |
+| **Utilities & Controls** | Cumulative App History, async Services, non-destructive `StartupApproved` toggles, Disk-Space Treemap, unbuffered Disk & Memory bandwidth benchmarks, Update Speed / Freeze UI selector, Always on Top (`Pin`), and floating Mini-Mode |
+
+*RustyTrace is an independent Rust implementation and is not affiliated with or endorsed by Dave Plummer or TMOG.*
+
+### **freak288** ([`nextscript`](https://github.com/nextscript))
+
+| Source | Features inspired by / adapted from |
+|---|---|
+| **[NetWatch-Map](https://github.com/nextscript/NetWatch-Map)** | OS DNS cache parsing (`ipconfig /displaydns` with Windows OEM codepage decoding, Linux `resolvectl show-cache`), CNAME alias chain propagation, TTL & record-type extraction, streaming/video DNS priority ranking, DoH / DoT / Direct-IP tagging, offline IP-range provider inference, `LISTEN`-socket inbound/outbound direction classification, port-to-service resolution, duplicate connection collapsing (`×N`), NIC adapter filter, reverse-animated inbound graph pulses, Connection Detail Inspector drawer, offline DNS observation log, and on-demand async traceroute |
+| **`PyGuardDNS`** *(private repo)* | `O(k)` reverse-label `DomainSuffixTrie` (separate exact `=`, suffix, strict subdomain wildcard `*.`, allow & rewrite tries), conservative literal-bucket `RegexIndex` (`/regex/flags` with zero false negatives & fallback ratio warning), offline blocklist parser (`hosts`, Adblock `||domain^` / `@@||allow^`, plain domains, IP/CIDR), rule conflict & shadowing detection, per-rule session hit counters, priority reordering (`▲`/`▼`), What-If rule simulator, TOML/JSON backup export/import, and offline rule presets |
+| **Feature Suggestion** | Non-blocking in-app Git update check button |
 
 ---
 
@@ -127,8 +143,9 @@ src/
 ├── config.rs                # AppConfig (TOML load/save)
 ├── diagnostics.rs           # Rotating file logs, ring buffer & panic crash reports
 ├── dns_cache.rs             # OS DNS cache parser, priority ranking & provider inference
-├── suffix_trie.rs           # O(k) DomainSuffixTrie & literal-bucket RegexIndex
+├── suffix_trie.rs           # O(k) DomainSuffixTrie, literal-bucket RegexIndex & blocklist parser
 ├── trace_file.rs            # .rtrace capture save/load
+├── traceroute.rs            # On-demand async native traceroute (tracert / traceroute)
 ├── core/                    # RuleEngine, RuleStore, FirewallManager, FlowProcessor, EventBus, AppHistory
 ├── platform/                # OS backends: windows/ (WFP, ETW, EStats, DXGI, SCM), linux/ (nftables), macos/ (pf)
 ├── telemetry/               # TelemetryHub, LogTimeSeries, FlightRecorder, DiskAnalyzer, BenchmarkRunner
@@ -219,11 +236,14 @@ The root launcher `RustyTrace.exe` additionally supports `--no-elevate` to skip 
 |---|---|
 | `Ctrl+1..9` | Switch views (`Dashboard`, `Traffic Graph`, `Connections`, `Rules`, `Processes`, `Performance`, `Flight Recorder`, `Services`, `Storage & SMART`) |
 | `Ctrl+T` | Open System Tricorder |
+| `Ctrl+F` | Focus the active view's search filter (`Connections`, `Rules`, `Processes`, `App History`, `Services`, `Startup`, `Installed Apps`) |
 | `Ctrl+N` | Open new firewall rule dialog |
 | `Ctrl+Shift+R` | Open Run New Task dialog |
 | `Ctrl+M` | Toggle floating Mini-Mode |
+| `Delete` | Prompt End Task confirmation for the selected process (`Processes` view) |
+| `←` / `→` / `Space` | Step backward/forward (`Shift` = ±10 frames) and pause/resume in `Flight Recorder` |
 | `F12` | Toggle in-app Debug & Diagnostics console |
-| `Esc` | Exit Tricorder Focus Mode / Summary View / cancel tile drag |
+| `Esc` | Close active dialog/modal, or exit Summary View / Tricorder Focus Mode |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset UI zoom scale |
 
 ---

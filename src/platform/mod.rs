@@ -265,6 +265,12 @@ pub struct SystemPerfCounters {
     pub commit_total_bytes: u64,
     pub commit_limit_bytes: u64,
     pub system_cache_bytes: u64,
+    #[serde(default)]
+    pub standby_bytes: u64,
+    #[serde(default)]
+    pub modified_bytes: u64,
+    #[serde(default)]
+    pub free_bytes: u64,
     pub kernel_paged_bytes: u64,
     pub kernel_nonpaged_bytes: u64,
     pub handle_count: u32,
@@ -583,6 +589,8 @@ fn sample_linux_perf_counters() -> SystemPerfCounters {
     }
     if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
         let mut cached = 0u64;
+        let mut modified = 0u64;
+        let mut mem_free = 0u64;
         let mut slab = 0u64;
         for line in mi.lines() {
             let mut it = line.split_whitespace();
@@ -592,11 +600,16 @@ fn sample_linux_perf_counters() -> SystemPerfCounters {
                 "CommitLimit:" => out.commit_limit_bytes = v,
                 "Committed_AS:" => out.commit_total_bytes = v,
                 "Cached:" | "Buffers:" => cached = cached.saturating_add(v),
+                "Dirty:" | "Writeback:" => modified = modified.saturating_add(v),
+                "MemFree:" => mem_free = v,
                 "Slab:" => slab = v,
                 _ => {}
             }
         }
         out.system_cache_bytes = cached;
+        out.standby_bytes = cached.saturating_sub(modified);
+        out.modified_bytes = modified;
+        out.free_bytes = mem_free;
         out.kernel_nonpaged_bytes = slab;
     }
     out
@@ -608,9 +621,168 @@ pub fn sample_physical_disks() -> Vec<PhysicalDiskPerf> {
     {
         windows::system_info::sample_physical_disks()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        sample_linux_physical_disks()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_physical_disks() -> Vec<PhysicalDiskPerf> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    struct DiskSample {
+        reads: u64,
+        sectors_read: u64,
+        writes: u64,
+        sectors_written: u64,
+        in_flight: u64,
+        io_ms: u64,
+    }
+
+    static PREV: LazyLock<Mutex<Option<(Instant, HashMap<String, DiskSample>)>>> =
+        LazyLock::new(|| Mutex::new(None));
+
+    let is_whole_disk = |name: &str| -> bool {
+        if let Some(rest) = name.strip_prefix("sd").or_else(|| name.strip_prefix("vd")).or_else(|| name.strip_prefix("xvd")) {
+            return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase());
+        }
+        if let Some(rest) = name.strip_prefix("nvme") {
+            return rest.contains('n') && !rest.contains('p');
+        }
+        if let Some(rest) = name.strip_prefix("mmcblk") {
+            return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+        }
+        false
+    };
+
+    let Ok(raw) = std::fs::read_to_string("/proc/diskstats") else {
+        return Vec::new();
+    };
+    let now = Instant::now();
+    let mut cur: HashMap<String, DiskSample> = HashMap::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 14 {
+            continue;
+        }
+        let dev = cols[2];
+        if !is_whole_disk(dev) {
+            continue;
+        }
+        let p = |idx: usize| cols[idx].parse::<u64>().unwrap_or(0);
+        cur.insert(
+            dev.to_string(),
+            DiskSample {
+                reads: p(3),
+                sectors_read: p(5),
+                writes: p(7),
+                sectors_written: p(9),
+                in_flight: p(11),
+                io_ms: p(12),
+            },
+        );
+    }
+
+    let Ok(mut guard) = PREV.lock() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some((prev_t, prev_map)) = guard.as_ref() {
+        let dt = now.saturating_duration_since(*prev_t).as_secs_f64().max(0.05);
+        let mut names: Vec<&String> = cur.keys().collect();
+        names.sort();
+        for name in names {
+            let s = cur[name];
+            if let Some(prev) = prev_map.get(name) {
+                let r_bps = s.sectors_read.saturating_sub(prev.sectors_read) as f64 * 512.0 / dt;
+                let w_bps = s.sectors_written.saturating_sub(prev.sectors_written) as f64 * 512.0 / dt;
+                let r_iops = (s.reads.saturating_sub(prev.reads) as f64 / dt) as f32;
+                let w_iops = (s.writes.saturating_sub(prev.writes) as f64 / dt) as f32;
+                let active_pct = ((s.io_ms.saturating_sub(prev.io_ms) as f64 / (dt * 1000.0)) * 100.0)
+                    .clamp(0.0, 100.0) as f32;
+                out.push(PhysicalDiskPerf {
+                    instance: name.clone(),
+                    read_bps: r_bps,
+                    write_bps: w_bps,
+                    active_pct,
+                    queue_depth: s.in_flight as f32,
+                    read_iops: r_iops,
+                    write_iops: w_iops,
+                });
+            }
+        }
+    }
+    *guard = Some((now, cur));
+    out
+}
+
+/// Sample PIDs of applications with visible top-level windows currently reported as hung / Not Responding.
+pub fn sample_hung_pids() -> std::collections::HashSet<u32> {
+    #[cfg(windows)]
+    {
+        windows::system_info::sample_hung_pids()
+    }
+    #[cfg(not(windows))]
+    {
+        std::collections::HashSet::new()
+    }
+}
+
+/// Sample which logical processor indices are currently parked by the OS scheduler.
+pub fn sample_parked_cores(logical_count: usize) -> Vec<bool> {
+    #[cfg(windows)]
+    {
+        windows::system_info::sample_parked_cores(logical_count)
+    }
+    #[cfg(not(windows))]
+    {
+        vec![false; logical_count]
+    }
+}
+
+/// Sample per-process `(thread_count, handle_or_fd_count)` efficiently in a single OS pass.
+pub fn sample_process_thread_handle_counts() -> std::collections::HashMap<u32, (u32, u32)> {
+    #[cfg(windows)]
+    {
+        windows::system_info::sample_process_thread_handle_counts()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = std::collections::HashMap::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let Ok(pid) = name.to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                let mut threads = 0u32;
+                if let Ok(status) = std::fs::read_to_string(ent.path().join("status")) {
+                    for line in status.lines() {
+                        if let Some(rest) = line.strip_prefix("Threads:") {
+                            threads = rest.trim().parse::<u32>().unwrap_or(0);
+                            break;
+                        }
+                    }
+                }
+                let fds = std::fs::read_dir(ent.path().join("fd"))
+                    .map(|it| it.count() as u32)
+                    .unwrap_or(0);
+                out.insert(pid, (threads, fds));
+            }
+        }
+        out
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        std::collections::HashMap::new()
     }
 }
 

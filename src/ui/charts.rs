@@ -3543,7 +3543,7 @@ pub fn oscilloscope_multi_log(
     resp
 }
 
-/// Per-Core CPU tile powered by `LogSeriesSnapshot` (displays compact clock frequency on tile too!).
+/// Per-Core CPU tile powered by `LogSeriesSnapshot` (displays compact clock frequency & parked status).
 #[allow(clippy::too_many_arguments)]
 pub fn core_tile_log(
     ui: &mut egui::Ui,
@@ -3554,6 +3554,7 @@ pub fn core_tile_log(
     kind: CoreKind,
     pct: f32,
     freq_mhz: u64,
+    parked: bool,
     series: &LogSeriesSnapshot,
     style: GraphStyle,
     mode: TimeAxisMode,
@@ -3561,12 +3562,15 @@ pub fn core_tile_log(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
 
-    let color = match kind {
+    let base_color = match kind {
         CoreKind::Performance => p.p_core,
         CoreKind::Efficiency => p.e_core,
         CoreKind::Standard => p.accent,
     };
-    let tint = if pct >= 88.0 {
+    let color = if parked { p.text_dim } else { base_color };
+    let tint = if parked {
+        Some(with_alpha(p.text_dim, if p.is_light { 16 } else { 22 }))
+    } else if pct >= 88.0 {
         Some(with_alpha(p.red, if p.is_light { 24 } else { 36 }))
     } else if pct >= 60.0 {
         Some(with_alpha(p.amber, if p.is_light { 18 } else { 24 }))
@@ -3614,7 +3618,15 @@ pub fn core_tile_log(
         mono(9.5),
         label_col,
     );
-    if width >= 112.0 && freq_mhz > 0 {
+    if parked && width >= 92.0 {
+        painter.text(
+            Pos2::new(rect.center().x, rect.min.y + 4.5),
+            Align2::CENTER_TOP,
+            "PARKED",
+            mono(7.6),
+            p.text_dim,
+        );
+    } else if width >= 112.0 && freq_mhz > 0 {
         painter.text(
             Pos2::new(rect.center().x, rect.min.y + 4.5),
             Align2::CENTER_TOP,
@@ -3628,7 +3640,7 @@ pub fn core_tile_log(
         Align2::RIGHT_TOP,
         format!("{pct:.0}%"),
         mono(10.0),
-        p.text,
+        if parked { p.text_dim } else { p.text },
     );
 
     let peak_note = if series.all_time_peak > pct + 1.0 {
@@ -3636,8 +3648,9 @@ pub fn core_tile_log(
     } else {
         String::new()
     };
+    let state_note = if parked { "\nState: Parked (OS scheduler power save)" } else { "" };
     resp.on_hover_text(format!(
-        "Logical Core #{core_idx} ({kind:?})\nUsage: {pct:.1}%\nClock: {freq_mhz} MHz{peak_note}"
+        "Logical Core #{core_idx} ({kind:?})\nUsage: {pct:.1}%\nClock: {freq_mhz} MHz{state_note}{peak_note}"
     ));
 }
 
@@ -3824,14 +3837,25 @@ pub fn draw_flight_timeline_log(
         );
     }
 
-    // Spike markers along top edge (mapped on exact same time axis!)
+    // Spike & manual bookmark markers along top edge (mapped on exact same time axis!)
     for (i, f) in frames.iter().enumerate() {
+        let x = plot.min.x + frame_u(f.timestamp_ms, i) * plot.width();
+        if f.marker_note.is_some() {
+            painter.line_segment(
+                [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+                Stroke::new(1.0_f32, with_alpha(p.cyan, 150)),
+            );
+            painter.circle_filled(Pos2::new(x, plot.min.y + 4.0), 3.0, p.cyan);
+        }
         if f.spikes.is_empty() {
             continue;
         }
-        let x = plot.min.x + frame_u(f.timestamp_ms, i) * plot.width();
         let scol = if f.spikes.contains(&SpikeKind::CpuSpike) {
             p.red
+        } else if f.spikes.contains(&SpikeKind::GpuSpike) {
+            p.cyan
+        } else if f.spikes.contains(&SpikeKind::DiskBurst) {
+            p.orange
         } else if f.spikes.contains(&SpikeKind::NetworkBurst) {
             p.amber
         } else {

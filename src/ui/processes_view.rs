@@ -26,10 +26,23 @@ pub enum ProcSortCol {
     Cpu,
     Memory,
     Disk,
+    DiskRead,
+    DiskWrite,
     NetRate,
     NetTotal,
     Conns,
+    Threads,
+    Handles,
     Uptime,
+}
+
+#[derive(Default)]
+pub struct ProcessesViewAction {
+    pub open_rule: Option<OpenRuleRequest>,
+    pub style_changed: bool,
+    pub goto_connections_filter: Option<String>,
+    pub goto_graph_filter: Option<String>,
+    pub goto_service_filter: Option<String>,
 }
 
 pub struct AffinityModal {
@@ -42,7 +55,11 @@ pub struct AffinityModal {
 pub struct ProcessesViewState {
     pub mode: ProcViewMode,
     pub search: String,
+    pub focus_search: bool,
     pub network_only: bool,
+    pub show_threads: bool,
+    pub show_handles: bool,
+    pub split_disk_rw: bool,
     pub sort_col: ProcSortCol,
     pub sort_asc: bool,
     pub selected: Option<ProcessIdentity>,
@@ -50,6 +67,7 @@ pub struct ProcessesViewState {
     pub confirm_kill_pid: Option<u32>,
     pub confirm_tree_pid: Option<u32>,
     pub affinity_modal: Option<AffinityModal>,
+    pub status_msg: Option<(bool, String)>,
 }
 
 impl Default for ProcessesViewState {
@@ -57,7 +75,11 @@ impl Default for ProcessesViewState {
         Self {
             mode: ProcViewMode::Flat,
             search: String::new(),
+            focus_search: false,
             network_only: false,
+            show_threads: true,
+            show_handles: true,
+            split_disk_rw: false,
             sort_col: ProcSortCol::Cpu,
             sort_asc: false,
             selected: None,
@@ -65,6 +87,7 @@ impl Default for ProcessesViewState {
             confirm_kill_pid: None,
             confirm_tree_pid: None,
             affinity_modal: None,
+            status_msg: None,
         }
     }
 }
@@ -81,18 +104,30 @@ pub fn render(
     graph_style: &mut GraphStyle,
     time_axis: TimeAxisMode,
     open_run_dialog: &mut bool,
-) -> (Option<OpenRuleRequest>, bool) {
-    let mut open_rule = None;
-    let mut style_changed = false;
+) -> ProcessesViewAction {
+    let mut actions = ProcessesViewAction::default();
+
+    // Multi-term search & sorting prepared early so toolbar Export CSV exports filtered rows
+    let terms: Vec<String> = state
+        .search
+        .split_whitespace()
+        .map(|s| s.to_lowercase())
+        .collect();
+    let q = state.search.trim().to_lowercase();
 
     // Toolbar + TMOG Self-Monitoring pill
+    let mut do_export_csv = false;
     p.card_frame_compact().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.add(
+            let sr = ui.add(
                 egui::TextEdit::singleline(&mut state.search)
                     .hint_text("Search name, PID, path, user, cmdline...")
-                    .desired_width(250.0),
+                    .desired_width(240.0),
             );
+            if state.focus_search {
+                sr.request_focus();
+                state.focus_search = false;
+            }
             if !state.search.is_empty() && ui.small_button("×").clicked() {
                 state.search.clear();
             }
@@ -102,6 +137,11 @@ pub fn render(
             ui.selectable_value(&mut state.mode, ProcViewMode::Grouped, "Grouped");
             ui.separator();
             ui.checkbox(&mut state.network_only, "With Network");
+            ui.menu_button("Columns ▾", |ui| {
+                ui.checkbox(&mut state.show_threads, "Threads");
+                ui.checkbox(&mut state.show_handles, "Handles / FDs");
+                ui.checkbox(&mut state.split_disk_rw, "Split Disk Read / Write");
+            });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -110,6 +150,13 @@ pub fn render(
                     .clicked()
                 {
                     *open_run_dialog = true;
+                }
+                if ui
+                    .small_button("Export CSV")
+                    .on_hover_text("Export filtered process table to CSV")
+                    .clicked()
+                {
+                    do_export_csv = true;
                 }
                 badge_pill(
                     ui,
@@ -120,6 +167,10 @@ pub fn render(
                     ),
                     p.cyan,
                 );
+                let hung_cnt = snap.processes.iter().filter(|pr| pr.is_hung).count();
+                if hung_cnt > 0 {
+                    badge_pill(ui, &format!("{hung_cnt} hung"), p.red);
+                }
                 ui.label(
                     egui::RichText::new(format!("{} processes", snap.processes.len()))
                         .font(mono(10.5))
@@ -127,11 +178,22 @@ pub fn render(
                 );
             });
         });
+        if let Some((ok, ref msg)) = state.status_msg.clone() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(msg)
+                        .font(mono(9.5))
+                        .color(if ok { p.green } else { p.red }),
+                );
+                if ui.small_button("×").clicked() {
+                    state.status_msg = None;
+                }
+            });
+        }
     });
 
     ui.add_space(6.0);
 
-    let q = state.search.trim().to_lowercase();
     let mut filtered: Vec<&RichProcess> = snap
         .processes
         .iter()
@@ -142,12 +204,25 @@ pub fn render(
             {
                 return false;
             }
-            if !q.is_empty() {
-                return pr.name.to_lowercase().contains(&q)
-                    || pr.pid.to_string().contains(&q)
-                    || pr.exe_path.to_lowercase().contains(&q)
-                    || pr.user.to_lowercase().contains(&q)
-                    || pr.cmdline.to_lowercase().contains(&q);
+            if !terms.is_empty() {
+                let name_l = pr.name.to_lowercase();
+                let pid_s = pr.pid.to_string();
+                let path_l = pr.exe_path.to_lowercase();
+                let user_l = pr.user.to_lowercase();
+                let cmd_l = pr.cmdline.to_lowercase();
+                let status_l = if pr.is_hung {
+                    "not responding hung".to_string()
+                } else {
+                    pr.status.to_lowercase()
+                };
+                return terms.iter().all(|t| {
+                    name_l.contains(t)
+                        || pid_s.contains(t)
+                        || path_l.contains(t)
+                        || user_l.contains(t)
+                        || cmd_l.contains(t)
+                        || status_l.contains(t)
+                });
             }
             true
         })
@@ -165,6 +240,14 @@ pub fn render(
             ProcSortCol::Disk => (a.disk_read_bps + a.disk_write_bps)
                 .partial_cmp(&(b.disk_read_bps + b.disk_write_bps))
                 .unwrap_or(std::cmp::Ordering::Equal),
+            ProcSortCol::DiskRead => a
+                .disk_read_bps
+                .partial_cmp(&b.disk_read_bps)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            ProcSortCol::DiskWrite => a
+                .disk_write_bps
+                .partial_cmp(&b.disk_write_bps)
+                .unwrap_or(std::cmp::Ordering::Equal),
             ProcSortCol::NetRate => (a.net_tx_bps + a.net_rx_bps)
                 .partial_cmp(&(b.net_tx_bps + b.net_rx_bps))
                 .unwrap_or(std::cmp::Ordering::Equal),
@@ -172,10 +255,31 @@ pub fn render(
                 (a.net_sent_total + a.net_recv_total).cmp(&(b.net_sent_total + b.net_recv_total))
             }
             ProcSortCol::Conns => a.active_connections.cmp(&b.active_connections),
+            ProcSortCol::Threads => a.thread_count.cmp(&b.thread_count),
+            ProcSortCol::Handles => a.handle_count.cmp(&b.handle_count),
             ProcSortCol::Uptime => a.run_time_secs.cmp(&b.run_time_secs),
         };
         if state.sort_asc { ord } else { ord.reverse() }
     });
+
+    if do_export_csv {
+        state.status_msg = match export_processes_csv(&filtered) {
+            Ok(path) => Some((true, format!("Exported {} processes to {path}", filtered.len()))),
+            Err(e) => Some((false, format!("Export failed: {e}"))),
+        };
+    }
+
+    // Delete key triggers End Task confirmation on selected process when no text box is focused
+    if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
+        if let Some(sel) = state.selected {
+            if let Some(pr) = snap.processes.iter().find(|pr| pr.identity == sel) {
+                if !pr.is_self {
+                    state.confirm_kill_pid = Some(pr.pid);
+                    state.confirm_tree_pid = None;
+                }
+            }
+        }
+    }
 
     // Build flattened display list (Tree mode preserves full ancestor chain even while searching!)
     let tree_rows: Vec<(usize, &RichProcess)> = if state.mode == ProcViewMode::Tree {
@@ -221,7 +325,16 @@ pub fn render(
             if state.mode == ProcViewMode::Grouped {
                 render_grouped_processes(ui, p, &filtered, state, view_h);
             } else {
-                render_flat_or_tree(ui, p, &tree_rows, snap.ram_total_bytes, state, view_h);
+                render_flat_or_tree(
+                    ui,
+                    p,
+                    &tree_rows,
+                    snap,
+                    hub,
+                    state,
+                    view_h,
+                    &mut actions,
+                );
             }
         });
 
@@ -229,7 +342,7 @@ pub fn render(
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.set_width(inspector_w);
-                let (req, chg) = render_inspector(
+                render_inspector(
                     ui,
                     p,
                     proc_,
@@ -240,26 +353,28 @@ pub fn render(
                     view_h,
                     graph_style,
                     time_axis,
+                    &mut actions,
                 );
-                open_rule = req;
-                style_changed = chg;
             });
         }
     });
 
     draw_affinity_modal(ctx, p, snap, hub, state);
-    (open_rule, style_changed)
+    actions
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_flat_or_tree(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     rows: &[(usize, &RichProcess)],
-    ram_total: u64,
+    snap: &TelemetrySnapshot,
+    hub: &TelemetryHub,
     state: &mut ProcessesViewState,
     view_h: f32,
+    actions: &mut ProcessesViewAction,
 ) {
-    let ram_div = ram_total.max(1) as f32;
+    let ram_div = snap.ram_total_bytes.max(1) as f32;
     egui::Frame::none()
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -276,10 +391,21 @@ fn render_flat_or_tree(
                         psort(ui, p, state, ProcSortCol::Pid, "PID", 54.0);
                         psort(ui, p, state, ProcSortCol::Cpu, "CPU %", 68.0);
                         psort(ui, p, state, ProcSortCol::Memory, "Memory", 82.0);
-                        psort(ui, p, state, ProcSortCol::Disk, "Disk R/W", 76.0);
+                        if state.split_disk_rw {
+                            psort(ui, p, state, ProcSortCol::DiskRead, "Disk R", 66.0);
+                            psort(ui, p, state, ProcSortCol::DiskWrite, "Disk W", 66.0);
+                        } else {
+                            psort(ui, p, state, ProcSortCol::Disk, "Disk R/W", 76.0);
+                        }
                         psort(ui, p, state, ProcSortCol::NetRate, "Net ↑/↓", 84.0);
                         psort(ui, p, state, ProcSortCol::NetTotal, "Net Total", 72.0);
                         psort(ui, p, state, ProcSortCol::Conns, "Conns", 48.0);
+                        if state.show_threads {
+                            psort(ui, p, state, ProcSortCol::Threads, "Thr", 42.0);
+                        }
+                        if state.show_handles {
+                            psort(ui, p, state, ProcSortCol::Handles, "Hnd", 50.0);
+                        }
                         psort(ui, p, state, ProcSortCol::Uptime, "Uptime", 68.0);
                         ui.label(
                             egui::RichText::new("User / State")
@@ -378,24 +504,48 @@ fn render_flat_or_tree(
                                         &format_bytes(pr.memory_bytes),
                                     );
 
-                                    // Disk R/W
-                                    let drw = pr.disk_read_bps + pr.disk_write_bps;
-                                    ui.add_sized(
-                                        [76.0, 19.0],
-                                        egui::Label::new(
-                                            egui::RichText::new(if drw > 1.0 {
-                                                format_rate_compact(drw)
-                                            } else {
-                                                "—".to_string()
-                                            })
-                                            .font(mono(10.0))
-                                            .color(if drw > 50_000.0 {
-                                                p.amber
-                                            } else {
-                                                p.text_dim
-                                            }),
-                                        ),
-                                    );
+                                    // Disk R/W (combined or split)
+                                    if state.split_disk_rw {
+                                        for (rate, col_hi) in [
+                                            (pr.disk_read_bps, p.amber),
+                                            (pr.disk_write_bps, p.orange),
+                                        ] {
+                                            ui.add_sized(
+                                                [66.0, 19.0],
+                                                egui::Label::new(
+                                                    egui::RichText::new(if rate > 1.0 {
+                                                        format_rate_compact(rate)
+                                                    } else {
+                                                        "—".to_string()
+                                                    })
+                                                    .font(mono(10.0))
+                                                    .color(if rate > 50_000.0 {
+                                                        col_hi
+                                                    } else {
+                                                        p.text_dim
+                                                    }),
+                                                ),
+                                            );
+                                        }
+                                    } else {
+                                        let drw = pr.disk_read_bps + pr.disk_write_bps;
+                                        ui.add_sized(
+                                            [76.0, 19.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(if drw > 1.0 {
+                                                    format_rate_compact(drw)
+                                                } else {
+                                                    "—".to_string()
+                                                })
+                                                .font(mono(10.0))
+                                                .color(if drw > 50_000.0 {
+                                                    p.amber
+                                                } else {
+                                                    p.text_dim
+                                                }),
+                                            ),
+                                        );
+                                    }
 
                                     // Net rate
                                     let nr = pr.net_tx_bps + pr.net_rx_bps;
@@ -448,6 +598,40 @@ fn render_flat_or_tree(
                                         ),
                                     );
 
+                                    // Optional Threads & Handles columns
+                                    if state.show_threads {
+                                        ui.add_sized(
+                                            [42.0, 19.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(if pr.thread_count > 0 {
+                                                    pr.thread_count.to_string()
+                                                } else {
+                                                    "—".to_string()
+                                                })
+                                                .font(mono(9.5))
+                                                .color(p.text_muted),
+                                            ),
+                                        );
+                                    }
+                                    if state.show_handles {
+                                        ui.add_sized(
+                                            [50.0, 19.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(if pr.handle_count > 0 {
+                                                    pr.handle_count.to_string()
+                                                } else {
+                                                    "—".to_string()
+                                                })
+                                                .font(mono(9.5))
+                                                .color(if pr.handle_count > 10_000 {
+                                                    p.amber
+                                                } else {
+                                                    p.text_dim
+                                                }),
+                                            ),
+                                        );
+                                    }
+
                                     // Uptime (0 = protected/unknown start time)
                                     let up_str = if pr.run_time_secs > 0 {
                                         format_uptime(pr.run_time_secs)
@@ -474,16 +658,153 @@ fn render_flat_or_tree(
                                             .size(10.5)
                                             .color(p.text_muted),
                                     );
+                                    if pr.is_hung {
+                                        badge_pill(ui, "NOT RESPONDING", p.red);
+                                    }
+                                    if pr.status == "Suspended" {
+                                        badge_pill(ui, "SUSP", p.amber);
+                                    }
                                     if pr.has_block_rule {
                                         badge_pill(ui, "BLK", p.red);
                                     }
                                 });
                             })
                             .response;
-                        if resp.interact(egui::Sense::click()).clicked() {
+                        let iresp = resp.interact(egui::Sense::click());
+                        if iresp.clicked() {
                             state.selected = Some(pr.identity);
                             state.confirm_kill_pid = None;
                         }
+                        iresp.context_menu(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} (PID {})", pr.name, pr.pid))
+                                    .strong()
+                                    .size(11.0),
+                            );
+                            ui.separator();
+                            if !pr.is_self {
+                                if ui.button("End Task (confirm)").clicked() {
+                                    state.selected = Some(pr.identity);
+                                    state.confirm_kill_pid = Some(pr.pid);
+                                    state.confirm_tree_pid = None;
+                                    ui.close_menu();
+                                }
+                                if ui.button("End Process Tree (confirm)").clicked() {
+                                    state.selected = Some(pr.identity);
+                                    state.confirm_tree_pid = Some(pr.pid);
+                                    state.confirm_kill_pid = None;
+                                    ui.close_menu();
+                                }
+                                let is_susp = pr.status == "Suspended";
+                                if ui
+                                    .button(if is_susp { "Resume" } else { "Suspend" })
+                                    .clicked()
+                                {
+                                    hub.send(HubCommand::ProcessSuspend {
+                                        pid: pr.pid,
+                                        suspend: !is_susp,
+                                    });
+                                    ui.close_menu();
+                                }
+                                ui.menu_button("Set Priority", |ui| {
+                                    for &prio in ProcessPriority::ALL {
+                                        if ui.button(prio.label()).clicked() {
+                                            hub.send(HubCommand::ProcessSetPriority {
+                                                pid: pr.pid,
+                                                priority: prio,
+                                            });
+                                            state.cached_priority = Some((pr.pid, Some(prio)));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                if ui.button("CPU Affinity...").clicked() {
+                                    let (pm, sm) = crate::platform::get_process_affinity(pr.pid)
+                                        .unwrap_or_else(|| {
+                                            let n = snap.hardware.cpu_logical_cores.min(64);
+                                            let all = if n >= 64 {
+                                                u64::MAX
+                                            } else {
+                                                (1u64 << n) - 1
+                                            };
+                                            (all, all)
+                                        });
+                                    state.affinity_modal = Some(AffinityModal {
+                                        pid: pr.pid,
+                                        name: pr.name.clone(),
+                                        mask: pm,
+                                        sys_mask: sm,
+                                    });
+                                    ui.close_menu();
+                                }
+                                #[cfg(windows)]
+                                {
+                                    if ui.button("EcoQoS Efficiency Mode On").clicked() {
+                                        hub.send(HubCommand::ProcessSetEfficiency {
+                                            pid: pr.pid,
+                                            enabled: true,
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("EcoQoS Efficiency Mode Off").clicked() {
+                                        hub.send(HubCommand::ProcessSetEfficiency {
+                                            pid: pr.pid,
+                                            enabled: false,
+                                        });
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                            }
+                            if ui.button("View in Connections →").clicked() {
+                                actions.goto_connections_filter = Some(pr.pid.to_string());
+                                ui.close_menu();
+                            }
+                            if ui.button("View in Traffic Graph →").clicked() {
+                                actions.goto_graph_filter = Some(pr.name.clone());
+                                ui.close_menu();
+                            }
+                            if let Some(svc) =
+                                snap.services.iter().find(|s| s.pid == Some(pr.pid))
+                            {
+                                if ui.button(format!("Go to Service ({}) →", svc.name)).clicked() {
+                                    actions.goto_service_filter = Some(svc.name.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                            if ui.button("Create Firewall Rule...").clicked() {
+                                actions.open_rule = Some(OpenRuleRequest {
+                                    process_path: if pr.exe_path.is_empty() {
+                                        pr.name.clone()
+                                    } else {
+                                        pr.exe_path.clone()
+                                    },
+                                    process_name: pr.name.clone(),
+                                    remote_ip: None,
+                                    remote_domain: None,
+                                    remote_port: None,
+                                });
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if !pr.exe_path.is_empty() && ui.button("Open File Location").clicked()
+                            {
+                                let _ = crate::platform::open_file_location(&pr.exe_path);
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy PID").clicked() {
+                                ui.ctx().copy_text(pr.pid.to_string());
+                                ui.close_menu();
+                            }
+                            if !pr.exe_path.is_empty() && ui.button("Copy Exe Path").clicked() {
+                                ui.ctx().copy_text(pr.exe_path.clone());
+                                ui.close_menu();
+                            }
+                            if !pr.cmdline.is_empty() && ui.button("Copy Command Line").clicked() {
+                                ui.ctx().copy_text(pr.cmdline.clone());
+                                ui.close_menu();
+                            }
+                        });
                     }
                 });
         });
@@ -565,10 +886,8 @@ fn render_inspector(
     view_h: f32,
     graph_style: &mut GraphStyle,
     time_axis: TimeAxisMode,
-) -> (Option<OpenRuleRequest>, bool) {
-    let mut open_rule = None;
-    let mut style_changed = false;
-
+    actions: &mut ProcessesViewAction,
+) {
     // Lazy priority fetch when selection changes
     if state.cached_priority.map(|(pid, _)| pid) != Some(pr.pid) {
         state.cached_priority = Some((pr.pid, crate::platform::get_process_priority(pr.pid)));
@@ -588,6 +907,33 @@ fn render_inspector(
                 if ui.small_button("×").clicked() {
                     state.selected = None;
                 }
+                if ui
+                    .small_button("Copy Details")
+                    .on_hover_text("Copy process summary to clipboard")
+                    .clicked()
+                {
+                    let summary = format!(
+                        "Process: {} (PID {})\nUser: {}\nStatus: {}{}\nCPU: {:.1}%\nRAM: {} (Virtual: {})\nThreads: {} | Handles: {}\nDisk Total: R {} / W {}\nNet Total: Tx {} / Rx {} ({} active conns)\nPath: {}\nCmdline: {}",
+                        pr.name,
+                        pr.pid,
+                        pr.user,
+                        pr.status,
+                        if pr.is_hung { " [NOT RESPONDING]" } else { "" },
+                        pr.cpu_pct,
+                        format_bytes(pr.memory_bytes),
+                        format_bytes(pr.virtual_memory_bytes),
+                        pr.thread_count,
+                        pr.handle_count,
+                        format_bytes(pr.disk_read_total),
+                        format_bytes(pr.disk_write_total),
+                        format_bytes(pr.net_sent_total),
+                        format_bytes(pr.net_recv_total),
+                        pr.active_connections,
+                        pr.exe_path,
+                        pr.cmdline
+                    );
+                    ui.ctx().copy_text(summary);
+                }
             });
         });
         ui.separator();
@@ -605,6 +951,9 @@ fn render_inspector(
                         .font(mono(9.5))
                         .color(p.text_muted),
                     );
+                    if pr.is_hung {
+                        badge_pill(ui, "NOT RESPONDING", p.red);
+                    }
                     if pr.status == "Suspended" {
                         badge_pill(ui, "SUSPENDED", p.amber);
                     }
@@ -635,7 +984,7 @@ fn render_inspector(
                             GraphStyle::TmogOscilloscope,
                             86.0,
                         ) {
-                            style_changed = true;
+                            actions.style_changed = true;
                         }
                     });
                 });
@@ -721,16 +1070,79 @@ fn render_inspector(
                                 format_bytes(pr.net_recv_total)
                             ),
                         );
-                        kv(ui, p, "Uptime", &format_uptime(pr.run_time_secs));
                         kv(
                             ui,
                             p,
-                            "Parent PID",
-                            &pr.parent_pid
-                                .map(|v| v.to_string())
-                                .unwrap_or_else(|| "—".into()),
+                            "Threads / Handles",
+                            &format!(
+                                "{} / {}",
+                                if pr.thread_count > 0 {
+                                    pr.thread_count.to_string()
+                                } else {
+                                    "—".into()
+                                },
+                                if pr.handle_count > 0 {
+                                    pr.handle_count.to_string()
+                                } else {
+                                    "—".into()
+                                }
+                            ),
                         );
+                        kv(ui, p, "Uptime", &format_uptime(pr.run_time_secs));
+                        ui.label(egui::RichText::new("Parent PID").size(10.5).color(p.text_muted));
+                        if let Some(ppid) = pr.parent_pid {
+                            if let Some(parent) = snap.processes.iter().find(|x| x.pid == ppid) {
+                                if ui
+                                    .link(
+                                        egui::RichText::new(format!("{} ({ppid}) →", parent.name))
+                                            .font(mono(10.0)),
+                                    )
+                                    .on_hover_text("Jump to parent process")
+                                    .clicked()
+                                {
+                                    state.selected = Some(parent.identity);
+                                    state.confirm_kill_pid = None;
+                                    state.confirm_tree_pid = None;
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!("{ppid} (exited)"))
+                                        .font(mono(10.0))
+                                        .color(p.text_dim),
+                                );
+                            }
+                        } else {
+                            ui.label(egui::RichText::new("—").font(mono(10.5)).color(p.text_dim));
+                        }
+                        ui.end_row();
                     });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button("Connections →")
+                        .on_hover_text("Filter Connections view by this PID")
+                        .clicked()
+                    {
+                        actions.goto_connections_filter = Some(pr.pid.to_string());
+                    }
+                    if ui
+                        .small_button("Traffic Graph →")
+                        .on_hover_text("Filter Traffic Graph by this application")
+                        .clicked()
+                    {
+                        actions.goto_graph_filter = Some(pr.name.clone());
+                    }
+                    if let Some(svc) = snap.services.iter().find(|s| s.pid == Some(pr.pid)) {
+                        if ui
+                            .small_button(format!("Service: {} →", svc.name))
+                            .on_hover_text("Open owning service in Services view")
+                            .clicked()
+                        {
+                            actions.goto_service_filter = Some(svc.name.clone());
+                        }
+                    }
+                });
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -935,7 +1347,7 @@ fn render_inspector(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui.small_button("Rule").clicked() {
-                                                open_rule = Some(OpenRuleRequest {
+                                                actions.open_rule = Some(OpenRuleRequest {
                                                     process_path: apath.to_string(),
                                                     process_name: pr.name.clone(),
                                                     remote_ip: Some(c.remote_ip.clone()),
@@ -978,8 +1390,45 @@ fn render_inspector(
                 }
             });
     });
+}
 
-    (open_rule, style_changed)
+fn export_processes_csv(procs: &[&RichProcess]) -> std::io::Result<String> {
+    let mut path = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    path.push(format!(
+        "rustytrace_processes_{}.csv",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    ));
+    let mut out = String::from(
+        "pid,parent_pid,name,user,status,is_hung,cpu_pct,memory_bytes,virtual_bytes,threads,handles,disk_read_bps,disk_write_bps,net_tx_bps,net_rx_bps,active_conns,uptime_secs,exe_path\n",
+    );
+    let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    for pr in procs {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{:.2},{},{},{},{},{:.0},{:.0},{:.0},{:.0},{},{},{}\n",
+            pr.pid,
+            pr.parent_pid.map(|v| v.to_string()).unwrap_or_default(),
+            esc(&pr.name),
+            esc(&pr.user),
+            esc(&pr.status),
+            pr.is_hung,
+            pr.cpu_pct,
+            pr.memory_bytes,
+            pr.virtual_memory_bytes,
+            pr.thread_count,
+            pr.handle_count,
+            pr.disk_read_bps,
+            pr.disk_write_bps,
+            pr.net_tx_bps,
+            pr.net_rx_bps,
+            pr.active_connections,
+            pr.run_time_secs,
+            esc(&pr.exe_path),
+        ));
+    }
+    std::fs::write(&path, out)?;
+    Ok(path.display().to_string())
 }
 
 fn kv(ui: &mut egui::Ui, p: &ThemePalette, k: &str, v: &str) {

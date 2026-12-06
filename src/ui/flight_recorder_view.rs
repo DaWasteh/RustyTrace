@@ -14,6 +14,7 @@ pub struct FlightRecorderViewState {
     pub selected_idx: usize,
     /// Pins paused replay to a specific `FlightFrame::seq` so rolling eviction never drifts the frame.
     pub selected_seq: Option<u64>,
+    pub marker_input: String,
     pub status_msg: Option<String>,
 }
 
@@ -23,6 +24,7 @@ impl Default for FlightRecorderViewState {
             follow_live: true,
             selected_idx: 0,
             selected_seq: None,
+            marker_input: String::new(),
             status_msg: None,
         }
     }
@@ -66,9 +68,27 @@ pub fn render(
     let spike_indices: Vec<usize> = frames
         .iter()
         .enumerate()
-        .filter(|(_, f)| !f.spikes.is_empty())
+        .filter(|(_, f)| !f.spikes.is_empty() || f.marker_note.is_some())
         .map(|(i, _)| i)
         .collect();
+
+    // Keyboard stepping (Left / Right / Space) when no text input is focused
+    if !ui.ctx().wants_keyboard_input() {
+        ui.input(|i| {
+            let step = if i.modifiers.shift { 10 } else { 1 };
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                state.follow_live = false;
+                state.selected_idx = state.selected_idx.saturating_sub(step);
+                state.selected_seq = Some(frames[state.selected_idx].seq);
+            } else if i.key_pressed(egui::Key::ArrowRight) {
+                state.follow_live = false;
+                state.selected_idx = (state.selected_idx + step).min(frames.len() - 1);
+                state.selected_seq = Some(frames[state.selected_idx].seq);
+            } else if i.key_pressed(egui::Key::Space) {
+                hub.send(HubCommand::SetFlightRecording(!snap.flight_recording));
+            }
+        });
+    }
 
     // Transport Controls Bar
     p.card_frame_compact().show(ui, |ui| {
@@ -154,15 +174,56 @@ pub fn render(
             }
             badge_pill(
                 ui,
-                &format!("{} spikes", spike_indices.len()),
+                &format!("{} spikes/marks", spike_indices.len()),
                 if spike_indices.is_empty() { p.text_dim } else { p.amber },
             );
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut state.marker_input)
+                    .hint_text("Bookmark note...")
+                    .desired_width(115.0),
+            );
+            if ui
+                .small_button("Drop Marker")
+                .on_hover_text("Bookmark the newest frame in the Flight Recorder timeline")
+                .clicked()
+            {
+                let note = std::mem::take(&mut state.marker_input);
+                hub.send(HubCommand::DropFlightMarker(note));
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Clear").clicked() {
                     hub.send(HubCommand::ClearFlightRecorder);
                     state.selected_idx = 0;
                     state.follow_live = true;
+                }
+                if ui
+                    .small_button("Import")
+                    .on_hover_text("Load a saved .rtflight.json recording for offline replay")
+                    .clicked()
+                {
+                    if let Some(path) = crate::platform::pick_open_file(
+                        "Import Flight Recorder Snapshot",
+                        "Flight Recordings (*.json)\0*.json\0All Files (*.*)\0*.*\0\0",
+                    ) {
+                        match FlightRecorder::import_from_file(std::path::Path::new(&path)) {
+                            Ok(rec) => {
+                                let n = rec.frames.len();
+                                state.follow_live = false;
+                                state.selected_idx = n.saturating_sub(1);
+                                state.selected_seq = rec.frames.last().map(|f| f.seq);
+                                state.status_msg = Some(format!(
+                                    "Imported {n} frame(s) from {} (host: {})",
+                                    path, rec.hostname
+                                ));
+                                hub.send(HubCommand::ImportFlightFrames(rec.frames));
+                            }
+                            Err(e) => {
+                                state.status_msg = Some(format!("Import failed: {e}"));
+                            }
+                        }
+                    }
                 }
                 if ui
                     .small_button("Export")
@@ -248,6 +309,9 @@ pub fn render(
                 .strong()
                 .color(if state.follow_live { p.green } else { p.amber }),
             );
+            if let Some(ref note) = f.marker_note {
+                badge_pill(ui, &format!("MARK: {note}"), p.cyan);
+            }
             badge_pill(ui, &format!("CPU {:.1}%", f.cpu_pct), p.heat_color(f.cpu_pct));
             badge_pill(
                 ui,

@@ -421,6 +421,7 @@ fn test_flight_recorder_capacity_and_pause() {
         process_count: 100,
         active_rules: 1,
         spikes: Vec::new(),
+        marker_note: None,
         top_processes_cpu: Vec::new(),
         top_processes_net: Vec::new(),
         top_destinations: Vec::new(),

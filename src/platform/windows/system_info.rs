@@ -835,6 +835,224 @@ impl RawFileTime {
     }
 }
 
+struct MemPdhState {
+    query: isize,
+    standby_core: Option<isize>,
+    standby_normal: Option<isize>,
+    standby_reserve: Option<isize>,
+    modified: Option<isize>,
+    free_zero: Option<isize>,
+}
+
+static MEM_PDH: LazyLock<Mutex<Option<MemPdhState>>> = LazyLock::new(|| Mutex::new(None));
+
+fn sample_memory_composition_pdh() -> (u64, u64, u64) {
+    let Ok(mut guard) = MEM_PDH.lock() else {
+        return (0, 0, 0);
+    };
+    if guard.is_none() {
+        let mut q = PDH_HQUERY(std::ptr::null_mut());
+        if unsafe { PdhOpenQueryW(None, 0, &mut q) } != 0 {
+            return (0, 0, 0);
+        }
+        let add = |path: &str| -> Option<isize> {
+            let w = to_wide_null(path);
+            let mut c = PDH_HCOUNTER(std::ptr::null_mut());
+            (unsafe { PdhAddEnglishCounterW(q, PCWSTR(w.as_ptr()), 0, &mut c) } == 0)
+                .then_some(c.0 as isize)
+        };
+        let st = MemPdhState {
+            query: q.0 as isize,
+            standby_core: add(r"\Memory\Standby Cache Core Bytes"),
+            standby_normal: add(r"\Memory\Standby Cache Normal Priority Bytes"),
+            standby_reserve: add(r"\Memory\Standby Cache Reserve Bytes"),
+            modified: add(r"\Memory\Modified Page List Bytes"),
+            free_zero: add(r"\Memory\Free & Zero Page List Bytes"),
+        };
+        *guard = Some(st);
+    }
+    let Some(st) = guard.as_ref() else {
+        return (0, 0, 0);
+    };
+    if unsafe { PdhCollectQueryData(PDH_HQUERY(st.query as *mut _)) } != 0 {
+        return (0, 0, 0);
+    }
+    let read_u64 = |h: Option<isize>| -> u64 {
+        let Some(raw) = h else {
+            return 0;
+        };
+        let mut val = PDH_FMT_COUNTERVALUE::default();
+        let rc = unsafe {
+            PdhGetFormattedCounterValue(
+                PDH_HCOUNTER(raw as *mut _),
+                PDH_FMT_LARGE,
+                None,
+                &mut val,
+            )
+        };
+        if rc == 0 {
+            let v = unsafe { val.Anonymous.largeValue };
+            v.max(0) as u64
+        } else {
+            0
+        }
+    };
+    let standby = read_u64(st.standby_core)
+        .saturating_add(read_u64(st.standby_normal))
+        .saturating_add(read_u64(st.standby_reserve));
+    let modified = read_u64(st.modified);
+    let free = read_u64(st.free_zero);
+    (standby, modified, free)
+}
+
+/// Detect visible top-level windows whose owning process is currently hung (`IsHungAppWindow`).
+pub fn sample_hung_pids() -> std::collections::HashSet<u32> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            cb: unsafe extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsHungAppWindow(hwnd: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        if IsWindowVisible(hwnd) != 0 && IsHungAppWindow(hwnd) != 0 {
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid > 4 {
+                let set = &mut *(lparam as *mut std::collections::HashSet<u32>);
+                set.insert(pid);
+            }
+        }
+        1
+    }
+
+    let mut hung = std::collections::HashSet::new();
+    unsafe {
+        let _ = EnumWindows(enum_cb, &mut hung as *mut _ as isize);
+    }
+    hung
+}
+
+/// Sample OS scheduler parked status (`SYSTEM_CPU_SET_INFORMATION_PARKED = 0x1`) per logical core.
+pub fn sample_parked_cores(logical_count: usize) -> Vec<bool> {
+    let mut parked = vec![false; logical_count];
+    if logical_count == 0 {
+        return parked;
+    }
+    let mut needed = 0u32;
+    unsafe {
+        let _ = GetSystemCpuSetInformation(None, 0, &mut needed, None, Some(0));
+    }
+    if needed == 0 {
+        return parked;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words.max(1)];
+    let ok = unsafe {
+        GetSystemCpuSetInformation(
+            Some(buf.as_mut_ptr() as *mut SYSTEM_CPU_SET_INFORMATION),
+            needed,
+            &mut needed,
+            None,
+            Some(0),
+        )
+        .as_bool()
+    };
+    if !ok {
+        return parked;
+    }
+    let mut group_max: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
+    let mut entries: Vec<(u16, usize, bool)> = Vec::new();
+    let raw = buf.as_ptr() as *const u8;
+    let total = (needed as usize).min(buf.len() * std::mem::size_of::<u64>());
+    let min_sz = std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();
+    let mut offset = 0usize;
+    while offset + 8 <= total {
+        let info = unsafe { &*(raw.add(offset) as *const SYSTEM_CPU_SET_INFORMATION) };
+        let rec_size = info.Size as usize;
+        if rec_size < 8 || offset.saturating_add(rec_size) > total {
+            break;
+        }
+        if info.Type.0 == 0 && rec_size >= min_sz {
+            let cs = unsafe { &info.Anonymous.CpuSet };
+            let grp = cs.Group;
+            let lidx = cs.LogicalProcessorIndex as usize;
+            let flags = unsafe { cs.Anonymous1.AllFlags };
+            let is_parked = (flags & 0x1) != 0;
+            let e = group_max.entry(grp).or_insert(0);
+            *e = (*e).max(lidx + 1);
+            entries.push((grp, lidx, is_parked));
+        }
+        offset += rec_size;
+    }
+    let mut group_base: HashMap<u16, usize> = HashMap::new();
+    let mut acc = 0usize;
+    for (grp, cnt) in group_max {
+        group_base.insert(grp, acc);
+        acc += cnt;
+    }
+    for (grp, lidx, is_parked) in entries {
+        if let Some(&base) = group_base.get(&grp) {
+            let gidx = base + lidx;
+            if gidx < parked.len() {
+                parked[gidx] = is_parked;
+            }
+        }
+    }
+    parked
+}
+
+/// Fast single-pass snapshot of `(thread_count, handle_count)` per running PID.
+pub fn sample_process_thread_handle_counts() -> HashMap<u32, (u32, u32)> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetProcessHandleCount(hprocess: isize, pdw_handle_count: *mut u32) -> i32;
+    }
+
+    let mut out = HashMap::new();
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return out;
+    };
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap, &mut pe) }.is_ok() {
+        loop {
+            let pid = pe.th32ProcessID;
+            let threads = pe.cntThreads;
+            let mut handles = 0u32;
+            if pid > 0 {
+                if let Ok(hp) =
+                    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+                {
+                    unsafe {
+                        let _ = GetProcessHandleCount(hp.0 as isize, &mut handles);
+                        let _ = CloseHandle(hp);
+                    }
+                }
+            }
+            out.insert(pid, (threads, handles));
+            if unsafe { Process32NextW(snap, &mut pe) }.is_err() {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
 static PREV_SYS_TIMES: LazyLock<Mutex<Option<(u64, u64, u64)>>> =
     LazyLock::new(|| Mutex::new(None));
 
@@ -886,6 +1104,10 @@ pub fn sample_system_perf_counters() -> SystemPerfCounters {
             *prev = Some((i, k, u));
         }
     }
+    let (standby, modified, free) = sample_memory_composition_pdh();
+    out.standby_bytes = standby;
+    out.modified_bytes = modified;
+    out.free_bytes = free;
     out
 }
 

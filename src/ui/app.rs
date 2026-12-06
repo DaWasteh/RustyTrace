@@ -352,6 +352,68 @@ impl RustyTraceApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Esc closes active modals/drawers even while a modal TextEdit has keyboard focus.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.rule_modal.open {
+                self.rule_modal.open = false;
+                self.rule_modal.validation_error = None;
+                return;
+            }
+            if self.rules_state.import_open {
+                self.rules_state.import_open = false;
+                return;
+            }
+            if self.proc_state.affinity_modal.is_some() {
+                self.proc_state.affinity_modal = None;
+                return;
+            }
+            if self.show_run_task {
+                self.show_run_task = false;
+                return;
+            }
+            if self.show_settings {
+                self.show_settings = false;
+                return;
+            }
+            if self.show_debug_console {
+                self.show_debug_console = false;
+                return;
+            }
+            if self.perf_summary_mode {
+                self.perf_summary_mode = false;
+                return;
+            }
+            if self.active_view == NavView::Tricorder
+                && self.tricorder_state.focus_mode()
+                && !self.tricorder_state.edit_mode
+            {
+                self.tricorder_state.set_focus_mode(false);
+                return;
+            }
+        }
+
+        // Ctrl+F focuses the active view's search box.
+        let ctrl_f = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::F));
+        if ctrl_f {
+            match self.active_view {
+                NavView::Connections => {
+                    self.conn_state.sub_tab = crate::ui::connections_view::ConnSubTab::Connections;
+                    self.conn_state.focus_search = true;
+                }
+                NavView::Rules => self.rules_state.focus_search = true,
+                NavView::Processes => self.proc_state.focus_search = true,
+                NavView::AppHistory => self.sys_state.focus_history_search = true,
+                NavView::Services => self.sys_state.focus_svc_search = true,
+                NavView::StartupApps => self.sys_state.focus_startup_search = true,
+                NavView::UsersApps => {
+                    self.sys_state.apps_tab_users = false;
+                    self.sys_state.focus_apps_search = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -414,16 +476,6 @@ impl RustyTraceApp {
             };
             self.config.ui_scale = (base + zoom_delta).clamp(0.7, 2.2);
             let _ = self.config.save();
-        }
-        if self.active_view == NavView::Tricorder
-            && self.tricorder_state.focus_mode()
-            && !self.tricorder_state.edit_mode
-            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            self.tricorder_state.set_focus_mode(false);
-        }
-        if self.perf_summary_mode && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.perf_summary_mode = false;
         }
     }
 
@@ -1465,6 +1517,14 @@ impl eframe::App for RustyTraceApp {
                         self.perf_summary_mode = false;
                         self.active_view = next;
                     }
+                    if let Some(pid) = res.goto_process_pid {
+                        self.perf_summary_mode = false;
+                        if let Some(pr) = snap.processes.iter().find(|pr| pr.pid == pid) {
+                            self.proc_state.selected = Some(pr.identity);
+                        }
+                        self.proc_state.search = pid.to_string();
+                        self.active_view = NavView::Processes;
+                    }
                 });
             self.step_capture_tour(ctx, snap.tick);
             return;
@@ -2040,7 +2100,7 @@ impl eframe::App for RustyTraceApp {
                     }
                 }
                 NavView::Processes => {
-                    let (req, style_changed) = crate::ui::processes_view::render(
+                    let act = crate::ui::processes_view::render(
                         ctx,
                         ui,
                         &p,
@@ -2052,11 +2112,25 @@ impl eframe::App for RustyTraceApp {
                         self.config.time_axis_mode,
                         &mut self.show_run_task,
                     );
-                    if style_changed {
+                    if act.style_changed {
                         let _ = self.config.save();
                     }
-                    if let Some(req) = req {
+                    if let Some(req) = act.open_rule {
                         self.rule_modal.open_from_request(req, kill_existing);
+                    }
+                    if let Some(filt) = act.goto_connections_filter {
+                        self.conn_state.sub_tab =
+                            crate::ui::connections_view::ConnSubTab::Connections;
+                        self.conn_state.search = filt;
+                        self.active_view = NavView::Connections;
+                    }
+                    if let Some(filt) = act.goto_graph_filter {
+                        self.graph_state.search = filt;
+                        self.active_view = NavView::TrafficGraph;
+                    }
+                    if let Some(filt) = act.goto_service_filter {
+                        self.sys_state.svc_search = filt;
+                        self.active_view = NavView::Services;
                     }
                 }
                 NavView::Performance => {
@@ -2078,6 +2152,13 @@ impl eframe::App for RustyTraceApp {
                     }
                     if let Some(next) = res.navigate_to {
                         self.active_view = next;
+                    }
+                    if let Some(pid) = res.goto_process_pid {
+                        if let Some(pr) = snap.processes.iter().find(|pr| pr.pid == pid) {
+                            self.proc_state.selected = Some(pr.identity);
+                        }
+                        self.proc_state.search = pid.to_string();
+                        self.active_view = NavView::Processes;
                     }
                 }
                 NavView::FlightRecorder => {
@@ -2103,13 +2184,19 @@ impl eframe::App for RustyTraceApp {
                     );
                 }
                 NavView::Services => {
-                    crate::ui::system_views::render_services(
+                    if let Some(pid) = crate::ui::system_views::render_services(
                         ui,
                         &p,
                         &snap,
                         &self.hub,
                         &mut self.sys_state,
-                    );
+                    ) {
+                        if let Some(pr) = snap.processes.iter().find(|pr| pr.pid == pid) {
+                            self.proc_state.selected = Some(pr.identity);
+                        }
+                        self.proc_state.search = pid.to_string();
+                        self.active_view = NavView::Processes;
+                    }
                 }
                 NavView::StartupApps => {
                     crate::ui::system_views::render_startup_apps(
