@@ -1445,7 +1445,7 @@ impl TricorderViewState {
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "All tiles hidden — click 'Edit Layout' → '+ Add Tile'",
+                "All tiles hidden — click 'Edit Layout' > '+ Add Tile'",
                 prop(12.5),
                 tc.text_muted,
             );

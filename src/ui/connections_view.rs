@@ -664,10 +664,20 @@ fn render_connections_tab(
             Vec2::new(table_w, avail_h),
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
+                ui.set_width(table_w);
+                ui.set_max_width(table_w);
                 let or = match state.group_mode {
-                    ConnGroupMode::Flat => {
-                        render_flat_table(ui, p, &filtered, hub, state, kill_existing, snap.elevated, actions)
-                    }
+                    ConnGroupMode::Flat => render_flat_table(
+                        ui,
+                        p,
+                        &filtered,
+                        hub,
+                        state,
+                        kill_existing,
+                        snap.elevated,
+                        table_w,
+                        actions,
+                    ),
                     ConnGroupMode::ByApp => {
                         render_grouped_by_app(ui, p, &filtered, hub, kill_existing)
                     }
@@ -698,6 +708,7 @@ fn render_flat_table(
     state: &mut ConnectionsViewState,
     kill_existing: bool,
     elevated: bool,
+    max_w: f32,
     actions: &mut ConnectionsViewAction,
 ) -> Option<OpenRuleRequest> {
     let mut open_rule = None;
@@ -727,37 +738,46 @@ fn render_flat_table(
         .stroke(Stroke::new(1.0_f32, p.border))
         .rounding(6.0)
         .show(ui, |ui| {
-            // Sticky table header
-            egui::Frame::none()
-                .fill(p.header_bg)
-                .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        sort_hdr(ui, p, state, ConnSortCol::App, "Application / PID", 140.0);
-                        sort_hdr(ui, p, state, ConnSortCol::Proto, "Proto", 44.0);
-                        sort_hdr(ui, p, state, ConnSortCol::State, "State", 84.0);
-                        sort_hdr(ui, p, state, ConnSortCol::RemoteIp, "Remote IP", 122.0);
-                        sort_hdr(ui, p, state, ConnSortCol::Port, "Port / Svc", 86.0);
-                        sort_hdr(ui, p, state, ConnSortCol::Domain, "Domain / Provider", 176.0);
-                        sort_hdr(ui, p, state, ConnSortCol::Rate, "Rate ↑/↓", 92.0);
-                        sort_hdr(ui, p, state, ConnSortCol::Sent, "Sent", 66.0);
-                        sort_hdr(ui, p, state, ConnSortCol::Recv, "Recv", 66.0);
-                        sort_hdr(ui, p, state, ConnSortCol::Rtt, "RTT", 44.0);
-                        ui.label(
-                            egui::RichText::new("Block / Control")
-                                .font(mono(10.0))
-                                .color(p.text_muted),
-                        );
-                    });
-                });
-
-            let row_h = 26.0;
-            let scroll_h = ui.available_height().max(220.0);
-            egui::ScrollArea::both()
-                .max_height(scroll_h)
+            let inner_w = (max_w - 2.0).max(260.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            let scroll_h = (ui.available_height() - 32.0).max(200.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("conn_flat_h_scroll")
+                .max_width(inner_w)
                 .auto_shrink([false, false])
-                .show_rows(ui, row_h, display_rows.len(), |ui, range| {
+                .show(ui, |ui| {
+                    // Sticky table header (scrolls horizontally in lockstep with rows)
+                    egui::Frame::none()
+                        .fill(p.header_bg)
+                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                sort_hdr(ui, p, state, ConnSortCol::App, "Application / PID", 140.0);
+                                sort_hdr(ui, p, state, ConnSortCol::Proto, "Proto", 44.0);
+                                sort_hdr(ui, p, state, ConnSortCol::State, "State", 84.0);
+                                sort_hdr(ui, p, state, ConnSortCol::RemoteIp, "Remote IP", 122.0);
+                                sort_hdr(ui, p, state, ConnSortCol::Port, "Port / Svc", 86.0);
+                                sort_hdr(ui, p, state, ConnSortCol::Domain, "Domain / Provider", 176.0);
+                                sort_hdr(ui, p, state, ConnSortCol::Rate, "Rate ↑/↓", 92.0);
+                                sort_hdr(ui, p, state, ConnSortCol::Sent, "Sent", 66.0);
+                                sort_hdr(ui, p, state, ConnSortCol::Recv, "Recv", 66.0);
+                                sort_hdr(ui, p, state, ConnSortCol::Rtt, "RTT", 44.0);
+                                ui.label(
+                                    egui::RichText::new("Block / Control")
+                                        .font(mono(10.0))
+                                        .color(p.text_muted),
+                                );
+                            });
+                        });
+
+                    let row_h = 26.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt("conn_flat_v_scroll")
+                        .max_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, display_rows.len(), |ui, range| {
                     for idx in range {
                         let (c, dup_count) = display_rows[idx];
                         let is_sel = state.selected_key.as_deref() == Some(c.key.as_str());
@@ -1209,6 +1229,7 @@ fn render_flat_table(
                                 });
                             });
                     }
+                });
                 });
         });
 
@@ -1951,7 +1972,7 @@ fn render_connection_inspector(
                             c.process_path.as_str()
                         };
                         ui.horizontal_wrapped(|ui| {
-                            if ui.small_button("Block App→IP").clicked() {
+                            if ui.small_button("Block App+IP").clicked() {
                                 let rule = AccessRule::new_app_ip(
                                     hub.next_rule_id(),
                                     apath,

@@ -2629,7 +2629,7 @@ fn render_topology(
                                         .unwrap_or_default();
 
                                     ui.label(
-                                        egui::RichText::new(format!("{app_name}  →  {dest_label}"))
+                                        egui::RichText::new(format!("{app_name}  ->  {dest_label}"))
                                             .strong()
                                             .size(13.0)
                                             .color(if ce.blocked { p.red } else { p.text }),
@@ -2661,7 +2661,7 @@ fn render_topology(
                                         app_exe
                                     };
                                     ui.label(
-                                        egui::RichText::new("Block this App → IP:")
+                                        egui::RichText::new("Block this App -> IP:")
                                             .size(11.5)
                                             .strong(),
                                     );

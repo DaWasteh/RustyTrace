@@ -489,7 +489,7 @@ pub fn render_services(
                                 ui.close_menu();
                             }
                             if let Some(pid) = s.pid.filter(|&v| v > 0) {
-                                if ui.button(format!("Go to Process (PID {pid}) →")).clicked() {
+                                if ui.button(format!("Go to Process (PID {pid}) >")).clicked() {
                                     goto_pid = Some(pid);
                                     ui.close_menu();
                                 }

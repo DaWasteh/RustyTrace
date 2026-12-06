@@ -1476,6 +1476,7 @@ impl eframe::App for RustyTraceApp {
             if exit_mini {
                 self.toggle_mini_mode(ctx);
             }
+            self.step_capture_tour(ctx, snap.tick);
             return;
         }
 
@@ -1775,6 +1776,7 @@ impl eframe::App for RustyTraceApp {
                     if let Some((ok, msg, is_hub)) = active_toast {
                         ui.label(
                             egui::RichText::new(if ok { "● " } else { "▲ " })
+                                .font(mono(10.0))
                                 .color(if ok { p.green } else { p.red }),
                         );
                         ui.label(

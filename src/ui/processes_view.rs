@@ -320,23 +320,29 @@ pub fn render(
     let view_h = ui.available_height().max(260.0);
 
     ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_width(table_w);
-            if state.mode == ProcViewMode::Grouped {
-                render_grouped_processes(ui, p, &filtered, state, view_h);
-            } else {
-                render_flat_or_tree(
-                    ui,
-                    p,
-                    &tree_rows,
-                    snap,
-                    hub,
-                    state,
-                    view_h,
-                    &mut actions,
-                );
-            }
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(table_w, view_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(table_w);
+                ui.set_max_width(table_w);
+                if state.mode == ProcViewMode::Grouped {
+                    render_grouped_processes(ui, p, &filtered, state, view_h);
+                } else {
+                    render_flat_or_tree(
+                        ui,
+                        p,
+                        &tree_rows,
+                        snap,
+                        hub,
+                        state,
+                        table_w,
+                        view_h,
+                        &mut actions,
+                    );
+                }
+            },
+        );
 
         if let Some(proc_) = selected_proc {
             ui.add_space(6.0);
@@ -371,6 +377,7 @@ fn render_flat_or_tree(
     snap: &TelemetrySnapshot,
     hub: &TelemetryHub,
     state: &mut ProcessesViewState,
+    max_w: f32,
     view_h: f32,
     actions: &mut ProcessesViewAction,
 ) {
@@ -380,46 +387,55 @@ fn render_flat_or_tree(
         .stroke(Stroke::new(1.0_f32, p.border))
         .rounding(6.0)
         .show(ui, |ui| {
-            // Header
-            egui::Frame::none()
-                .fill(p.header_bg)
-                .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        psort(ui, p, state, ProcSortCol::Name, "Process", 195.0);
-                        psort(ui, p, state, ProcSortCol::Pid, "PID", 54.0);
-                        psort(ui, p, state, ProcSortCol::Cpu, "CPU %", 68.0);
-                        psort(ui, p, state, ProcSortCol::Memory, "Memory", 82.0);
-                        if state.split_disk_rw {
-                            psort(ui, p, state, ProcSortCol::DiskRead, "Disk R", 66.0);
-                            psort(ui, p, state, ProcSortCol::DiskWrite, "Disk W", 66.0);
-                        } else {
-                            psort(ui, p, state, ProcSortCol::Disk, "Disk R/W", 76.0);
-                        }
-                        psort(ui, p, state, ProcSortCol::NetRate, "Net ↑/↓", 84.0);
-                        psort(ui, p, state, ProcSortCol::NetTotal, "Net Total", 72.0);
-                        psort(ui, p, state, ProcSortCol::Conns, "Conns", 48.0);
-                        if state.show_threads {
-                            psort(ui, p, state, ProcSortCol::Threads, "Thr", 42.0);
-                        }
-                        if state.show_handles {
-                            psort(ui, p, state, ProcSortCol::Handles, "Hnd", 50.0);
-                        }
-                        psort(ui, p, state, ProcSortCol::Uptime, "Uptime", 68.0);
-                        ui.label(
-                            egui::RichText::new("User / State")
-                                .font(mono(10.0))
-                                .color(p.text_muted),
-                        );
-                    });
-                });
-
-            let row_h = 24.0;
-            egui::ScrollArea::both()
-                .max_height((view_h - 32.0).max(180.0))
+            let inner_w = (max_w - 2.0).max(260.0);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            egui::ScrollArea::horizontal()
+                .id_salt("proc_flat_h_scroll")
+                .max_width(inner_w)
                 .auto_shrink([false, false])
-                .show_rows(ui, row_h, rows.len(), |ui, range| {
+                .show(ui, |ui| {
+                    // Header (scrolls horizontally in lockstep with rows)
+                    egui::Frame::none()
+                        .fill(p.header_bg)
+                        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                psort(ui, p, state, ProcSortCol::Name, "Process", 195.0);
+                                psort(ui, p, state, ProcSortCol::Pid, "PID", 54.0);
+                                psort(ui, p, state, ProcSortCol::Cpu, "CPU %", 68.0);
+                                psort(ui, p, state, ProcSortCol::Memory, "Memory", 82.0);
+                                if state.split_disk_rw {
+                                    psort(ui, p, state, ProcSortCol::DiskRead, "Disk R", 66.0);
+                                    psort(ui, p, state, ProcSortCol::DiskWrite, "Disk W", 66.0);
+                                } else {
+                                    psort(ui, p, state, ProcSortCol::Disk, "Disk R/W", 76.0);
+                                }
+                                psort(ui, p, state, ProcSortCol::NetRate, "Net ↑/↓", 84.0);
+                                psort(ui, p, state, ProcSortCol::NetTotal, "Net Total", 72.0);
+                                psort(ui, p, state, ProcSortCol::Conns, "Conns", 48.0);
+                                if state.show_threads {
+                                    psort(ui, p, state, ProcSortCol::Threads, "Thr", 42.0);
+                                }
+                                if state.show_handles {
+                                    psort(ui, p, state, ProcSortCol::Handles, "Hnd", 50.0);
+                                }
+                                psort(ui, p, state, ProcSortCol::Uptime, "Uptime", 68.0);
+                                ui.label(
+                                    egui::RichText::new("User / State")
+                                        .font(mono(10.0))
+                                        .color(p.text_muted),
+                                );
+                            });
+                        });
+
+                    let row_h = 24.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt("proc_flat_v_scroll")
+                        .max_height((view_h - 42.0).max(180.0))
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, rows.len(), |ui, range| {
                     for i in range {
                         let (depth, pr) = rows[i];
                         let is_sel = state.selected == Some(pr.identity);
@@ -756,18 +772,18 @@ fn render_flat_or_tree(
                                 }
                                 ui.separator();
                             }
-                            if ui.button("View in Connections →").clicked() {
+                            if ui.button("View in Connections >").clicked() {
                                 actions.goto_connections_filter = Some(pr.pid.to_string());
                                 ui.close_menu();
                             }
-                            if ui.button("View in Traffic Graph →").clicked() {
+                            if ui.button("View in Traffic Graph >").clicked() {
                                 actions.goto_graph_filter = Some(pr.name.clone());
                                 ui.close_menu();
                             }
                             if let Some(svc) =
                                 snap.services.iter().find(|s| s.pid == Some(pr.pid))
                             {
-                                if ui.button(format!("Go to Service ({}) →", svc.name)).clicked() {
+                                if ui.button(format!("Go to Service ({}) >", svc.name)).clicked() {
                                     actions.goto_service_filter = Some(svc.name.clone());
                                     ui.close_menu();
                                 }
@@ -806,6 +822,7 @@ fn render_flat_or_tree(
                             }
                         });
                     }
+                });
                 });
         });
 }
@@ -1120,14 +1137,14 @@ fn render_inspector(
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .small_button("Connections →")
+                        .small_button("Connections >")
                         .on_hover_text("Filter Connections view by this PID")
                         .clicked()
                     {
                         actions.goto_connections_filter = Some(pr.pid.to_string());
                     }
                     if ui
-                        .small_button("Traffic Graph →")
+                        .small_button("Traffic Graph >")
                         .on_hover_text("Filter Traffic Graph by this application")
                         .clicked()
                     {
@@ -1135,7 +1152,7 @@ fn render_inspector(
                     }
                     if let Some(svc) = snap.services.iter().find(|s| s.pid == Some(pr.pid)) {
                         if ui
-                            .small_button(format!("Service: {} →", svc.name))
+                            .small_button(format!("Service: {} >", svc.name))
                             .on_hover_text("Open owning service in Services view")
                             .clicked()
                         {

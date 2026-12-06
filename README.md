@@ -6,7 +6,7 @@
 
 > Cross-platform network monitor, per-app/per-IP kernel firewall, task manager, and 30 FPS hardware dashboard written in Rust with `egui`.
 
-![Version](https://img.shields.io/badge/version-1.0.9-4da3ff?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.0-4da3ff?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 

@@ -1170,7 +1170,7 @@ fn render_disk_detail(
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             if ui
-                                .small_button("Open Graph →")
+                                .small_button("Open Graph >")
                                 .on_hover_text("Inspect live per-disk oscilloscope")
                                 .clicked()
                             {
