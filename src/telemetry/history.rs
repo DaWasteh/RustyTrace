@@ -378,12 +378,14 @@ impl LogSeriesSnapshot {
                     prev.avg = ((prev.avg as f64 * prev.count as f64
                         + b.avg as f64 * b.count as f64)
                         / tot as f64) as f32;
+                    prev.u = ((prev.u as f64 * prev.count as f64
+                        + u as f64 * b.count as f64)
+                        / tot as f64) as f32;
                     prev.min = prev.min.min(b.min);
                     prev.max = prev.max.max(b.max);
                     prev.count = tot;
                     prev.age_old_secs = prev.age_old_secs.max(age_old);
                     prev.age_new_secs = prev.age_new_secs.min(age_new);
-                    prev.u = u;
                     if prev.count > 1 && (prev.max - prev.avg) > 1e-4 {
                         has_compression = true;
                     }
@@ -406,6 +408,236 @@ impl LogSeriesSnapshot {
         // Anchor the newest point flush to the right edge (`u = 1.0`) when live data exists.
         if let Some(last) = points.last_mut() {
             if last.age_new_secs <= 0.01 {
+                last.u = 1.0;
+            }
+        }
+
+        ProjectedSeries {
+            points,
+            mode,
+            display_span_secs: display_span,
+            recorded_span_secs: recorded,
+            knee_secs: knee,
+            visible_peak,
+            all_time_peak: self.all_time_peak,
+            has_compression,
+            total_samples: self.total_samples,
+        }
+    }
+
+    /// Anti-aliased continuous time-interval overlap projection onto fixed uniform `u` columns.
+    ///
+    /// Unlike hard point-binned rounding (`col = round(u * (cols - 1))`), each bucket's real
+    /// integration interval `[prev.end_ms, b.end_ms]` distributes fractional time-weighted coverage
+    /// across every screen column it overlaps. This eliminates 30 Hz column-boundary strobe jumping
+    /// on spiky signals (e.g. per-core Windows CPU counters quantized to 15.6 ms ticks) while still
+    /// keeping exact `min` / `max` peak preservation with zero spike loss.
+    pub fn project_antialiased(
+        &self,
+        mode: TimeAxisMode,
+        linear_span_secs: f32,
+        min_log_span_secs: f32,
+        knee_secs: f32,
+        max_cols: usize,
+    ) -> ProjectedSeries {
+        let recorded = self.span_secs();
+        let display_span = match mode {
+            TimeAxisMode::Logarithmic => recorded.max(min_log_span_secs.max(1.0)),
+            TimeAxisMode::Linear => linear_span_secs.max(1.0),
+        };
+        let knee = knee_secs.max(0.5);
+        let cols = max_cols.clamp(16, 480);
+
+        if self.buckets.is_empty() {
+            return ProjectedSeries {
+                points: Vec::new(),
+                mode,
+                display_span_secs: display_span,
+                recorded_span_secs: recorded,
+                knee_secs: knee,
+                visible_peak: 0.0,
+                all_time_peak: self.all_time_peak,
+                has_compression: false,
+                total_samples: self.total_samples,
+            };
+        }
+
+        if self.buckets.len() == 1 {
+            let b = self.buckets[0];
+            return ProjectedSeries {
+                points: vec![PlotPoint {
+                    u: 1.0,
+                    min: b.min,
+                    avg: b.avg,
+                    max: b.max,
+                    count: b.count,
+                    age_old_secs: 0.0,
+                    age_new_secs: 0.0,
+                }],
+                mode,
+                display_span_secs: display_span,
+                recorded_span_secs: recorded,
+                knee_secs: knee,
+                visible_peak: b.max,
+                all_time_peak: self.all_time_peak,
+                has_compression: b.count > 1 && (b.max - b.avg) > 1e-4,
+                total_samples: self.total_samples,
+            };
+        }
+
+        #[derive(Clone, Copy)]
+        struct BinAcc {
+            w_sum: f64,
+            avg_sum: f64,
+            min: f32,
+            max: f32,
+            bucket_hits: u32,
+            max_bucket_count: u32,
+            age_old: f32,
+            age_new: f32,
+        }
+        impl Default for BinAcc {
+            fn default() -> Self {
+                Self {
+                    w_sum: 0.0,
+                    avg_sum: 0.0,
+                    min: f32::INFINITY,
+                    max: 0.0,
+                    bucket_hits: 0,
+                    max_bucket_count: 0,
+                    age_old: 0.0,
+                    age_new: f32::INFINITY,
+                }
+            }
+        }
+
+        let map_age = |age: f32| -> f32 {
+            match mode {
+                TimeAxisMode::Logarithmic => log_age_to_u(age, display_span, knee),
+                TimeAxisMode::Linear => (1.0 - age / display_span).clamp(0.0, 1.0),
+            }
+        };
+        let inv_u = |u: f32| -> f32 {
+            match mode {
+                TimeAxisMode::Logarithmic => u_to_log_age(u, display_span, knee),
+                TimeAxisMode::Linear => ((1.0 - u.clamp(0.0, 1.0)) * display_span).clamp(0.0, display_span),
+            }
+        };
+
+        let mut bins = vec![BinAcc::default(); cols];
+        let mut visible_peak = 0.0_f32;
+        let inv_cols = 1.0_f32 / cols as f32;
+        let latest_f = self.latest_ms as f64;
+
+        for (i, &b) in self.buckets.iter().enumerate() {
+            let s_ms = if i == 0 {
+                b.start_ms as f64
+            } else {
+                (self.buckets[i - 1].end_ms as f64).min(b.start_ms as f64)
+            };
+            let e_ms = b.end_ms as f64;
+
+            let raw_age_old = ((latest_f - s_ms) / 1000.0).max(0.0) as f32;
+            let raw_age_new = ((latest_f - e_ms) / 1000.0).max(0.0) as f32;
+            if mode == TimeAxisMode::Linear && raw_age_new > display_span {
+                continue;
+            }
+            if b.max > visible_peak {
+                visible_peak = b.max;
+            }
+
+            let age_old = raw_age_old.min(display_span);
+            let age_new = raw_age_new.min(display_span);
+            let mut u0 = map_age(age_old);
+            let mut u1 = map_age(age_new);
+            if u1 < u0 {
+                std::mem::swap(&mut u0, &mut u1);
+            }
+
+            if (u1 - u0) < 1e-6 {
+                let c = ((u0 * cols as f32).floor() as usize).min(cols - 1);
+                let acc = &mut bins[c];
+                let w = 1e-4_f64;
+                acc.w_sum += w;
+                acc.avg_sum += b.avg as f64 * w;
+                acc.min = acc.min.min(b.min);
+                acc.max = acc.max.max(b.max);
+                acc.bucket_hits = acc.bucket_hits.saturating_add(1);
+                acc.max_bucket_count = acc.max_bucket_count.max(b.count);
+                acc.age_old = acc.age_old.max(age_old);
+                acc.age_new = acc.age_new.min(age_new);
+                continue;
+            }
+
+            let c0 = ((u0 * cols as f32).floor() as usize).min(cols - 1);
+            let c1 = ((u1 * cols as f32).floor() as usize).min(cols - 1);
+            for (c, acc) in bins.iter_mut().enumerate().take(c1 + 1).skip(c0) {
+                let blo = c as f32 * inv_cols;
+                let bhi = (c + 1) as f32 * inv_cols;
+                let ov0 = u0.max(blo);
+                let ov1 = u1.min(bhi);
+                if ov1 <= ov0 {
+                    continue;
+                }
+                let a_hi = inv_u(ov0);
+                let a_lo = inv_u(ov1);
+                let dt_ov = ((a_hi - a_lo).max(1e-6)) as f64;
+                acc.w_sum += dt_ov;
+                acc.avg_sum += b.avg as f64 * dt_ov;
+                acc.min = acc.min.min(b.min);
+                acc.max = acc.max.max(b.max);
+                acc.bucket_hits = acc.bucket_hits.saturating_add(1);
+                acc.max_bucket_count = acc.max_bucket_count.max(b.count);
+                acc.age_old = acc.age_old.max(a_hi);
+                acc.age_new = acc.age_new.min(a_lo);
+            }
+        }
+
+        let mut points = Vec::with_capacity(cols);
+        let mut has_compression = false;
+        for (c, acc) in bins.into_iter().enumerate() {
+            if acc.w_sum <= 0.0 {
+                continue;
+            }
+            let avg = (acc.avg_sum / acc.w_sum) as f32;
+            let avg_clean = if avg.is_finite() {
+                avg.clamp(acc.min.min(acc.max), acc.max)
+            } else {
+                acc.max
+            };
+            let min_clean = if acc.min.is_finite() {
+                acc.min
+            } else {
+                avg_clean
+            };
+            let eff_count = acc.max_bucket_count.max(acc.bucket_hits).max(1);
+            if eff_count > 1 && (acc.max - avg_clean) > 1e-3 {
+                has_compression = true;
+            }
+            let u = ((c as f32 + 0.5) * inv_cols).clamp(0.0, 1.0);
+            points.push(PlotPoint {
+                u,
+                min: min_clean,
+                avg: avg_clean,
+                max: acc.max,
+                count: eff_count,
+                age_old_secs: acc.age_old,
+                age_new_secs: if acc.age_new.is_finite() {
+                    acc.age_new
+                } else {
+                    0.0
+                },
+            });
+        }
+
+        // Anchor oldest/newest points cleanly to the plot edges when full/live.
+        if let Some(first) = points.first_mut() {
+            if recorded >= display_span * 0.99 && first.u <= inv_cols {
+                first.u = 0.0;
+            }
+        }
+        if let Some(last) = points.last_mut() {
+            if last.age_new_secs <= 0.05 {
                 last.u = 1.0;
             }
         }
@@ -701,6 +933,99 @@ mod tests {
             let u = log_age_to_u(age, span, knee);
             let back = u_to_log_age(u, span, knee);
             assert!((back - age).abs() < 0.02, "age={age} u={u} back={back}");
+        }
+    }
+
+    #[test]
+    fn test_project_antialiased_preserves_spike_and_eliminates_30hz_cpu_strobe() {
+        let mut s = LogTimeSeries::tricorder_30hz();
+        let base_ms = 1_700_000_000_000u64;
+        // Simulate 30s @ 30Hz of Windows 15.6ms quantized single-core bursts ({2%, 100%})
+        for f in 0..900u64 {
+            let v = if f % 47 == 0 { 100.0 } else { 2.0 };
+            s.push(base_ms + f * 33, v);
+        }
+
+        let snap0 = s.snapshot();
+        let proj0 = snap0.project_antialiased(TimeAxisMode::Logarithmic, 120.0, 15.0, 6.0, 54);
+        assert!(proj0.has_compression);
+        // Exact 100% peak preserved
+        assert!((proj0.visible_peak - 100.0).abs() < 1e-4);
+        let max_pt = proj0.points.iter().map(|p| p.max).fold(0.0_f32, f32::max);
+        assert!((max_pt - 100.0).abs() < 1e-4);
+        // Strictly monotonic horizontal positions
+        for w in proj0.points.windows(2) {
+            assert!(w[0].u < w[1].u, "non-monotonic u: {} >= {}", w[0].u, w[1].u);
+        }
+        // True average stays close to ~4.1% (NOT pegged near 100% like max_pts)
+        let mean_avg: f32 =
+            proj0.points.iter().map(|p| p.avg).sum::<f32>() / proj0.points.len().max(1) as f32;
+        assert!(mean_avg < 10.0, "expected calm avg near 4%, got {mean_avg}");
+
+        // Over the next 2 seconds (60 frames), historical compressed columns must glide smoothly
+        // without discrete 2% <-> 100% strobe jumps:
+        // At u=0.74 (age ~3.5s, col width ~317ms), a 33ms 98%-delta spike sliding across a border
+        // changes the true time-weighted average by at most ~98% * 33/317 ≈ 10% (vs 98% on max).
+        let mut prev_hist: Vec<(f32, f32)> = proj0
+            .points
+            .iter()
+            .filter(|p| p.u < 0.75)
+            .map(|p| (p.u, p.avg))
+            .collect();
+        let mut max_frame_jump = 0.0_f32;
+        let mut max_deep_jump = 0.0_f32;
+        let mut jump_sum = 0.0_f64;
+        let mut jump_cnt = 0u64;
+        for f in 900..960u64 {
+            let v = if f % 47 == 0 { 100.0 } else { 2.0 };
+            s.push(base_ms + f * 33, v);
+            let p = s
+                .snapshot()
+                .project_antialiased(TimeAxisMode::Logarithmic, 120.0, 15.0, 6.0, 54);
+            let cur_hist: Vec<(f32, f32)> = p
+                .points
+                .iter()
+                .filter(|pt| pt.u < 0.75)
+                .map(|pt| (pt.u, pt.avg))
+                .collect();
+            for (&(u, a), &(_, b)) in prev_hist.iter().zip(cur_hist.iter()) {
+                let d = (b - a).abs();
+                max_frame_jump = max_frame_jump.max(d);
+                if u < 0.50 {
+                    max_deep_jump = max_deep_jump.max(d);
+                }
+                jump_sum += d as f64;
+                jump_cnt += 1;
+            }
+            prev_hist = cur_hist;
+        }
+        let mean_frame_jump = jump_sum / jump_cnt.max(1) as f64;
+        assert!(
+            max_frame_jump < 10.5,
+            "expected smooth compressed avg (<10.5%/frame vs 98% max strobe), got {max_frame_jump}%"
+        );
+        assert!(
+            max_deep_jump < 5.0,
+            "expected calm deep history (<5.0%/frame), got {max_deep_jump}%"
+        );
+        assert!(
+            mean_frame_jump < 0.5,
+            "expected tiny average frame delta (<0.5%), got {mean_frame_jump:.3}%"
+        );
+    }
+
+    #[test]
+    fn test_project_weighted_u_is_strictly_monotonic() {
+        let mut s = LogTimeSeries::tricorder_30hz();
+        let base_ms = 1_700_000_000_000u64;
+        for f in 0..600u64 {
+            s.push(base_ms + f * 33, (f % 100) as f32);
+        }
+        let proj = s
+            .snapshot()
+            .project(TimeAxisMode::Logarithmic, 120.0, 10.0, 5.0, 64);
+        for w in proj.points.windows(2) {
+            assert!(w[0].u <= w[1].u, "non-monotonic u: {} > {}", w[0].u, w[1].u);
         }
     }
 }

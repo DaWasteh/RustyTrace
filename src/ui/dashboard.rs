@@ -589,51 +589,67 @@ pub fn render(
                                 .inner_margin(egui::Margin::symmetric(8.0, 5.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            let lbl: String =
-                                                d.display_label.chars().take(32).collect();
-                                            let title_col = if d.is_blocked_any {
-                                                p.red
-                                            } else if entry.stale {
-                                                p.text_muted
-                                            } else {
-                                                p.text
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(lbl)
-                                                    .font(mono(11.0))
-                                                    .strong()
-                                                    .color(title_col),
-                                            );
-                                            let app_lbl =
-                                                d.apps.first().map(String::as_str).unwrap_or("—");
-                                            let sub_line = if entry.stale {
-                                                format!(
-                                                    "{} · {} · {} ({}) · idle",
-                                                    d.remote_ip,
-                                                    d.provider,
-                                                    app_lbl,
-                                                    format_bytes(entry.bytes)
+                                        let avail = ui.available_width();
+                                        let btn_reserve = 166.0_f32.min(avail * 0.48);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2((avail - btn_reserve).max(80.0), 0.0),
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                ui.set_max_width((avail - btn_reserve).max(80.0));
+                                                let title_col = if d.is_blocked_any {
+                                                    p.red
+                                                } else if entry.stale {
+                                                    p.text_muted
+                                                } else {
+                                                    p.text
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&d.display_label)
+                                                            .font(mono(11.0))
+                                                            .strong()
+                                                            .color(title_col),
+                                                    )
+                                                    .truncate(),
                                                 )
-                                            } else {
-                                                format!(
-                                                    "{} · {} · {} ({})",
-                                                    d.remote_ip,
-                                                    d.provider,
-                                                    app_lbl,
-                                                    format_bytes(entry.bytes)
+                                                .on_hover_text(&d.display_label);
+                                                let app_lbl = d
+                                                    .apps
+                                                    .first()
+                                                    .map(String::as_str)
+                                                    .unwrap_or("—");
+                                                let sub_line = if entry.stale {
+                                                    format!(
+                                                        "{} · {} · {} ({}) · idle",
+                                                        d.remote_ip,
+                                                        d.provider,
+                                                        app_lbl,
+                                                        format_bytes(entry.bytes)
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "{} · {} · {} ({})",
+                                                        d.remote_ip,
+                                                        d.provider,
+                                                        app_lbl,
+                                                        format_bytes(entry.bytes)
+                                                    )
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&sub_line)
+                                                            .font(mono(9.5))
+                                                            .color(if entry.stale {
+                                                                p.text_dim
+                                                            } else {
+                                                                p.text_muted
+                                                            }),
+                                                    )
+                                                    .truncate(),
                                                 )
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(sub_line)
-                                                    .font(mono(9.5))
-                                                    .color(if entry.stale {
-                                                        p.text_dim
-                                                    } else {
-                                                        p.text_muted
-                                                    }),
-                                            );
-                                        });
+                                                .on_hover_text(sub_line);
+                                            },
+                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {

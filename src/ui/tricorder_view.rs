@@ -34,7 +34,9 @@ use crate::tricorder::telemetry::{
 };
 use crate::tricorder::tray::is_system_tray_available;
 use crate::tricorder::updater::{UpdateChecker, UpdateStatus};
-use crate::telemetry::history::{format_age_short, LogTimeSeries};
+use crate::telemetry::history::{
+    format_age_short, format_span_label, log_age_to_u, LogTimeSeries,
+};
 use crate::tricorder::{ROW_BREAK, TRICORDER_VERSION};
 use crate::types::{current_timestamp_ms, GraphStyle, TimeAxisMode, TricorderTimeWindow};
 use crate::ui::app::NavView;
@@ -51,6 +53,10 @@ use eframe::egui::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const HISTORY_LEN_3S: usize = 90; // 30 FPS -> 3.0 s
+/// Minimum horizontal span (seconds) shown in Tricorder logarithmic mode during warm-up.
+const TRICORDER_LOG_MIN_SPAN_SECS: f32 = 15.0;
+/// Knee constant (seconds) separating the spacious live 0..6s detail zone from compressed history.
+const TRICORDER_LOG_KNEE_SECS: f32 = 6.0;
 
 /// Events returned to `RustyTraceApp` after each frame of the Tricorder tab.
 #[derive(Default)]
@@ -87,13 +93,13 @@ impl SparkHistory {
         }
     }
 
-    fn push(&mut self, value_pct: f32) {
+    fn push_at(&mut self, value_pct: f32, now_ms: u64) {
         let v = if value_pct.is_finite() {
             value_pct.clamp(0.0, 100.0)
         } else {
             0.0
         };
-        self.push_with_raw(v, v, current_timestamp_ms());
+        self.push_with_raw(v, v, now_ms);
     }
 
     fn push_with_raw(&mut self, norm_pct: f32, raw_val: f32, now_ms: u64) {
@@ -559,6 +565,8 @@ impl TricorderViewState {
         self.metric_frames += 1;
         self.adlx_active = m.adlx_active;
         self.nvml_active = m.nvml_active;
+        // Single synchronized timestamp per frame so every tile & CPU core stays perfectly aligned.
+        let now_ms = current_timestamp_ms();
 
         if let Some(tile) = self.tiles.get_mut("cpu_total") {
             if let TileKind::Metric {
@@ -568,7 +576,7 @@ impl TricorderViewState {
                 ..
             } = &mut tile.kind
             {
-                hist.push(m.cpu_total_percent);
+                hist.push_at(m.cpu_total_percent, now_ms);
                 *display_text = format!("{}%", hist.latest() as u32);
                 *detail = format!("CPU Gesamt: {:.1}%", m.cpu_total_percent);
             }
@@ -582,7 +590,7 @@ impl TricorderViewState {
                 ..
             } = &mut tile.kind
             {
-                hist.push(m.ram_percent);
+                hist.push_at(m.ram_percent, now_ms);
                 *total_gb = (m.ram_total_gb > 0.0).then_some(m.ram_total_gb);
                 *display_text = format!("{:.1}/{:.1} GB", m.ram_used_gb, m.ram_total_gb);
                 *detail = format!(
@@ -592,7 +600,7 @@ impl TricorderViewState {
             }
         }
         if let Some(tile) = self.tiles.get_mut("cpu_power") {
-            update_power_tile(&mut tile.kind, m.cpu_power_watts);
+            update_power_tile(&mut tile.kind, m.cpu_power_watts, now_ms);
         }
         if let Some(tile) = self.tiles.get_mut("igpu") {
             if let TileKind::Metric {
@@ -602,7 +610,7 @@ impl TricorderViewState {
                 ..
             } = &mut tile.kind
             {
-                hist.push(m.igpu_percent);
+                hist.push_at(m.igpu_percent, now_ms);
                 *display_text = format!("{}%", hist.latest() as u32);
                 *detail = format!("iGPU: {:.1}%", m.igpu_percent);
             }
@@ -617,7 +625,7 @@ impl TricorderViewState {
                     ..
                 } = &mut tile.kind
                 {
-                    hist.push(gm.gpu_total_percent);
+                    hist.push_at(gm.gpu_total_percent, now_ms);
                     *display_text = format!("{}%", hist.latest() as u32);
                     *detail = format!(
                         "{} · GPU: {:.1}% ({})",
@@ -633,8 +641,8 @@ impl TricorderViewState {
                     ..
                 } = &mut tile.kind
                 {
-                    hist_3d.push(gm.gpu_3d_percent);
-                    hist_cmp.push(gm.gpu_compute_percent);
+                    hist_3d.push_at(gm.gpu_3d_percent, now_ms);
+                    hist_cmp.push_at(gm.gpu_compute_percent, now_ms);
                     *source_note = gm.source_note.clone();
                 }
             }
@@ -643,13 +651,13 @@ impl TricorderViewState {
                     hist_c0, hist_c1, ..
                 } = &mut tile.kind
                 {
-                    hist_c0.push(gm.gpu_copy0_percent);
-                    hist_c1.push(gm.gpu_copy1_percent);
+                    hist_c0.push_at(gm.gpu_copy0_percent, now_ms);
+                    hist_c1.push_at(gm.gpu_copy1_percent, now_ms);
                 }
             }
             if let Some(tile) = self.tiles.get_mut(&format!("gpu_{i}_codec")) {
                 if let TileKind::GpuCodec { hist_codec, .. } = &mut tile.kind {
-                    hist_codec.push(gm.gpu_codec_percent);
+                    hist_codec.push_at(gm.gpu_codec_percent, now_ms);
                 }
             }
             if let Some(tile) = self.tiles.get_mut(&format!("gpu_{i}_vram")) {
@@ -666,7 +674,7 @@ impl TricorderViewState {
                     } else {
                         0.0
                     };
-                    hist.push(vp);
+                    hist.push_at(vp, now_ms);
                     *total_gb = (gm.gpu_vram_total_gb > 0.0).then_some(gm.gpu_vram_total_gb);
                     *display_text =
                         format!("{:.1}/{:.0} GB", gm.gpu_vram_used_gb, gm.gpu_vram_total_gb);
@@ -677,7 +685,7 @@ impl TricorderViewState {
                 }
             }
             if let Some(tile) = self.tiles.get_mut(&format!("gpu_{i}_power")) {
-                update_power_tile(&mut tile.kind, gm.gpu_power_watts);
+                update_power_tile(&mut tile.kind, gm.gpu_power_watts, now_ms);
             }
         }
 
@@ -702,7 +710,6 @@ impl TricorderViewState {
                     }
                     *last_read = r;
                     *last_write = w;
-                    let now_ms = current_timestamp_ms();
                     hist_r.push_with_raw((r / *peak_mbps * 100.0).clamp(0.0, 100.0), r, now_ms);
                     hist_w.push_with_raw((w / *peak_mbps * 100.0).clamp(0.0, 100.0), w, now_ms);
                 }
@@ -711,9 +718,22 @@ impl TricorderViewState {
 
         for (&cpu_idx, &val) in &m.cpu_cores {
             if let Some(h) = self.thread_histories.get_mut(&cpu_idx) {
-                h.push(val);
+                h.push_at(val, now_ms);
             }
         }
+    }
+
+    /// Recorded session duration in seconds (used for the compact Log-mode status pill).
+    fn log_session_span_secs(&self) -> f32 {
+        if let Some(tile) = self.tiles.get("cpu_total") {
+            if let TileKind::Metric { hist, .. } = &tile.kind {
+                return hist.log_raw.span_secs();
+            }
+        }
+        self.thread_histories
+            .values()
+            .map(|h| h.log_raw.span_secs())
+            .fold(0.0_f32, f32::max)
     }
 
     /// Save layout atomically while optionally preserving dormant (disconnected GPU/drive) tile IDs.
@@ -1215,6 +1235,40 @@ impl TricorderViewState {
                     if picked_win != prev_win {
                         self.config.time_window = picked_win;
                         let _ = self.config.save_default();
+                    }
+
+                    if self.config.time_window == TricorderTimeWindow::LogAll && !compact && width >= 1120.0 {
+                        let span_s = self.log_session_span_secs();
+                        let span_lbl = format_span_label(span_s.max(1.0));
+                        let pill_bg = blend_over(
+                            with_alpha(tc.title_green, if tc.is_light { 24 } else { 26 }),
+                            tc.btn_bg,
+                        );
+                        let pill_fg = ensure_contrast(tc.title_green, pill_bg, 4.7);
+                        let pill_stroke = with_alpha(pill_fg, if tc.is_light { 115 } else { 95 });
+                        let galley = ui.painter().layout_no_wrap(
+                            format!("LOG · {span_lbl}"),
+                            mono(9.5),
+                            pill_fg,
+                        );
+                        let pill_w = (galley.size().x + 14.0).max(52.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(pill_w, 24.0), Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(rect, Rounding::same(5.0), pill_bg);
+                        p.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, pill_stroke));
+                        let text_pos = Pos2::new(
+                            rect.center().x - galley.size().x * 0.5,
+                            rect.center().y - galley.size().y * 0.5,
+                        );
+                        p.galley(text_pos, galley, pill_fg);
+                        resp.on_hover_text(format!(
+                            "Logarithmische Sitzungsansicht ({span_lbl})\n\
+                             • Linie: zeitgewichteter Durchschnitt (Avg — ruhig & ohne Spalten-Springen)\n\
+                             • Schleier: echte Spitzenwerte (Peak-Erhalt)\n\
+                             • Gestrichelte Linie: Übergang Live-Detail (0–{} s) ↔ gestauchte Historie",
+                            TRICORDER_LOG_KNEE_SECS as u32
+                        ));
                     }
 
                     // 10-style Graph renderer switcher (default: TricorderClassic)
@@ -2933,7 +2987,7 @@ fn build_tile_registry(
     (b.tiles, b.ids, b.default_order)
 }
 
-fn update_power_tile(kind: &mut TileKind, watts: Option<f32>) {
+fn update_power_tile(kind: &mut TileKind, watts: Option<f32>, now_ms: u64) {
     let TileKind::Power {
         baseline_watts,
         peak_watts,
@@ -2956,11 +3010,7 @@ fn update_power_tile(kind: &mut TileKind, watts: Option<f32>) {
         *peak_watts = (*baseline_watts).max(*peak_watts * 0.9995);
     }
     *last_watts = Some(w);
-    hist.push_with_raw(
-        (w / *peak_watts * 100.0).clamp(0.0, 100.0),
-        w,
-        current_timestamp_ms(),
-    );
+    hist.push_with_raw((w / *peak_watts * 100.0).clamp(0.0, 100.0), w, now_ms);
 }
 
 // ── Custom Vector Painters ──────────────────────────────────────────────────
@@ -3005,13 +3055,14 @@ fn paint_tricorder_sparkline(
     let stroke_col = ensure_contrast(color, tc.graph_bg, 3.2);
     let pill_border = ensure_contrast(color, tc.card, 3.2);
 
-    let opts = SeriesOpts {
+    let mut opts = SeriesOpts {
         is_light: tc.is_light,
         crt_glow: tc.crt_glow,
-        stroke_width: if rect.height() < 22.0 { 1.5 } else { 1.85 },
+        stroke_width: if rect.height() < 22.0 { 1.45 } else { 1.85 },
         fill_alpha: if tc.is_light { 74 } else { 64 },
         show_endpoint_dot: rect.height() >= 22.0,
         series_slot: (0, 1),
+        avg_primary: false,
     };
 
     if window == TricorderTimeWindow::Live3s {
@@ -3057,76 +3108,222 @@ fn paint_tricorder_sparkline(
         return;
     }
 
-    // Timestamp-accurate, peak-preserving windows (30s / 120s / 5m) & TMOG Logarithmic full-session!
-    let mode = if window.is_logarithmic() {
+    // Timestamp-accurate, anti-aliased windows (30s / 120s / 5m) & TMOG Logarithmic full-session!
+    // Uses continuous time-interval overlap resampling + `avg_primary` with a delicate peak veil
+    // so 30 Hz quantized Windows CPU ticks glide smoothly instead of strobing bottom-to-top.
+    let is_log = window.is_logarithmic();
+    let mode = if is_log {
         TimeAxisMode::Logarithmic
     } else {
         TimeAxisMode::Linear
     };
+
+    // Reserve a crisp micro time-axis footer on larger tiles (CPU Gesamt, RAM, GPU, Power).
+    let show_axis_footer = rect.height() >= 44.0 && rect.width() >= 120.0;
+    let footer_h = if show_axis_footer { 12.0 } else { 0.0 };
+    let plot_rect = Rect::from_min_max(
+        rect.min,
+        Pos2::new(rect.max.x, (rect.max.y - footer_h).max(rect.min.y + 4.0)),
+    );
+    let footer_bg = if tc.is_light {
+        blend_over(Color32::from_rgba_unmultiplied(15, 28, 52, 10), tc.graph_bg)
+    } else {
+        blend_over(Color32::from_rgba_unmultiplied(0, 0, 0, 58), tc.graph_bg)
+    };
+    let axis_label_col = ensure_contrast(tc.text_dim, footer_bg, 4.5);
+
     let snap = hist.log_raw.snapshot();
-    let cols = (rect.width() * 0.6).round().clamp(16.0, 320.0) as usize;
-    let proj = snap.project(mode, window.total_seconds(), 10.0, 5.0, cols);
+    let cols = (plot_rect.width() * 0.65).round().clamp(24.0, 260.0) as usize;
+    let proj = snap.project_antialiased(
+        mode,
+        window.total_seconds(),
+        TRICORDER_LOG_MIN_SPAN_SECS,
+        TRICORDER_LOG_KNEE_SECS,
+        cols,
+    );
     let max_v = match unit {
         SparkHoverUnit::Percent | SparkHoverUnit::Gb(_) => 100.0_f32,
         SparkHoverUnit::Watts(pk) => pk.max(proj.visible_peak * 1.05).max(1.0),
         SparkHoverUnit::Mbps(pk) => pk.max(proj.visible_peak * 1.05).max(1.0),
     };
 
+    // Subtle visual distinction between compressed historical zone (left) & live 0..6s zone (right).
+    if is_log && proj.recorded_span_secs > TRICORDER_LOG_KNEE_SECS * 0.5 {
+        let knee_u = log_age_to_u(
+            TRICORDER_LOG_KNEE_SECS,
+            proj.display_span_secs,
+            proj.knee_secs,
+        );
+        if knee_u > 0.06 && knee_u < 0.94 {
+            let kx = plot_rect.min.x + knee_u * plot_rect.width();
+            let hist_shade = if tc.is_light {
+                Color32::from_rgba_unmultiplied(15, 32, 64, 11)
+            } else {
+                Color32::from_rgba_unmultiplied(4, 8, 18, 44)
+            };
+            p.rect_filled(
+                Rect::from_min_max(plot_rect.min, Pos2::new(kx, plot_rect.max.y)),
+                Rounding::ZERO,
+                hist_shade,
+            );
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(kx, plot_rect.min.y), plot_rect.max),
+                Rounding::ZERO,
+                with_alpha(stroke_col, if tc.is_light { 7 } else { 8 }),
+            );
+            // Delicate vertical dashed knee hairline
+            let dash_col = with_alpha(stroke_col, if tc.is_light { 76 } else { 64 });
+            let mut dy = plot_rect.min.y + 1.0;
+            while dy < plot_rect.max.y {
+                let y_end = (dy + 2.5).min(plot_rect.max.y);
+                p.line_segment(
+                    [Pos2::new(kx, dy), Pos2::new(kx, y_end)],
+                    Stroke::new(0.8_f32, dash_col),
+                );
+                dy += 5.0;
+            }
+        }
+    }
+
+    if show_axis_footer {
+        let axis_rect = Rect::from_min_max(Pos2::new(rect.min.x, plot_rect.max.y), rect.max);
+        p.rect_filled(axis_rect, Rounding::ZERO, footer_bg);
+        p.line_segment(
+            [
+                Pos2::new(rect.min.x, plot_rect.max.y),
+                Pos2::new(rect.max.x, plot_rect.max.y),
+            ],
+            Stroke::new(0.75_f32, with_alpha(tc.graph_grid, 185)),
+        );
+    }
+
     paint_log_plot_grid(
         &p,
-        rect,
+        plot_rect,
         tc.graph_grid,
-        tc.text_muted,
+        axis_label_col,
         style,
         mode,
         proj.display_span_secs,
         proj.knee_secs,
         false,
-        None,
+        show_axis_footer.then_some(rect.max.y - 1.0),
         None,
         None,
     );
-    paint_projected_series_styled(&p, rect, &proj, max_v, stroke_col, style, opts);
+
+    opts.avg_primary = true;
+    opts.stroke_width = if plot_rect.height() < 20.0 {
+        1.4
+    } else if plot_rect.height() < 34.0 {
+        1.6
+    } else {
+        1.85
+    };
+    opts.fill_alpha = if tc.is_light { 68 } else { 58 };
+    opts.show_endpoint_dot = plot_rect.height() >= 18.0;
+    paint_projected_series_styled(&p, plot_rect, &proj, max_v, stroke_col, style, opts);
+
+    // Subtle top-left Peak badge on spacious tiles so session spike stays visible at a glance.
+    if plot_rect.height() >= 34.0 && plot_rect.width() >= 140.0 && proj.visible_peak > 0.5 {
+        let pk_txt = format!("Pk {}", format_raw_unit(proj.visible_peak, unit));
+        let chip_bg = blend_over(
+            with_alpha(tc.card, if tc.is_light { 215 } else { 188 }),
+            tc.graph_bg,
+        );
+        let chip_fg = ensure_contrast(tc.text_muted, chip_bg, 4.6);
+        let g = p.layout_no_wrap(pk_txt, mono(8.4), chip_fg);
+        let pad = Vec2::new(3.5, 1.0);
+        let cr = Rect::from_min_size(
+            Pos2::new(plot_rect.min.x + 3.0, plot_rect.min.y + 2.5),
+            g.size() + pad * 2.0,
+        );
+        p.rect_filled(cr, Rounding::same(2.5), chip_bg);
+        p.rect_stroke(
+            cr,
+            Rounding::same(2.5),
+            Stroke::new(0.6_f32, with_alpha(stroke_col, 70)),
+        );
+        p.galley(cr.min + pad, g, chip_fg);
+    }
+
+    // Crisp micro frame around the sparkline container
+    p.rect_stroke(
+        rect,
+        Rounding::same(1.5),
+        Stroke::new(
+            0.75_f32,
+            with_alpha(tc.graph_grid, if tc.is_light { 165 } else { 130 }),
+        ),
+    );
 
     if let Some(hp) = hover_pos {
-        if rect.contains(hp) {
-            let mouse_u = ((hp.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        if plot_rect.contains(hp) {
+            let mouse_u = ((hp.x - plot_rect.min.x) / plot_rect.width().max(1.0)).clamp(0.0, 1.0);
             if let Some(pt) = proj.nearest(mouse_u) {
-                let x = rect.min.x + pt.u * rect.width();
-                let norm = (pt.max / max_v.max(0.0001)).clamp(0.0, 1.0);
-                let y = rect.max.y - norm * rect.height();
-                let pos = Pos2::new(x, y);
+                let x = plot_rect.min.x + pt.u * plot_rect.width();
+                let norm_avg = (pt.avg / max_v.max(0.0001)).clamp(0.0, 1.0);
+                let norm_max = (pt.max / max_v.max(0.0001)).clamp(0.0, 1.0);
+                let ya = plot_rect.max.y - norm_avg * plot_rect.height();
+                let ym = plot_rect.max.y - norm_max * plot_rect.height();
+                let pos_avg = Pos2::new(x, ya);
+                let has_peak_gap = pt.is_compressed() && (pt.max - pt.avg) > 0.8;
+
                 p.line_segment(
-                    [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
-                    Stroke::new(1.0_f32, with_alpha(tc.text_muted, 165)),
+                    [Pos2::new(x, plot_rect.min.y), Pos2::new(x, plot_rect.max.y)],
+                    Stroke::new(1.0_f32, with_alpha(tc.text_muted, 145)),
                 );
-                p.circle_filled(pos, 3.0, stroke_col);
-                p.circle_stroke(pos, 4.3, Stroke::new(1.0_f32, tc.text_primary));
-                if rect.height() >= 18.0 && rect.width() >= 70.0 {
-                    let t = format_age_short(pt.age_mid_secs());
-                    let label = if pt.is_compressed() && (pt.max - pt.avg).abs() > 0.2 {
-                        format!(
-                            "Peak {} · Avg {} · {t}",
-                            format_raw_unit(pt.max, unit),
-                            format_raw_unit(pt.avg, unit)
-                        )
-                    } else {
-                        format!("{} · {t}", format_raw_unit(pt.max, unit))
-                    };
-                    let galley = p.layout_no_wrap(label, mono(9.2), tc.text_primary);
-                    let pad = Vec2::new(5.0, 2.0);
-                    let size = galley.size() + pad * 2.0;
-                    let mut tx = pos.x + 7.0;
-                    if tx + size.x > rect.max.x {
-                        tx = pos.x - size.x - 7.0;
-                    }
-                    let ty = (pos.y - size.y * 0.5)
-                        .clamp(rect.min.y, (rect.max.y - size.y).max(rect.min.y));
-                    let r = Rect::from_min_size(Pos2::new(tx.max(rect.min.x), ty), size);
-                    p.rect_filled(r, Rounding::same(3.5), with_alpha(tc.card, 242));
-                    p.rect_stroke(r, Rounding::same(3.5), Stroke::new(1.0_f32, pill_border));
-                    p.galley(r.min + pad, galley, tc.text_primary);
+                if has_peak_gap && (ya - ym) > 2.0 {
+                    p.line_segment(
+                        [Pos2::new(x, ym), Pos2::new(x, ya)],
+                        Stroke::new(1.4_f32, with_alpha(stroke_col, 130)),
+                    );
+                    p.circle_stroke(
+                        Pos2::new(x, ym),
+                        2.3,
+                        Stroke::new(1.1_f32, with_alpha(stroke_col, 220)),
+                    );
                 }
+                p.circle_filled(pos_avg, 2.9, stroke_col);
+                p.circle_stroke(pos_avg, 4.2, Stroke::new(1.0_f32, tc.text_primary));
+
+                // Render tooltip on unclipped foreground tooltip layer so compact CPU core cells
+                // never crop or hide the readout!
+                let t = format_age_short(pt.age_mid_secs());
+                let label = if pt.is_compressed() && (pt.max - pt.avg).abs() > 0.25 {
+                    format!(
+                        "Avg {} · Peak {} · {t}",
+                        format_raw_unit(pt.avg, unit),
+                        format_raw_unit(pt.max, unit)
+                    )
+                } else {
+                    format!("{} · {t}", format_raw_unit(pt.avg, unit))
+                };
+                let tip_painter = painter
+                    .ctx()
+                    .layer_painter(LayerId::new(Order::Tooltip, Id::new("tc_log_hover_tip")));
+                let screen = painter.ctx().screen_rect().shrink(6.0);
+                let galley = tip_painter.layout_no_wrap(label, mono(9.5), tc.text_primary);
+                let pad = Vec2::new(6.0, 2.5);
+                let size = galley.size() + pad * 2.0;
+                let mut tx = pos_avg.x + 9.0;
+                if tx + size.x > screen.max.x {
+                    tx = pos_avg.x - size.x - 9.0;
+                }
+                let mut ty = pos_avg.y - size.y - 6.0;
+                if ty < screen.min.y {
+                    ty = pos_avg.y + 8.0;
+                }
+                let r = Rect::from_min_size(
+                    Pos2::new(
+                        tx.clamp(screen.min.x, (screen.max.x - size.x).max(screen.min.x)),
+                        ty.clamp(screen.min.y, (screen.max.y - size.y).max(screen.min.y)),
+                    ),
+                    size,
+                );
+                tip_painter.rect_filled(r, Rounding::same(4.0), with_alpha(tc.card, 246));
+                tip_painter.rect_stroke(r, Rounding::same(4.0), Stroke::new(1.0_f32, pill_border));
+                tip_painter.galley(r.min + pad, galley, tc.text_primary);
             }
         }
     }
@@ -3251,7 +3448,12 @@ fn paint_tile(
                 None => "k.A.".to_string(),
             };
             let val_g = painter.layout_no_wrap(val_str, mono(val_fs), accent_col);
-            let scale_str = format!("Skala {peak_watts:.0} W");
+            let eff_scale = if window.is_logarithmic() {
+                peak_watts.max(hist.log_raw.all_time_peak() * 1.05).max(1.0)
+            } else {
+                *peak_watts
+            };
+            let scale_str = format!("Skala {eff_scale:.0} W");
             let scale_g = painter.layout_no_wrap(scale_str, mono(9.5), tc.text_dim);
             let show_scale = (hdr_right - hdr_left) > (val_g.size().x + scale_g.size().x + 95.0);
             let reserved_r = val_g.size().x + if show_scale { scale_g.size().x + 12.0 } else { 6.0 };

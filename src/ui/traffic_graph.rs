@@ -757,6 +757,7 @@ pub fn render(
 
     // Toolbar
     p.card_frame_compact().show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut state.sub_tab, GraphSubTab::Topology, "Interactive Map");
             ui.selectable_value(&mut state.sub_tab, GraphSubTab::Timeline, "Bandwidth Charts");
@@ -774,17 +775,18 @@ pub fn render(
 
                 ui.checkbox(&mut state.active_only, "Active");
                 ui.checkbox(&mut state.include_time_wait, "TIME_WAIT");
-                ui.checkbox(&mut state.external_only, "External only");
+                ui.checkbox(&mut state.external_only, "External")
+                    .on_hover_text("Show only external internet destinations");
                 ui.checkbox(&mut state.blocked_only, "Blocked");
                 ui.separator();
 
                 ui.add(
                     egui::TextEdit::singleline(&mut state.search)
-                        .hint_text("Filter app / IP / domain...")
-                        .desired_width(155.0),
+                        .hint_text("Filter app / IP...")
+                        .desired_width(114.0),
                 );
                 if ui
-                    .selectable_label(state.pin_layout, "Pin Order")
+                    .selectable_label(state.pin_layout, "Pin")
                     .on_hover_text("Keep node slot order frozen (new active flows fill open slots)")
                     .clicked()
                 {
@@ -1880,7 +1882,7 @@ fn render_topology(
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "No connections match current graph filter.\nUncheck 'Blocked' or 'External only' to view all flows.",
+                "No connections match current graph filter.\nUncheck 'Blocked' or 'External' to view all flows.",
                 prop(13.0),
                 p.text_muted,
             );

@@ -185,6 +185,10 @@ pub struct SeriesOpts {
     pub show_endpoint_dot: bool,
     /// `(series_index, total_series)` — used for side-by-side dual bars and multi-series opacity.
     pub series_slot: (usize, usize),
+    /// Plot smoothed/exact `avg` as the crisp primary trace and render `max` peaks as a subtle
+    /// translucent upper veil (or peak-hold cap on Bars/LED). Ideal for high-frequency 30 Hz
+    /// compressed/logarithmic sparklines so single-tick bursts don't strobe bottom-to-top.
+    pub avg_primary: bool,
 }
 
 impl Default for SeriesOpts {
@@ -196,6 +200,7 @@ impl Default for SeriesOpts {
             fill_alpha: 68,
             show_endpoint_dot: true,
             series_slot: (0, 1),
+            avg_primary: false,
         }
     }
 }
@@ -327,36 +332,108 @@ fn bin_series_max(data: &[f32], bins: usize) -> Vec<f32> {
     out
 }
 
-/// Subdivide `pts` using a clamped Catmull-Rom cubic spline (zero overshoot outside `[min_y, max_y]`).
+/// Subdivide `pts` using Fritsch-Carlson / Brodlie monotone cubic Hermite interpolation:
+/// strictly linear in `x` (zero horizontal fold-backs on non-uniform log-spaced points)
+/// and shape-preserving in `y` (zero vertical overshoot / ringing between flat baseline & spikes).
 fn catmull_rom_subdivide(pts: &[Pos2], min_y: f32, max_y: f32, steps: usize) -> Vec<Pos2> {
     let n = pts.len();
     if n < 3 || steps <= 1 {
         return pts.to_vec();
     }
+    let mut dx = Vec::with_capacity(n - 1);
+    let mut sec = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let h = (pts[i + 1].x - pts[i].x).max(0.0);
+        dx.push(h);
+        if h > 1e-4 {
+            sec.push((pts[i + 1].y - pts[i].y) / h);
+        } else {
+            sec.push(0.0);
+        }
+    }
+
+    let mut tang = vec![0.0_f32; n];
+    tang[0] = sec[0];
+    tang[n - 1] = sec[n - 2];
+    for k in 1..(n - 1) {
+        let d0 = sec[k - 1];
+        let d1 = sec[k];
+        if d0 * d1 <= 0.0 || dx[k - 1] <= 1e-4 || dx[k] <= 1e-4 {
+            tang[k] = 0.0;
+        } else {
+            // Brodlie weighted harmonic mean preserves monotonicity on non-uniform X grids.
+            let w1 = 2.0 * dx[k] + dx[k - 1];
+            let w2 = dx[k] + 2.0 * dx[k - 1];
+            tang[k] = (w1 + w2) / (w1 / d0 + w2 / d1);
+        }
+    }
+
     let mut out = Vec::with_capacity((n - 1) * steps + 1);
     for i in 0..(n - 1) {
-        let p0 = pts[i.saturating_sub(1)];
         let p1 = pts[i];
         let p2 = pts[i + 1];
-        let p3 = pts[(i + 2).min(n - 1)];
+        let h = dx[i];
+        if h <= 1e-4 {
+            out.push(Pos2::new(p1.x, p1.y.clamp(min_y, max_y)));
+            continue;
+        }
+        let m1 = tang[i] * h;
+        let m2 = tang[i + 1] * h;
         for s in 0..steps {
             let t = s as f32 / steps as f32;
             let t2 = t * t;
             let t3 = t2 * t;
-            let x = 0.5
-                * ((2.0 * p1.x)
-                    + (-p0.x + p2.x) * t
-                    + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
-                    + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
-            let y = 0.5
-                * ((2.0 * p1.y)
-                    + (-p0.y + p2.y) * t
-                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10 = t3 - 2.0 * t2 + t;
+            let h01 = -2.0 * t3 + 3.0 * t2;
+            let h11 = t3 - t2;
+            let x = p1.x + h * t;
+            let y = h00 * p1.y + h10 * m1 + h01 * p2.y + h11 * m2;
             out.push(Pos2::new(x, y.clamp(min_y, max_y)));
         }
     }
-    out.push(pts[n - 1]);
+    let last = pts[n - 1];
+    out.push(Pos2::new(last.x, last.y.clamp(min_y, max_y)));
+    out
+}
+
+/// Apply a gentle 3-tap `[0.25, 0.5, 0.25]` visual smooth to screen-space curve points
+/// (preserving first and last endpoints exactly) so 30 Hz quantized CPU core ticks (`0/50/100%`)
+/// glide smoothly even in the spacious rightmost live zone.
+fn smooth_screen_y(pts: &[Pos2], min_y: f32, max_y: f32) -> Vec<Pos2> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let sy = if i == 0 || i == n - 1 {
+            pts[i].y
+        } else {
+            0.25 * pts[i - 1].y + 0.5 * pts[i].y + 0.25 * pts[i + 1].y
+        };
+        out.push(Pos2::new(pts[i].x, sy.clamp(min_y, max_y)));
+    }
+    out
+}
+
+/// Apply a gentle 3-tap `[0.25, 0.5, 0.25]` smooth to screen-space peak envelope points while
+/// guaranteeing the veil stays strictly at or above `avg_pts` (`y <= avg.y` in screen coords).
+fn smooth_peak_veil(raw_max: &[Pos2], avg_pts: &[Pos2], min_y: f32) -> Vec<Pos2> {
+    let n = raw_max.len().min(avg_pts.len());
+    if n < 3 {
+        return raw_max.to_vec();
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let sy = if i == 0 || i == n - 1 {
+            raw_max[i].y
+        } else {
+            0.25 * raw_max[i - 1].y + 0.5 * raw_max[i].y + 0.25 * raw_max[i + 1].y
+        };
+        let clamped_y = sy.min(avg_pts[i].y).max(min_y);
+        out.push(Pos2::new(raw_max[i].x, clamped_y));
+    }
     out
 }
 
@@ -901,6 +978,7 @@ pub fn paint_sparkline_styled(
             fill_alpha: 44,
             show_endpoint_dot: false,
             series_slot: (0, 1),
+            avg_primary: false,
         },
     );
 }
@@ -1032,6 +1110,7 @@ pub fn oscilloscope_single_styled(
                 fill_alpha: 72,
                 show_endpoint_dot: true,
                 series_slot: (0, 1),
+                avg_primary: false,
             },
         );
 
@@ -1167,6 +1246,7 @@ pub fn oscilloscope_dual_styled(
                 fill_alpha: 64,
                 show_endpoint_dot: false,
                 series_slot: (0, 2),
+                avg_primary: false,
             },
         );
     }
@@ -1185,6 +1265,7 @@ pub fn oscilloscope_dual_styled(
                 fill_alpha: 42,
                 show_endpoint_dot: false,
                 series_slot: (1, 2),
+                avg_primary: false,
             },
         );
     }
@@ -1281,6 +1362,7 @@ pub fn oscilloscope_multi_styled(
                     fill_alpha: 26,
                     show_endpoint_dot: false,
                     series_slot: (i, total.max(2)),
+                    avg_primary: false,
                 },
             );
         }
@@ -1715,6 +1797,7 @@ pub fn draw_flight_timeline_styled(
                 fill_alpha: 38,
                 show_endpoint_dot: false,
                 series_slot: (0, 3),
+                avg_primary: false,
             },
         );
         paint_series_styled(
@@ -1731,6 +1814,7 @@ pub fn draw_flight_timeline_styled(
                 fill_alpha: 0,
                 show_endpoint_dot: false,
                 series_slot: (1, 3),
+                avg_primary: false,
             },
         );
         paint_series_styled(
@@ -1747,6 +1831,7 @@ pub fn draw_flight_timeline_styled(
                 fill_alpha: 60,
                 show_endpoint_dot: false,
                 series_slot: (2, 3),
+                avg_primary: false,
             },
         );
     }
@@ -1918,6 +2003,42 @@ fn paint_envelope_band(
     painter.add(Shape::mesh(mesh));
 }
 
+/// Soft peak veil mesh that gently fades *upward* from `avg_pts` to `veil_pts`,
+/// showing burst spikes gracefully without overpowering the primary `avg` curve.
+fn paint_peak_veil_band(
+    painter: &egui::Painter,
+    veil_pts: &[Pos2],
+    avg_pts: &[Pos2],
+    base_color: Color32,
+) {
+    let n = veil_pts.len().min(avg_pts.len());
+    if n < 2 {
+        return;
+    }
+    let top_col = with_alpha(base_color, (base_color.a() as f32 * 0.45).round() as u8);
+    let mut mesh = egui::epaint::Mesh::default();
+    mesh.vertices.reserve(n * 2);
+    mesh.indices.reserve((n - 1) * 6);
+    for i in 0..n {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: veil_pts[i],
+            uv: egui::epaint::WHITE_UV,
+            color: top_col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: avg_pts[i],
+            uv: egui::epaint::WHITE_UV,
+            color: base_color,
+        });
+    }
+    for i in 0..(n - 1) as u32 {
+        let a = i * 2;
+        mesh.indices
+            .extend_from_slice(&[a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 #[inline]
 fn plot_point_to_pos(plot: Rect, u: f32, val: f32, max_v: f32) -> Pos2 {
     let norm = if val.is_finite() {
@@ -1953,6 +2074,50 @@ fn bin_projected_max(points: &[PlotPoint], bins: usize) -> Vec<Option<f32>> {
                     for k in (pi + 1)..i {
                         let t = (k - pi) as f32 / span;
                         out[k] = Some(pv + (cur_v - pv) * t);
+                    }
+                }
+            }
+            prev_idx = Some(i);
+        }
+    }
+    out
+}
+
+/// Bin `PlotPoint`s into `bins` uniform horizontal slots preserving BOTH weighted `avg` and exact `max`.
+fn bin_projected_avg_max(points: &[PlotPoint], bins: usize) -> Vec<Option<(f32, f32)>> {
+    if points.is_empty() || bins == 0 {
+        return vec![None; bins];
+    }
+    let mut sum = vec![0.0_f64; bins];
+    let mut cnt = vec![0.0_f64; bins];
+    let mut mx = vec![0.0_f32; bins];
+    for pt in points {
+        let b = ((pt.u.clamp(0.0, 1.0) * (bins - 1) as f32).round() as usize).min(bins - 1);
+        let w = pt.count.max(1) as f64;
+        sum[b] += pt.avg as f64 * w;
+        cnt[b] += w;
+        mx[b] = mx[b].max(pt.max);
+    }
+    let mut out: Vec<Option<(f32, f32)>> = (0..bins)
+        .map(|i| {
+            if cnt[i] > 0.0 {
+                let a = (sum[i] / cnt[i]) as f32;
+                Some((a.min(mx[i]), mx[i]))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut prev_idx: Option<usize> = None;
+    for i in 0..bins {
+        if let Some((ca, cm)) = out[i] {
+            if let Some(pi) = prev_idx {
+                if i > pi + 1 {
+                    let (pa, pm) = out[pi].unwrap_or((ca, cm));
+                    let span = (i - pi) as f32;
+                    for (k, slot) in out.iter_mut().enumerate().take(i).skip(pi + 1) {
+                        let t = (k - pi) as f32 / span;
+                        *slot = Some((pa + (ca - pa) * t, pm + (cm - pm) * t));
                     }
                 }
             }
@@ -2031,8 +2196,21 @@ pub fn paint_log_plot_grid(
     }
 
     let min_gap = if large { 54.0 } else { 36.0 };
-    let ticks = pick_time_ticks(mode, display_span_secs, knee_secs, plot.width(), min_gap);
-    for (u, lbl) in &ticks {
+    let mut ticks = pick_time_ticks(mode, display_span_secs, knee_secs, plot.width(), min_gap);
+    ticks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut last_label_right = f32::NEG_INFINITY;
+    let right_anchor_left = x_label_y.and_then(|_| {
+        ticks.last().filter(|(u, _)| *u >= 0.98).map(|(u, lbl)| {
+            let x = plot.min.x + u * plot.width();
+            let w = painter
+                .layout_no_wrap(lbl.clone(), mono(8.5), label_color)
+                .size()
+                .x;
+            x - w
+        })
+    });
+    const LABEL_PAD_PX: f32 = 6.0;
+    for (idx, (u, lbl)) in ticks.iter().enumerate() {
         let x = plot.min.x + u * plot.width();
         if *u > 0.005 && *u < 0.995 && !matches!(style, GraphStyle::HeatmapRibbon | GraphStyle::LedSegments) {
             painter.line_segment(
@@ -2041,20 +2219,27 @@ pub fn paint_log_plot_grid(
             );
         }
         if let Some(ly) = x_label_y {
-            let align = if *u <= 0.02 {
-                Align2::LEFT_BOTTOM
+            let galley = painter.layout_no_wrap(lbl.clone(), mono(8.5), label_color);
+            let gw = galley.size().x;
+            let gh = galley.size().y;
+            let is_right_anchor = idx + 1 == ticks.len() && *u >= 0.98;
+            let lx = if *u <= 0.02 {
+                x
             } else if *u >= 0.98 {
-                Align2::RIGHT_BOTTOM
+                x - gw
             } else {
-                Align2::CENTER_BOTTOM
+                x - gw * 0.5
             };
-            painter.text(
-                Pos2::new(x, ly),
-                align,
-                lbl,
-                mono(8.5),
-                label_color,
-            );
+            let rx = lx + gw;
+            let collides_left = lx < last_label_right + LABEL_PAD_PX;
+            let collides_right = !is_right_anchor
+                && right_anchor_left.is_some_and(|rl| rx + LABEL_PAD_PX > rl);
+            if (is_right_anchor || (!collides_left && !collides_right))
+                && (!is_right_anchor || lx >= last_label_right + 2.0)
+            {
+                painter.galley(Pos2::new(lx, ly - gh), galley, label_color);
+                last_label_right = rx;
+            }
         }
     }
 }
@@ -2079,7 +2264,12 @@ pub fn paint_projected_series_styled(
     let cp = painter.with_clip_rect(plot);
 
     if proj.points.len() == 1 {
-        let pt = plot_point_to_pos(plot, proj.points[0].u, proj.points[0].max, max_v);
+        let v = if opts.avg_primary {
+            proj.points[0].avg
+        } else {
+            proj.points[0].max
+        };
+        let pt = plot_point_to_pos(plot, proj.points[0].u, v, max_v);
         cp.circle_filled(pt, 2.6, color);
         return;
     }
@@ -2089,8 +2279,19 @@ pub fn paint_projected_series_styled(
         .iter()
         .map(|p| plot_point_to_pos(plot, p.u, p.max, max_v))
         .collect();
-    let show_envelope = proj.has_compression && plot.height() >= 22.0;
-    let avg_pts: Vec<Pos2> = if show_envelope {
+    let show_envelope = if opts.avg_primary {
+        proj.has_compression && plot.height() >= 10.0
+    } else {
+        proj.has_compression && plot.height() >= 22.0
+    };
+    let avg_pts: Vec<Pos2> = if opts.avg_primary {
+        let raw_avg: Vec<Pos2> = proj
+            .points
+            .iter()
+            .map(|p| plot_point_to_pos(plot, p.u, p.avg, max_v))
+            .collect();
+        smooth_screen_y(&raw_avg, plot.min.y, plot.max.y)
+    } else if show_envelope {
         proj.points
             .iter()
             .map(|p| plot_point_to_pos(plot, p.u, p.avg, max_v))
@@ -2098,122 +2299,294 @@ pub fn paint_projected_series_styled(
     } else {
         Vec::new()
     };
+    let veil_pts: Vec<Pos2> = if opts.avg_primary && show_envelope {
+        smooth_peak_veil(&max_pts, &avg_pts, plot.min.y)
+    } else {
+        Vec::new()
+    };
+    let show_peak_hairline = opts.avg_primary && show_envelope && plot.height() >= 28.0;
+    let peak_hair_col = with_alpha(color, if opts.is_light { 92 } else { 78 });
+    let veil_alpha = if is_multi {
+        22
+    } else if opts.is_light {
+        42
+    } else {
+        36
+    };
 
     match style {
         GraphStyle::TmogOscilloscope => {
-            if show_envelope {
+            if opts.avg_primary {
                 if opts.fill_alpha > 0 {
-                    paint_area_under_curve(&cp, &avg_pts, plot.max.y, with_alpha(color, opts.fill_alpha));
+                    paint_area_under_curve(
+                        &cp,
+                        &avg_pts,
+                        plot.max.y,
+                        with_alpha(color, opts.fill_alpha),
+                    );
                 }
-                let env_alpha = if is_multi { 46 } else if opts.is_light { 92 } else { 78 };
-                paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, env_alpha));
-                cp.add(Shape::line(avg_pts, Stroke::new((opts.stroke_width * 0.6).max(0.9), with_alpha(color, 140))));
-            } else if opts.fill_alpha > 0 {
-                paint_area_under_curve(&cp, &max_pts, plot.max.y, with_alpha(color, opts.fill_alpha));
-            }
-            if opts.crt_glow {
-                cp.add(Shape::line(
-                    max_pts.clone(),
-                    Stroke::new(opts.stroke_width + 2.4, with_alpha(color, 58)),
-                ));
-            }
-            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width, color)));
-            if opts.show_endpoint_dot && plot.height() >= 18.0 {
-                if let Some(&last) = max_pts.last() {
-                    cp.circle_filled(last, 2.7, color);
+                if show_envelope {
+                    paint_peak_veil_band(&cp, &veil_pts, &avg_pts, with_alpha(color, veil_alpha));
+                    if show_peak_hairline {
+                        cp.add(Shape::line(veil_pts, Stroke::new(0.75_f32, peak_hair_col)));
+                    }
+                }
+                if opts.crt_glow {
+                    cp.add(Shape::line(
+                        avg_pts.clone(),
+                        Stroke::new(opts.stroke_width + 2.4, with_alpha(color, 58)),
+                    ));
+                }
+                cp.add(Shape::line(avg_pts.clone(), Stroke::new(opts.stroke_width, color)));
+                if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                    if let Some(&last) = avg_pts.last() {
+                        cp.circle_filled(last, 4.2, with_alpha(color, 52));
+                        cp.circle_filled(last, 2.3, color);
+                    }
+                }
+            } else {
+                if show_envelope {
+                    if opts.fill_alpha > 0 {
+                        paint_area_under_curve(&cp, &avg_pts, plot.max.y, with_alpha(color, opts.fill_alpha));
+                    }
+                    let env_alpha = if is_multi { 46 } else if opts.is_light { 92 } else { 78 };
+                    paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, env_alpha));
+                    cp.add(Shape::line(avg_pts, Stroke::new((opts.stroke_width * 0.6).max(0.9), with_alpha(color, 140))));
+                } else if opts.fill_alpha > 0 {
+                    paint_area_under_curve(&cp, &max_pts, plot.max.y, with_alpha(color, opts.fill_alpha));
+                }
+                if opts.crt_glow {
+                    cp.add(Shape::line(
+                        max_pts.clone(),
+                        Stroke::new(opts.stroke_width + 2.4, with_alpha(color, 58)),
+                    ));
+                }
+                cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width, color)));
+                if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                    if let Some(&last) = max_pts.last() {
+                        cp.circle_filled(last, 2.7, color);
+                    }
                 }
             }
         }
         GraphStyle::TricorderClassic => {
-            let alpha = if is_multi {
-                (opts.fill_alpha / 2).clamp(18, 36)
-            } else if opts.is_light {
-                46
-            } else {
-                36
-            };
-            if show_envelope {
-                paint_flat_area_under_curve(&cp, &avg_pts, plot.max.y, with_alpha(color, alpha));
-                paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, (alpha + 32).min(120)));
-            } else {
-                paint_flat_area_under_curve(&cp, &max_pts, plot.max.y, with_alpha(color, alpha));
-            }
-            if opts.crt_glow {
+            if opts.avg_primary {
+                // Polished Tricorder Log look: smooth vertical gradient under true avg,
+                // delicate upward-fading peak veil for burst awareness, crisp bright avg stroke.
+                let fill_a = if is_multi {
+                    (opts.fill_alpha / 2).clamp(20, 38)
+                } else if opts.is_light {
+                    62
+                } else {
+                    54
+                };
+                paint_area_under_curve(&cp, &avg_pts, plot.max.y, with_alpha(color, fill_a));
+                if show_envelope {
+                    paint_peak_veil_band(&cp, &veil_pts, &avg_pts, with_alpha(color, veil_alpha));
+                    if show_peak_hairline {
+                        cp.add(Shape::line(veil_pts, Stroke::new(0.75_f32, peak_hair_col)));
+                    }
+                }
+                if opts.crt_glow {
+                    cp.add(Shape::line(
+                        avg_pts.clone(),
+                        Stroke::new(opts.stroke_width + 2.0, with_alpha(color, 54)),
+                    ));
+                }
                 cp.add(Shape::line(
-                    max_pts.clone(),
-                    Stroke::new(opts.stroke_width + 1.8, with_alpha(color, 52)),
+                    avg_pts.clone(),
+                    Stroke::new(opts.stroke_width.max(1.55), color),
                 ));
+                if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                    if let Some(&last) = avg_pts.last() {
+                        cp.circle_filled(last, 4.0, with_alpha(color, 50));
+                        cp.circle_filled(last, 2.2, color);
+                    }
+                }
+            } else {
+                let alpha = if is_multi {
+                    (opts.fill_alpha / 2).clamp(18, 36)
+                } else if opts.is_light {
+                    46
+                } else {
+                    36
+                };
+                if show_envelope {
+                    paint_flat_area_under_curve(&cp, &avg_pts, plot.max.y, with_alpha(color, alpha));
+                    paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, (alpha + 32).min(120)));
+                } else {
+                    paint_flat_area_under_curve(&cp, &max_pts, plot.max.y, with_alpha(color, alpha));
+                }
+                if opts.crt_glow {
+                    cp.add(Shape::line(
+                        max_pts.clone(),
+                        Stroke::new(opts.stroke_width + 1.8, with_alpha(color, 52)),
+                    ));
+                }
+                cp.add(Shape::line(max_pts, Stroke::new(opts.stroke_width.max(1.6), color)));
             }
-            cp.add(Shape::line(max_pts, Stroke::new(opts.stroke_width.max(1.6), color)));
         }
         GraphStyle::SmoothSpline => {
             let steps = if max_pts.len() > 140 { 2 } else { 4 };
-            let sm_max = catmull_rom_subdivide(&max_pts, plot.min.y, plot.max.y, steps);
-            if show_envelope {
+            if opts.avg_primary {
                 let sm_avg = catmull_rom_subdivide(&avg_pts, plot.min.y, plot.max.y, steps);
                 if opts.fill_alpha > 0 {
-                    paint_area_under_curve(&cp, &sm_avg, plot.max.y, with_alpha(color, opts.fill_alpha));
+                    paint_area_under_curve(
+                        &cp,
+                        &sm_avg,
+                        plot.max.y,
+                        with_alpha(color, opts.fill_alpha),
+                    );
                 }
-                paint_envelope_band(&cp, &sm_max, &sm_avg, with_alpha(color, if is_multi { 44 } else { 76 }));
-            } else if opts.fill_alpha > 0 {
-                paint_area_under_curve(&cp, &sm_max, plot.max.y, with_alpha(color, opts.fill_alpha));
-            }
-            if opts.crt_glow {
-                cp.add(Shape::line(
-                    sm_max.clone(),
-                    Stroke::new(opts.stroke_width + 2.2, with_alpha(color, 52)),
-                ));
-            }
-            cp.add(Shape::line(sm_max.clone(), Stroke::new(opts.stroke_width, color)));
-            if opts.show_endpoint_dot && plot.height() >= 18.0 {
-                if let Some(&last) = sm_max.last() {
-                    cp.circle_filled(last, 2.8, color);
+                if show_envelope {
+                    let sm_veil = catmull_rom_subdivide(&veil_pts, plot.min.y, plot.max.y, steps);
+                    paint_peak_veil_band(&cp, &sm_veil, &sm_avg, with_alpha(color, veil_alpha));
+                    if show_peak_hairline {
+                        cp.add(Shape::line(sm_veil, Stroke::new(0.75_f32, peak_hair_col)));
+                    }
+                }
+                if opts.crt_glow {
+                    cp.add(Shape::line(
+                        sm_avg.clone(),
+                        Stroke::new(opts.stroke_width + 2.2, with_alpha(color, 52)),
+                    ));
+                }
+                cp.add(Shape::line(sm_avg.clone(), Stroke::new(opts.stroke_width, color)));
+                if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                    if let Some(&last) = sm_avg.last() {
+                        cp.circle_filled(last, 4.2, with_alpha(color, 52));
+                        cp.circle_filled(last, 2.3, color);
+                    }
+                }
+            } else {
+                let sm_max = catmull_rom_subdivide(&max_pts, plot.min.y, plot.max.y, steps);
+                if show_envelope {
+                    let sm_avg = catmull_rom_subdivide(&avg_pts, plot.min.y, plot.max.y, steps);
+                    if opts.fill_alpha > 0 {
+                        paint_area_under_curve(&cp, &sm_avg, plot.max.y, with_alpha(color, opts.fill_alpha));
+                    }
+                    paint_envelope_band(&cp, &sm_max, &sm_avg, with_alpha(color, if is_multi { 44 } else { 76 }));
+                } else if opts.fill_alpha > 0 {
+                    paint_area_under_curve(&cp, &sm_max, plot.max.y, with_alpha(color, opts.fill_alpha));
+                }
+                if opts.crt_glow {
+                    cp.add(Shape::line(
+                        sm_max.clone(),
+                        Stroke::new(opts.stroke_width + 2.2, with_alpha(color, 52)),
+                    ));
+                }
+                cp.add(Shape::line(sm_max.clone(), Stroke::new(opts.stroke_width, color)));
+                if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                    if let Some(&last) = sm_max.last() {
+                        cp.circle_filled(last, 2.8, color);
+                    }
                 }
             }
         }
         GraphStyle::Stepped => {
-            let st_max = build_stepped_pts(&max_pts);
-            if show_envelope {
+            if opts.avg_primary {
                 let st_avg = build_stepped_pts(&avg_pts);
                 if opts.fill_alpha > 0 {
-                    paint_area_under_curve(&cp, &st_avg, plot.max.y, with_alpha(color, (opts.fill_alpha as f32 * 0.85) as u8));
+                    paint_area_under_curve(
+                        &cp,
+                        &st_avg,
+                        plot.max.y,
+                        with_alpha(color, (opts.fill_alpha as f32 * 0.85) as u8),
+                    );
                 }
-                paint_envelope_band(&cp, &st_max, &st_avg, with_alpha(color, if is_multi { 42 } else { 72 }));
-            } else if opts.fill_alpha > 0 {
-                paint_area_under_curve(&cp, &st_max, plot.max.y, with_alpha(color, (opts.fill_alpha as f32 * 0.85) as u8));
+                if show_envelope {
+                    let st_veil = build_stepped_pts(&veil_pts);
+                    paint_peak_veil_band(&cp, &st_veil, &st_avg, with_alpha(color, veil_alpha));
+                    if show_peak_hairline {
+                        cp.add(Shape::line(st_veil, Stroke::new(0.7_f32, peak_hair_col)));
+                    }
+                }
+                cp.add(Shape::line(st_avg, Stroke::new(opts.stroke_width, color)));
+            } else {
+                let st_max = build_stepped_pts(&max_pts);
+                if show_envelope {
+                    let st_avg = build_stepped_pts(&avg_pts);
+                    if opts.fill_alpha > 0 {
+                        paint_area_under_curve(&cp, &st_avg, plot.max.y, with_alpha(color, (opts.fill_alpha as f32 * 0.85) as u8));
+                    }
+                    paint_envelope_band(&cp, &st_max, &st_avg, with_alpha(color, if is_multi { 42 } else { 72 }));
+                } else if opts.fill_alpha > 0 {
+                    paint_area_under_curve(&cp, &st_max, plot.max.y, with_alpha(color, (opts.fill_alpha as f32 * 0.85) as u8));
+                }
+                cp.add(Shape::line(st_max, Stroke::new(opts.stroke_width, color)));
             }
-            cp.add(Shape::line(st_max, Stroke::new(opts.stroke_width, color)));
         }
         GraphStyle::LineOnly => {
-            if show_envelope {
-                paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, 34));
-                cp.add(Shape::line(avg_pts, Stroke::new(1.0_f32, with_alpha(color, 130))));
-            }
-            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width.max(1.7), color)));
-            if opts.show_endpoint_dot && plot.height() >= 18.0 {
-                if let Some(&last) = max_pts.last() {
-                    cp.circle_filled(last, 2.6, color);
+            if opts.avg_primary {
+                if show_envelope {
+                    paint_peak_veil_band(
+                        &cp,
+                        &veil_pts,
+                        &avg_pts,
+                        with_alpha(color, (veil_alpha as f32 * 0.7) as u8),
+                    );
+                    if show_peak_hairline {
+                        cp.add(Shape::line(veil_pts, Stroke::new(0.7_f32, peak_hair_col)));
+                    }
+                }
+                cp.add(Shape::line(
+                    avg_pts.clone(),
+                    Stroke::new(opts.stroke_width.max(1.6), color),
+                ));
+                if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                    if let Some(&last) = avg_pts.last() {
+                        cp.circle_filled(last, 2.4, color);
+                    }
+                }
+            } else {
+                if show_envelope {
+                    paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, 34));
+                    cp.add(Shape::line(avg_pts, Stroke::new(1.0_f32, with_alpha(color, 130))));
+                }
+                cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width.max(1.7), color)));
+                if opts.show_endpoint_dot && plot.height() >= 18.0 {
+                    if let Some(&last) = max_pts.last() {
+                        cp.circle_filled(last, 2.6, color);
+                    }
                 }
             }
         }
         GraphStyle::NeonGlow => {
-            if show_envelope {
-                paint_area_under_curve(&cp, &avg_pts, plot.max.y, with_alpha(color, (opts.fill_alpha / 2).max(16)));
-                paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, 68));
-            } else if opts.fill_alpha > 0 {
-                paint_area_under_curve(&cp, &max_pts, plot.max.y, with_alpha(color, (opts.fill_alpha / 2).max(18)));
-            }
-            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width + 6.5, with_alpha(color, 22))));
-            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width + 3.2, with_alpha(color, 68))));
-            cp.add(Shape::line(max_pts.clone(), Stroke::new(opts.stroke_width + 0.5, color)));
             let core = if opts.is_light {
                 lerp_color(color, Color32::from_rgb(16, 22, 34), 0.25)
             } else {
                 lerp_color(color, Color32::WHITE, 0.72)
             };
-            cp.add(Shape::line(max_pts.clone(), Stroke::new((opts.stroke_width * 0.48).max(0.8), core)));
+            let main_pts = if opts.avg_primary { &avg_pts } else { &max_pts };
+            if show_envelope {
+                paint_area_under_curve(
+                    &cp,
+                    &avg_pts,
+                    plot.max.y,
+                    with_alpha(color, (opts.fill_alpha / 2).max(16)),
+                );
+                if opts.avg_primary {
+                    paint_peak_veil_band(&cp, &veil_pts, &avg_pts, with_alpha(color, veil_alpha));
+                    if show_peak_hairline {
+                        cp.add(Shape::line(veil_pts, Stroke::new(0.75_f32, peak_hair_col)));
+                    }
+                } else {
+                    paint_envelope_band(&cp, &max_pts, &avg_pts, with_alpha(color, 68));
+                }
+            } else if opts.fill_alpha > 0 {
+                paint_area_under_curve(
+                    &cp,
+                    main_pts,
+                    plot.max.y,
+                    with_alpha(color, (opts.fill_alpha / 2).max(18)),
+                );
+            }
+            cp.add(Shape::line(main_pts.clone(), Stroke::new(opts.stroke_width + 6.5, with_alpha(color, 22))));
+            cp.add(Shape::line(main_pts.clone(), Stroke::new(opts.stroke_width + 3.2, with_alpha(color, 68))));
+            cp.add(Shape::line(main_pts.clone(), Stroke::new(opts.stroke_width + 0.5, color)));
+            cp.add(Shape::line(main_pts.clone(), Stroke::new((opts.stroke_width * 0.48).max(0.8), core)));
             if opts.show_endpoint_dot && plot.height() >= 18.0 {
-                if let Some(&last) = max_pts.last() {
+                if let Some(&last) = main_pts.last() {
                     cp.circle_filled(last, 5.2, with_alpha(color, 64));
                     cp.circle_filled(last, 2.7, core);
                 }
@@ -2222,80 +2595,174 @@ pub fn paint_projected_series_styled(
         GraphStyle::Bars => {
             let min_bar = if is_multi && slot_total == 2 { 6.0 } else { 4.2 };
             let bins = (plot.width() / min_bar).floor().clamp(6.0, 180.0) as usize;
-            let vals = bin_projected_max(&proj.points, bins);
             let slot_w = plot.width() / bins as f32;
             let gap = if slot_w >= 6.0 { 1.2 } else { 0.6 };
-            for (i, opt_v) in vals.into_iter().enumerate() {
-                let Some(v) = opt_v else { continue };
-                let norm = (v / max_v).clamp(0.0, 1.0);
-                let bh = norm * plot.height();
-                if bh < 0.6 {
-                    continue;
+            let body_a = if is_multi && slot_total > 2 {
+                115
+            } else if opts.is_light {
+                190
+            } else {
+                165
+            };
+            if opts.avg_primary {
+                let vals = bin_projected_avg_max(&proj.points, bins);
+                for (i, opt_v) in vals.into_iter().enumerate() {
+                    let Some((va, vm)) = opt_v else { continue };
+                    let na = (va / max_v).clamp(0.0, 1.0);
+                    let nm = (vm / max_v).clamp(0.0, 1.0);
+                    let bha = na * plot.height();
+                    let bhm = nm * plot.height();
+                    let (x0, x1) = if slot_total == 2 {
+                        let sub_w = ((slot_w - gap) * 0.5).max(1.2);
+                        let base = plot.min.x + i as f32 * slot_w + slot_idx as f32 * sub_w;
+                        (base, (base + sub_w - 0.3).max(base + 0.8))
+                    } else {
+                        let base = plot.min.x + i as f32 * slot_w;
+                        (base, (base + slot_w - gap).max(base + 1.0))
+                    };
+                    if bhm > bha + 1.8 && proj.has_compression {
+                        let ghost = Rect::from_min_max(
+                            Pos2::new(x0, plot.max.y - bhm),
+                            Pos2::new(x1, plot.max.y - bha),
+                        );
+                        cp.rect_filled(ghost, Rounding::ZERO, with_alpha(color, 26));
+                        cp.rect_filled(
+                            Rect::from_min_max(
+                                ghost.min,
+                                Pos2::new(ghost.max.x, (ghost.min.y + 1.2).min(ghost.max.y)),
+                            ),
+                            Rounding::ZERO,
+                            with_alpha(color, if opts.is_light { 125 } else { 115 }),
+                        );
+                    }
+                    if bha >= 0.6 {
+                        let bar_r = Rect::from_min_max(
+                            Pos2::new(x0, plot.max.y - bha),
+                            Pos2::new(x1, plot.max.y),
+                        );
+                        cp.rect_filled(bar_r, Rounding::ZERO, with_alpha(color, body_a));
+                        let cap_h = 1.6_f32.min(bha);
+                        cp.rect_filled(
+                            Rect::from_min_max(bar_r.min, Pos2::new(bar_r.max.x, bar_r.min.y + cap_h)),
+                            Rounding::ZERO,
+                            color,
+                        );
+                    }
                 }
-                let (x0, x1) = if slot_total == 2 {
-                    let sub_w = ((slot_w - gap) * 0.5).max(1.2);
-                    let base = plot.min.x + i as f32 * slot_w + slot_idx as f32 * sub_w;
-                    (base, (base + sub_w - 0.3).max(base + 0.8))
-                } else {
-                    let base = plot.min.x + i as f32 * slot_w;
-                    (base, (base + slot_w - gap).max(base + 1.0))
-                };
-                let bar_r = Rect::from_min_max(Pos2::new(x0, plot.max.y - bh), Pos2::new(x1, plot.max.y));
-                let body_a = if is_multi && slot_total > 2 { 115 } else if opts.is_light { 190 } else { 165 };
-                cp.rect_filled(bar_r, Rounding::ZERO, with_alpha(color, body_a));
-                let cap_h = 1.8_f32.min(bh);
-                cp.rect_filled(
-                    Rect::from_min_max(bar_r.min, Pos2::new(bar_r.max.x, bar_r.min.y + cap_h)),
-                    Rounding::ZERO,
-                    color,
-                );
+            } else {
+                let vals = bin_projected_max(&proj.points, bins);
+                for (i, opt_v) in vals.into_iter().enumerate() {
+                    let Some(v) = opt_v else { continue };
+                    let norm = (v / max_v).clamp(0.0, 1.0);
+                    let bh = norm * plot.height();
+                    if bh < 0.6 {
+                        continue;
+                    }
+                    let (x0, x1) = if slot_total == 2 {
+                        let sub_w = ((slot_w - gap) * 0.5).max(1.2);
+                        let base = plot.min.x + i as f32 * slot_w + slot_idx as f32 * sub_w;
+                        (base, (base + sub_w - 0.3).max(base + 0.8))
+                    } else {
+                        let base = plot.min.x + i as f32 * slot_w;
+                        (base, (base + slot_w - gap).max(base + 1.0))
+                    };
+                    let bar_r = Rect::from_min_max(Pos2::new(x0, plot.max.y - bh), Pos2::new(x1, plot.max.y));
+                    cp.rect_filled(bar_r, Rounding::ZERO, with_alpha(color, body_a));
+                    let cap_h = 1.8_f32.min(bh);
+                    cp.rect_filled(
+                        Rect::from_min_max(bar_r.min, Pos2::new(bar_r.max.x, bar_r.min.y + cap_h)),
+                        Rounding::ZERO,
+                        color,
+                    );
+                }
             }
         }
         GraphStyle::LedSegments => {
             let min_col = if plot.width() > 260.0 { 7.5 } else { 5.2 };
             let bins = (plot.width() / min_col).floor().clamp(4.0, 120.0) as usize;
-            let vals = bin_projected_max(&proj.points, bins);
             let col_w = plot.width() / bins as f32;
             let seg_pitch = if plot.height() >= 90.0 { 6.0 } else if plot.height() >= 36.0 { 4.2 } else { 3.0 };
             let rows = (plot.height() / seg_pitch).floor().clamp(3.0, 32.0) as usize;
             let seg_h = (plot.height() / rows as f32 - 1.2).max(1.2);
             let amber = if opts.is_light { Color32::from_rgb(168, 96, 0) } else { Color32::from_rgb(255, 195, 45) };
             let red = if opts.is_light { Color32::from_rgb(186, 28, 44) } else { Color32::from_rgb(255, 68, 88) };
-            for (i, opt_v) in vals.into_iter().enumerate() {
-                let Some(v) = opt_v else { continue };
-                let norm = (v / max_v).clamp(0.0, 1.0);
-                let lit = (norm * rows as f32).round() as usize;
-                let (x0, x1) = if slot_total == 2 {
-                    let sub_w = ((col_w - 1.2) * 0.5).max(1.5);
-                    let base = plot.min.x + i as f32 * col_w + slot_idx as f32 * sub_w;
-                    (base, base + sub_w - 0.5)
+            let row_color = |r: usize| -> Color32 {
+                let rf = (r + 1) as f32 / rows as f32;
+                if is_multi {
+                    with_alpha(color, if slot_total > 2 { 150 } else { 225 })
+                } else if rf >= 0.85 {
+                    red
+                } else if rf >= 0.65 {
+                    amber
                 } else {
-                    let base = plot.min.x + i as f32 * col_w;
-                    (base, (base + col_w - 1.5).max(base + 1.5))
-                };
-                for r in 0..lit {
-                    let y1 = plot.max.y - (r as f32) * (plot.height() / rows as f32);
-                    let y0 = (y1 - seg_h).max(plot.min.y);
-                    let rf = (r + 1) as f32 / rows as f32;
-                    let sc = if is_multi {
-                        with_alpha(color, if slot_total > 2 { 150 } else { 225 })
-                    } else if rf >= 0.85 {
-                        red
-                    } else if rf >= 0.65 {
-                        amber
+                    color
+                }
+            };
+            if opts.avg_primary {
+                let vals = bin_projected_avg_max(&proj.points, bins);
+                for (i, opt_v) in vals.into_iter().enumerate() {
+                    let Some((va, vm)) = opt_v else { continue };
+                    let lit = ((va / max_v).clamp(0.0, 1.0) * rows as f32).round() as usize;
+                    let pk_row = ((vm / max_v).clamp(0.0, 1.0) * rows as f32).round() as usize;
+                    let (x0, x1) = if slot_total == 2 {
+                        let sub_w = ((col_w - 1.2) * 0.5).max(1.5);
+                        let base = plot.min.x + i as f32 * col_w + slot_idx as f32 * sub_w;
+                        (base, base + sub_w - 0.5)
                     } else {
-                        color
+                        let base = plot.min.x + i as f32 * col_w;
+                        (base, (base + col_w - 1.5).max(base + 1.5))
                     };
-                    cp.rect_filled(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)), Rounding::same(0.8), sc);
+                    for r in 0..lit {
+                        let y1 = plot.max.y - (r as f32) * (plot.height() / rows as f32);
+                        let y0 = (y1 - seg_h).max(plot.min.y);
+                        cp.rect_filled(
+                            Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                            Rounding::same(0.8),
+                            row_color(r),
+                        );
+                    }
+                    // Studio-style faint peak-hold LED segment when transient spike exceeded avg.
+                    if proj.has_compression && pk_row > lit && pk_row > 0 {
+                        let pr = (pk_row - 1).min(rows - 1);
+                        let y1 = plot.max.y - (pr as f32) * (plot.height() / rows as f32);
+                        let y0 = (y1 - seg_h).max(plot.min.y);
+                        cp.rect_filled(
+                            Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                            Rounding::same(0.8),
+                            with_alpha(row_color(pr), 95),
+                        );
+                    }
+                }
+            } else {
+                let vals = bin_projected_max(&proj.points, bins);
+                for (i, opt_v) in vals.into_iter().enumerate() {
+                    let Some(v) = opt_v else { continue };
+                    let norm = (v / max_v).clamp(0.0, 1.0);
+                    let lit = (norm * rows as f32).round() as usize;
+                    let (x0, x1) = if slot_total == 2 {
+                        let sub_w = ((col_w - 1.2) * 0.5).max(1.5);
+                        let base = plot.min.x + i as f32 * col_w + slot_idx as f32 * sub_w;
+                        (base, base + sub_w - 0.5)
+                    } else {
+                        let base = plot.min.x + i as f32 * col_w;
+                        (base, (base + col_w - 1.5).max(base + 1.5))
+                    };
+                    for r in 0..lit {
+                        let y1 = plot.max.y - (r as f32) * (plot.height() / rows as f32);
+                        let y0 = (y1 - seg_h).max(plot.min.y);
+                        cp.rect_filled(
+                            Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                            Rounding::same(0.8),
+                            row_color(r),
+                        );
+                    }
                 }
             }
         }
         GraphStyle::HeatmapRibbon => {
             let bins = (plot.width() / 2.5).floor().clamp(6.0, 260.0) as usize;
-            let vals = bin_projected_max(&proj.points, bins);
             let cell_w = plot.width() / bins as f32;
-            for (i, opt_v) in vals.into_iter().enumerate() {
-                let Some(v) = opt_v else { continue };
+            let draw_cell = |i: usize, v: f32| {
                 let norm = (v / max_v).clamp(0.0, 1.0);
                 let x0 = plot.min.x + i as f32 * cell_w;
                 let x1 = (x0 + cell_w + 0.4).min(plot.max.x);
@@ -2325,6 +2792,22 @@ pub fn paint_projected_series_styled(
                         );
                     }
                 }
+            };
+            if opts.avg_primary {
+                for (i, opt_v) in bin_projected_avg_max(&proj.points, bins).into_iter().enumerate() {
+                    if let Some((va, _)) = opt_v {
+                        draw_cell(i, va);
+                    }
+                }
+                if show_peak_hairline {
+                    cp.add(Shape::line(veil_pts, Stroke::new(0.75_f32, peak_hair_col)));
+                }
+            } else {
+                for (i, opt_v) in bin_projected_max(&proj.points, bins).into_iter().enumerate() {
+                    if let Some(v) = opt_v {
+                        draw_cell(i, v);
+                    }
+                }
             }
             let trace_col = if is_multi {
                 color
@@ -2333,27 +2816,54 @@ pub fn paint_projected_series_styled(
             } else {
                 with_alpha(Color32::WHITE, 210)
             };
-            cp.add(Shape::line(max_pts, Stroke::new(1.25_f32, trace_col)));
+            let trace = if opts.avg_primary { avg_pts } else { max_pts };
+            cp.add(Shape::line(trace, Stroke::new(1.25_f32, trace_col)));
         }
         GraphStyle::DotsStem => {
             let min_pitch = if plot.width() > 260.0 { 6.5 } else { 5.0 };
             let bins = (plot.width() / min_pitch).floor().clamp(4.0, 140.0) as usize;
-            let vals = bin_projected_max(&proj.points, bins);
             let step_x = plot.width() / (bins.saturating_sub(1)).max(1) as f32;
-            let dot_r = if plot.height() < 20.0 { 1.6 } else { 2.4 };
+            let dot_r: f32 = if plot.height() < 20.0 { 1.6 } else { 2.3 };
             let stem_col = with_alpha(color, if is_multi { 110 } else { 150 });
-            for (i, opt_v) in vals.into_iter().enumerate() {
-                let Some(v) = opt_v else { continue };
-                let norm = (v / max_v).clamp(0.0, 1.0);
-                let x = plot.min.x + i as f32 * step_x;
-                let y = plot.max.y - norm * plot.height();
-                if norm > 0.002 {
-                    cp.line_segment(
-                        [Pos2::new(x, plot.max.y), Pos2::new(x, y)],
-                        Stroke::new(1.1_f32, stem_col),
-                    );
+            if opts.avg_primary {
+                let vals = bin_projected_avg_max(&proj.points, bins);
+                for (i, opt_v) in vals.into_iter().enumerate() {
+                    let Some((va, vm)) = opt_v else { continue };
+                    let na = (va / max_v).clamp(0.0, 1.0);
+                    let nm = (vm / max_v).clamp(0.0, 1.0);
+                    let x = plot.min.x + i as f32 * step_x;
+                    let ya = plot.max.y - na * plot.height();
+                    let ym = plot.max.y - nm * plot.height();
+                    if proj.has_compression && (ya - ym) > 2.5 {
+                        cp.line_segment(
+                            [Pos2::new(x, ya), Pos2::new(x, ym)],
+                            Stroke::new(0.8_f32, with_alpha(color, 55)),
+                        );
+                        cp.circle_filled(Pos2::new(x, ym), (dot_r * 0.55).max(1.0), with_alpha(color, 105));
+                    }
+                    if na > 0.002 {
+                        cp.line_segment(
+                            [Pos2::new(x, plot.max.y), Pos2::new(x, ya)],
+                            Stroke::new(1.1_f32, stem_col),
+                        );
+                    }
+                    cp.circle_filled(Pos2::new(x, ya), dot_r, color);
                 }
-                cp.circle_filled(Pos2::new(x, y), dot_r, color);
+            } else {
+                let vals = bin_projected_max(&proj.points, bins);
+                for (i, opt_v) in vals.into_iter().enumerate() {
+                    let Some(v) = opt_v else { continue };
+                    let norm = (v / max_v).clamp(0.0, 1.0);
+                    let x = plot.min.x + i as f32 * step_x;
+                    let y = plot.max.y - norm * plot.height();
+                    if norm > 0.002 {
+                        cp.line_segment(
+                            [Pos2::new(x, plot.max.y), Pos2::new(x, y)],
+                            Stroke::new(1.1_f32, stem_col),
+                        );
+                    }
+                    cp.circle_filled(Pos2::new(x, y), dot_r, color);
+                }
             }
         }
     }
@@ -2400,6 +2910,7 @@ pub fn paint_sparkline_log(
             fill_alpha: if is_light { 72 } else { 58 },
             show_endpoint_dot: false,
             series_slot: (0, 1),
+            avg_primary: false,
         },
     );
 }
@@ -2636,6 +3147,7 @@ pub fn oscilloscope_single_log(
                 fill_alpha: 72,
                 show_endpoint_dot: true,
                 series_slot: (0, 1),
+                avg_primary: false,
             },
         );
     }
@@ -2666,6 +3178,7 @@ pub fn oscilloscope_single_log(
                     fill_alpha: 46,
                     show_endpoint_dot: false,
                     series_slot: (1, 2),
+                    avg_primary: false,
                 },
             );
         }
@@ -2808,6 +3321,7 @@ pub fn oscilloscope_dual_log(
                 fill_alpha: 64,
                 show_endpoint_dot: true,
                 series_slot: (0, 2),
+                avg_primary: false,
             },
         );
     }
@@ -2826,6 +3340,7 @@ pub fn oscilloscope_dual_log(
                 fill_alpha: 38,
                 show_endpoint_dot: true,
                 series_slot: (1, 2),
+                avg_primary: false,
             },
         );
     }
@@ -2960,6 +3475,7 @@ pub fn oscilloscope_multi_log(
                     fill_alpha: 26,
                     show_endpoint_dot: false,
                     series_slot: (i, total.max(2)),
+                    avg_primary: false,
                 },
             );
         }
@@ -3265,6 +3781,7 @@ pub fn draw_flight_timeline_log(
                 fill_alpha: 38,
                 show_endpoint_dot: false,
                 series_slot: (0, 3),
+                avg_primary: false,
             },
         );
         paint_projected_series_styled(
@@ -3281,6 +3798,7 @@ pub fn draw_flight_timeline_log(
                 fill_alpha: 0,
                 show_endpoint_dot: false,
                 series_slot: (1, 3),
+                avg_primary: false,
             },
         );
         paint_projected_series_styled(
@@ -3297,6 +3815,7 @@ pub fn draw_flight_timeline_log(
                 fill_alpha: 60,
                 show_endpoint_dot: false,
                 series_slot: (2, 3),
+                avg_primary: false,
             },
         );
     }
@@ -3454,4 +3973,64 @@ fn paint_inline_tooltip(
     painter.rect_filled(r, Rounding::same(4.0), with_alpha(p.sidebar, 238));
     painter.rect_stroke(r, Rounding::same(4.0), Stroke::new(1.0_f32, p.accent));
     painter.galley(r.min + pad, galley, p.text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotone_hermite_subdivide_has_no_x_foldback_or_overshoot() {
+        // Non-uniform log-spaced points with a sharp 0 -> 100 -> 0 step
+        let pts = vec![
+            Pos2::new(0.0, 100.0),
+            Pos2::new(2.0, 100.0),
+            Pos2::new(2.5, 10.0),
+            Pos2::new(18.0, 10.0),
+            Pos2::new(60.0, 100.0),
+            Pos2::new(100.0, 100.0),
+        ];
+        let sub = catmull_rom_subdivide(&pts, 0.0, 120.0, 4);
+        assert!(sub.len() > pts.len());
+        for w in sub.windows(2) {
+            assert!(
+                w[0].x <= w[1].x + 1e-5,
+                "horizontal fold-back detected: {} > {}",
+                w[0].x,
+                w[1].x
+            );
+        }
+        for p in &sub {
+            assert!(
+                p.y >= 10.0 - 1e-4 && p.y <= 100.0 + 1e-4,
+                "vertical overshoot detected: y={}",
+                p.y
+            );
+        }
+    }
+
+    #[test]
+    fn smooth_peak_veil_never_dips_below_avg() {
+        let avg = vec![
+            Pos2::new(0.0, 90.0),
+            Pos2::new(10.0, 80.0),
+            Pos2::new(20.0, 40.0),
+            Pos2::new(30.0, 85.0),
+        ];
+        let raw_max = vec![
+            Pos2::new(0.0, 90.0),
+            Pos2::new(10.0, 10.0),
+            Pos2::new(20.0, 40.0),
+            Pos2::new(30.0, 85.0),
+        ];
+        let veil = smooth_peak_veil(&raw_max, &avg, 0.0);
+        for (v, a) in veil.iter().zip(avg.iter()) {
+            assert!(
+                v.y <= a.y + 1e-5,
+                "peak veil dipped below avg: veil.y={} > avg.y={}",
+                v.y,
+                a.y
+            );
+        }
+    }
 }

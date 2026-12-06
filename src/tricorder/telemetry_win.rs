@@ -383,6 +383,8 @@ type NtQuerySystemInformationFn =
 struct WinCpuSampler {
     nt_query: Option<NtQuerySystemInformationFn>,
     prev: Vec<SysProcPerfInfo>,
+    prev_pct: Vec<f32>,
+    prev_total_pct: f32,
     logical_count: usize,
 }
 
@@ -398,6 +400,8 @@ impl WinCpuSampler {
         let mut s = Self {
             nt_query,
             prev: Vec::new(),
+            prev_pct: Vec::new(),
+            prev_total_pct: 0.0,
             logical_count: logical_count.max(1),
         };
         // Prime initial snapshot
@@ -424,6 +428,8 @@ impl WinCpuSampler {
         curr.truncate(count);
         if self.prev.len() != count {
             self.prev = curr;
+            self.prev_pct = vec![0.0; count];
+            self.prev_total_pct = 0.0;
             for i in 0..count {
                 per_core.insert(i, 0.0);
             }
@@ -437,10 +443,13 @@ impl WinCpuSampler {
             let du = curr[i].user_time.saturating_sub(self.prev[i].user_time).max(0) as f64;
             let tot = dk + du;
             let busy = (tot - di).max(0.0);
+            // Carry forward last reading if no 15.6ms kernel tick elapsed yet (prevents false 0% drops).
             let pct = if tot > 0.0 {
-                ((busy / tot) * 100.0).clamp(0.0, 100.0) as f32
+                let p = ((busy / tot) * 100.0).clamp(0.0, 100.0) as f32;
+                self.prev_pct[i] = p;
+                p
             } else {
-                0.0
+                self.prev_pct[i]
             };
             per_core.insert(i, pct);
             total_busy += busy;
@@ -448,9 +457,11 @@ impl WinCpuSampler {
         }
         self.prev = curr;
         let total_pct = if total_all > 0.0 {
-            ((total_busy / total_all) * 100.0).clamp(0.0, 100.0) as f32
+            let p = ((total_busy / total_all) * 100.0).clamp(0.0, 100.0) as f32;
+            self.prev_total_pct = p;
+            p
         } else {
-            0.0
+            self.prev_total_pct
         };
         (total_pct, per_core)
     }
