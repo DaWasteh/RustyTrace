@@ -256,7 +256,7 @@ impl ThemeKind {
         match self {
             ThemeKind::ObsidianDark => "Obsidian Dark",
             ThemeKind::PhosphorGreen => "Phosphor Green (CRT)",
-            ThemeKind::AmberCrt => "Amber CRT (OG)",
+            ThemeKind::AmberCrt => "Amber CRT",
             ThemeKind::BlueprintBlue => "Blueprint Blue",
             ThemeKind::DaylightLight => "Daylight Light",
         }
@@ -270,7 +270,7 @@ pub enum GraphStyle {
     /// Classic TMOG oscilloscope: vertical gradient fill, 4×8 precision grid, live endpoint dot & crosshair.
     #[default]
     TmogOscilloscope,
-    /// Authentic System Tricorder style: flat uniform fill, fixed 25 px time pitch & 25/50/75 % grid.
+    /// System Tricorder style: flat uniform fill, fixed 25 px time pitch & 25/50/75 % grid.
     TricorderClassic,
     /// Clamped Catmull-Rom cubic spline curve with soft vertical gradient fill.
     SmoothSpline,
@@ -337,14 +337,14 @@ impl GraphStyle {
 
     pub fn label(self) -> &'static str {
         match self {
-            GraphStyle::TmogOscilloscope => "Oszilloskop (TMOG)",
+            GraphStyle::TmogOscilloscope => "Oscilloscope",
             GraphStyle::TricorderClassic => "Tricorder Classic",
-            GraphStyle::SmoothSpline => "Smooth (Kurve)",
-            GraphStyle::Stepped => "Stufen (Digital)",
-            GraphStyle::LineOnly => "Linie (Pur)",
+            GraphStyle::SmoothSpline => "Smooth",
+            GraphStyle::Stepped => "Stepped",
+            GraphStyle::LineOnly => "Line Only",
             GraphStyle::NeonGlow => "Neon Glow",
-            GraphStyle::Bars => "Balken (Histogramm)",
-            GraphStyle::LedSegments => "LED-Meter",
+            GraphStyle::Bars => "Bars",
+            GraphStyle::LedSegments => "LED Meter",
             GraphStyle::HeatmapRibbon => "Heatmap",
             GraphStyle::DotsStem => "Impulse / Dots",
         }
@@ -352,14 +352,14 @@ impl GraphStyle {
 
     pub fn short_label(self) -> &'static str {
         match self {
-            GraphStyle::TmogOscilloscope => "Oszilloskop",
+            GraphStyle::TmogOscilloscope => "Scope",
             GraphStyle::TricorderClassic => "Tricorder",
             GraphStyle::SmoothSpline => "Smooth",
-            GraphStyle::Stepped => "Stufen",
-            GraphStyle::LineOnly => "Linie",
+            GraphStyle::Stepped => "Stepped",
+            GraphStyle::LineOnly => "Line",
             GraphStyle::NeonGlow => "Neon Glow",
-            GraphStyle::Bars => "Balken",
-            GraphStyle::LedSegments => "LED-Meter",
+            GraphStyle::Bars => "Bars",
+            GraphStyle::LedSegments => "LED",
             GraphStyle::HeatmapRibbon => "Heatmap",
             GraphStyle::DotsStem => "Impulse",
         }
@@ -367,16 +367,16 @@ impl GraphStyle {
 
     pub fn description(self) -> &'static str {
         match self {
-            GraphStyle::TmogOscilloscope => "Verlaufsfüllung, 4×8-Raster, Endpunkt-Marker & Hover-Fadenkreuz",
-            GraphStyle::TricorderClassic => "Flache Flächenfüllung, fixes 25-px-Zeitraster (Tricorder-Standard)",
-            GraphStyle::SmoothSpline => "Geklemmte Catmull-Rom-Kurve mit weichem Verlauf",
-            GraphStyle::Stepped => "Treppen-/Rechteckkurve im Logic-Analyzer-Stil",
-            GraphStyle::LineOnly => "Reine Vektorlinie ohne Flächenfüllung",
-            GraphStyle::NeonGlow => "Mehrschichtiger Phosphor-/Neon-Glow mit hellem Kern",
-            GraphStyle::Bars => "Vertikale Histogramm-Balken mit Top-Cap",
-            GraphStyle::LedSegments => "Segmentierte Retro-LED-Matrix-Säulen",
-            GraphStyle::HeatmapRibbon => "Thermisches Intensitätsband mit dünner Oberkante",
-            GraphStyle::DotsStem => "Diskrete Impuls-Stämme mit Messpunkten",
+            GraphStyle::TmogOscilloscope => "Gradient fill, 4×8 grid, live endpoint dot & crosshair",
+            GraphStyle::TricorderClassic => "Flat area fill with fixed 25 px time pitch",
+            GraphStyle::SmoothSpline => "Clamped Catmull-Rom curve with soft vertical gradient",
+            GraphStyle::Stepped => "Sample-and-hold staircase waveform",
+            GraphStyle::LineOnly => "Wireframe vector line without area fill",
+            GraphStyle::NeonGlow => "Multi-pass phosphor bloom with bright core",
+            GraphStyle::Bars => "Vertical histogram bars with top caps",
+            GraphStyle::LedSegments => "Segmented LED-matrix equalizer columns",
+            GraphStyle::HeatmapRibbon => "Thermal intensity band with thin top trace",
+            GraphStyle::DotsStem => "Discrete impulse stems with sample dots",
         }
     }
 
@@ -394,10 +394,10 @@ impl GraphStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeAxisMode {
-    /// Authentic TMOG compressed logarithmic timeline with peak-spike preservation.
+    /// Compressed logarithmic timeline with peak-spike preservation.
     #[default]
     Logarithmic,
-    /// Classic fixed-width linear rolling time window (120s for TMOG views).
+    /// Fixed-width linear rolling time window (120s).
     Linear,
 }
 
@@ -421,8 +421,8 @@ impl TimeAxisMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            TimeAxisMode::Logarithmic => "Logarithmisch (TMOG · Peak-Erhalt)",
-            TimeAxisMode::Linear => "Linear (Rollend · 120s)",
+            TimeAxisMode::Logarithmic => "Logarithmic (peak-preserving)",
+            TimeAxisMode::Linear => "Linear (rolling 120s)",
         }
     }
 
@@ -436,9 +436,9 @@ impl TimeAxisMode {
     pub fn description(self) -> &'static str {
         match self {
             TimeAxisMode::Logarithmic => {
-                "Staut ältere Frames logarithmisch links an statt sie rauszuschieben — alle Spitzen (Peak + Avg) bleiben über Stunden sichtbar."
+                "Compresses older samples toward the left while keeping peak spikes visible over hours."
             }
-            TimeAxisMode::Linear => "Klassisches festes Zeitfenster mit gleichmäßiger X-Achse.",
+            TimeAxisMode::Linear => "Fixed-width rolling time window with uniform horizontal spacing.",
         }
     }
 }
@@ -497,7 +497,7 @@ impl TricorderTimeWindow {
             TricorderTimeWindow::Medium30s => "30s (Peak)",
             TricorderTimeWindow::Long120s => "120s (Peak)",
             TricorderTimeWindow::Extended5m => "5m (Peak)",
-            TricorderTimeWindow::LogAll => "Log (TMOG · Gesamt)",
+            TricorderTimeWindow::LogAll => "Log (Session)",
         }
     }
 

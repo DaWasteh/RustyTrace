@@ -29,7 +29,7 @@ if %errorLevel% equ 0 (
     start "" /D "%~dp0" "%EXE%" %*
     exit /b 0
 ) else (
-    echo [!] Launching with UAC elevation...
+    echo [INFO] Launching with UAC elevation...
     start "" /D "%~dp0" "%EXE%" --elevate %*
     exit /b 0
 )

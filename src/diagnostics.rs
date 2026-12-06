@@ -207,7 +207,7 @@ pub fn init(configured_level: &str, debug_mode: bool, console_attached: bool) {
         .ok();
     if let Some(ref mut f) = file_handle {
         let banner = format!(
-            "\n=== RustyTrace OG v{} session started at {} (pid={}, elevated={}, debug={}) ===\n",
+            "\n=== RustyTrace v{} session started at {} (pid={}, elevated={}, debug={}) ===\n",
             env!("CARGO_PKG_VERSION"),
             Local::now().format("%Y-%m-%d %H:%M:%S"),
             std::process::id(),
@@ -372,7 +372,7 @@ fn format_diagnostic_report(
     tail_lines: usize,
 ) -> String {
     let mut out = String::new();
-    out.push_str("=== RustyTrace OG Diagnostics Report ===\n");
+    out.push_str("=== RustyTrace Diagnostics Report ===\n");
     out.push_str(&format!(
         "Timestamp: {}\n",
         Local::now().format("%Y-%m-%d %H:%M:%S")
@@ -477,14 +477,14 @@ pub fn install_panic_hook(allow_dialog: bool) {
                 info.log_file.display().to_string()
             };
             show_fatal_error_dialog(
-                "RustyTrace OG — Unerwarteter Fehler",
+                "RustyTrace — Unexpected Error",
                 &format!(
-                    "RustyTrace ist unerwartet abgestürzt:\n\
+                    "RustyTrace crashed unexpectedly:\n\
                      {payload}\n\
                      ({location})\n\n\
-                     Crash-Log gespeichert unter:\n\
+                     Crash log saved to:\n\
                      {where_saved}\n\n\
-                     Tipp: Mit 'RustyTrace.exe --debug' erhältst du eine Live-Debug-Konsole."
+                     Tip: Run 'RustyTrace.exe --debug' for a live debug console."
                 ),
             );
         }

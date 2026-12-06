@@ -1,4 +1,4 @@
-//! TMOG Pro-inspired Flight Recorder: rewind & step through historical telemetry & spikes!
+//! Flight Recorder view: rewind and step through historical telemetry and spikes.
 use crate::telemetry::flight_recorder::FlightRecorder;
 use crate::telemetry::{HubCommand, TelemetryHub, TelemetrySnapshot};
 use crate::types::{GraphStyle, TimeAxisMode};

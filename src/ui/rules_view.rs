@@ -319,7 +319,7 @@ pub fn render(
                             );
                             ui.label(
                                 egui::RichText::new(
-                                    "Click '+ New Rule' above or use the 1-click Block / Temp buttons in Connections, Dashboard, or Traffic Graph.",
+                                    "Click '+ New Rule' or block from Dashboard, Traffic Graph, or Connections.",
                                 )
                                 .size(11.5)
                                 .color(p.text_dim),
@@ -390,7 +390,7 @@ pub fn render(
                                             .color(if r.enabled { p.text } else { p.text_dim }),
                                     )
                                     .on_hover_text(&r.process_path);
-                                    ui.label(egui::RichText::new("->").font(mono(11.0)).color(p.text_dim));
+                                    ui.label(egui::RichText::new("→").font(mono(11.0)).color(p.text_dim));
                                     ui.label(
                                         egui::RichText::new(r.target_summary())
                                             .font(mono(11.5))
@@ -528,10 +528,24 @@ fn describe_enforcement(st: &RuleEnforcementState) -> String {
             filter_count,
             persistent,
             resolved_targets,
-        } => format!(
-            "Enforced by {backend}\nScope: {scope:?}\nKernel filters: {filter_count}\nPersistent across reboot: {persistent}\nTargets: {}",
-            resolved_targets.join(", ")
-        ),
+        } => {
+            let scope_label = match scope {
+                crate::core::firewall::EnforcementScope::PerAppKernelWfp => {
+                    "Per-app (Windows Filtering Platform)".to_string()
+                }
+                crate::core::firewall::EnforcementScope::PerAppCgroupNft => {
+                    "Per-app (nftables cgroup v2)".to_string()
+                }
+                crate::core::firewall::EnforcementScope::HostWideIp { reason } => {
+                    format!("Host-wide IP ({reason})")
+                }
+            };
+            format!(
+                "Enforced by {backend}\nScope: {scope_label}\nKernel filters: {filter_count}\nPersistent across reboot: {}\nTargets: {}",
+                if *persistent { "Yes" } else { "No" },
+                resolved_targets.join(", ")
+            )
+        }
         RuleEnforcementState::NeedsElevation => {
             "Rule saved locally. Click 'Elevate (Admin)' in the top bar to enforce inside the OS kernel.".to_string()
         }

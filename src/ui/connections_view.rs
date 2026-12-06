@@ -662,7 +662,7 @@ fn render_flat_table(
                                                     p.card;
                                                 ui.visuals_mut().button_frame = true;
                                                 ui.menu_button(
-                                                    egui::RichText::new("Temp v")
+                                                    egui::RichText::new("Temp ▾")
                                                         .size(9.5)
                                                         .color(p.amber),
                                                     |ui| {
@@ -919,7 +919,7 @@ fn render_dns_cache_tab(
         }
         ui.label(
             egui::RichText::new(if snap.elevated {
-                "OS DNS Cache + Reverse PTR (NetWatch-Map inspired)"
+                "OS DNS cache + reverse PTR"
             } else {
                 "Reverse PTR + hosts file (Elevate for full Windows 11 DNS client cache)"
             })
@@ -998,13 +998,13 @@ fn render_domain_trie_tab(
     let mut open_rule = None;
     p.card_frame().show(ui, |ui| {
         ui.label(
-            egui::RichText::new("DomainSuffixTrie + RegexIndex (O(k) Matcher)")
+            egui::RichText::new("Domain Pattern Matcher")
                 .strong()
                 .size(14.0),
         );
         ui.label(
             egui::RichText::new(
-                "Add suffix rules (`example.com`), wildcards (`*.telemetry.io`), or regex (`/ads\\..+/`). Inspired by PyGuardDNS by freak288.",
+                "Test suffix rules (example.com), wildcards (*.telemetry.io), or regex (/ads\\..+/).",
             )
             .size(11.5)
             .color(p.text_muted),
@@ -1150,7 +1150,7 @@ fn export_connections_csv(conns: &[LiveConnection]) -> std::io::Result<String> {
 
 fn save_rtrace_snapshot(conns: &[LiveConnection]) -> Result<String, String> {
     let path = TraceFile::default_save_path();
-    let mut tf = TraceFile::new("Live RustyTrace OG capture");
+    let mut tf = TraceFile::new("Live RustyTrace capture");
     let flows: Vec<crate::core::NetworkFlow> = conns
         .iter()
         .enumerate()

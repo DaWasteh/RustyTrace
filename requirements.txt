@@ -1,2 +1,1 @@
-# RustyTrace is a pure Rust application and has no Python runtime dependencies.
-# This file exists so the project-local .venv can be prepared consistently.
+# RustyTrace has no Python runtime dependencies.

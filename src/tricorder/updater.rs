@@ -1,4 +1,4 @@
-//! Non-blocking in-app Git update check & pull helper for RustyTrace OG.
+//! Non-blocking Git update check and pull helper for RustyTrace.
 //!
 //! Only inspects/updates the running RustyTrace checkout (verified via `Cargo.toml`
 //! containing `name = "rustytrace"`), never mutates external repositories.
@@ -98,7 +98,7 @@ impl UpdateChecker {
     }
 }
 
-/// Parse a semantic version string like `"v2.7.9"` or `"1.0.0"` into `(major, minor, patch)`.
+/// Parse a semantic version string like `"v1.2.3"` or `"1.0.0"` into `(major, minor, patch)`.
 pub fn parse_version_tuple(raw: &str) -> Option<(u32, u32, u32)> {
     let s = raw.trim().trim_start_matches(['v', 'V']);
     let mut it = s.split('.');
@@ -117,10 +117,10 @@ pub fn validate_update_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("https://")
-        .ok_or_else(|| "Nur HTTPS-URLs sind für Updates erlaubt.".to_string())?;
+        .ok_or_else(|| "Only HTTPS update URLs are allowed.".to_string())?;
     let authority = rest.split('/').next().unwrap_or("");
     if authority.contains('@') {
-        return Err("URLs mit Zugangsdaten sind nicht erlaubt.".to_string());
+        return Err("URLs with credentials are not allowed.".to_string());
     }
     let host = authority
         .split(':')
@@ -130,7 +130,7 @@ pub fn validate_update_url(url: &str) -> Result<String, String> {
     if ALLOWED_UPDATE_HOSTS.contains(&host.as_str()) {
         Ok(trimmed.to_string())
     } else {
-        Err(format!("Nicht erlaubter Update-Host: {host}"))
+        Err(format!("Disallowed update host: {host}"))
     }
 }
 
@@ -175,7 +175,7 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<String, String> {
     }
     let out = cmd
         .output()
-        .map_err(|e| format!("git konnte nicht gestartet werden: {e}"))?;
+        .map_err(|e| format!("Failed to run git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -199,10 +199,9 @@ fn check_git_checkout() -> UpdateStatus {
             remote_sha: String::new(),
             behind_count: 0,
             message: format!(
-                "RustyTrace OG v{} (System Tricorder v{} Rust-Port).\n\
-                 Standalone-Binary erkannt — kein lokaler Git-Checkout gefunden.",
+                "RustyTrace v{}.\n\
+                 Standalone binary detected — no local Git checkout found.",
                 env!("CARGO_PKG_VERSION"),
-                crate::tricorder::TRICORDER_VERSION,
             ),
         };
     };
@@ -223,8 +222,8 @@ fn check_git_checkout() -> UpdateStatus {
             remote_sha: String::new(),
             behind_count: 0,
             message: format!(
-                "RustyTrace OG v{} ({branch} @ {local_sha}).\n\
-                 Kein Git-Remote konfiguriert — lokaler Checkout ist eigenständig.",
+                "RustyTrace v{} ({branch} @ {local_sha}).\n\
+                 No Git remote configured.",
                 env!("CARGO_PKG_VERSION"),
             ),
         };
@@ -238,7 +237,7 @@ fn check_git_checkout() -> UpdateStatus {
             local_sha,
             remote_sha: String::new(),
             behind_count: 0,
-            message: format!("Remote-Abfrage fehlgeschlagen:\n{e}"),
+            message: format!("Failed to fetch remote:\n{e}"),
         };
     }
 
@@ -251,7 +250,7 @@ fn check_git_checkout() -> UpdateStatus {
             remote_sha: String::new(),
             behind_count: 0,
             message: format!(
-                "Branch '{branch}' ({local_sha}) hat keinen Upstream-Tracking-Branch."
+                "Branch '{branch}' ({local_sha}) has no upstream tracking branch."
             ),
         };
     };
@@ -267,7 +266,7 @@ fn check_git_checkout() -> UpdateStatus {
 
     if behind == 0 {
         let note = if ahead > 0 {
-            format!(" ({ahead} lokale(r) Commit(s) voraus)")
+            format!(" ({ahead} local commit(s) ahead)")
         } else {
             String::new()
         };
@@ -278,9 +277,7 @@ fn check_git_checkout() -> UpdateStatus {
             local_sha: local_sha.clone(),
             remote_sha,
             behind_count: 0,
-            message: format!(
-                "RustyTrace OG ist aktuell!{note}\nBranch: {branch} @ {local_sha}"
-            ),
+            message: format!("RustyTrace is up to date.{note}\nBranch: {branch} @ {local_sha}"),
         }
     } else {
         UpdateStatus::Result {
@@ -291,8 +288,8 @@ fn check_git_checkout() -> UpdateStatus {
             remote_sha: remote_sha.clone(),
             behind_count: behind,
             message: format!(
-                "{behind} neue(r) Commit(s) auf Upstream verfügbar ({local_sha} -> {remote_sha}).\n\
-                 Klicke auf 'Git Pull (--ff-only)' zum Aktualisieren; anschließend mit 'cargo build --release' neu bauen."
+                "{behind} new commit(s) available ({local_sha} → {remote_sha}).\n\
+                 Click 'Git Pull (--ff-only)' to update, then rebuild with 'cargo build --release'."
             ),
         }
     }
@@ -307,7 +304,7 @@ fn pull_git_checkout() -> UpdateStatus {
             local_sha: String::new(),
             remote_sha: String::new(),
             behind_count: 0,
-            message: "Kein RustyTrace Git-Checkout gefunden.".to_string(),
+            message: "No RustyTrace Git checkout found.".to_string(),
         };
     };
     let branch = run_git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
@@ -324,8 +321,8 @@ fn pull_git_checkout() -> UpdateStatus {
                 remote_sha: new_sha,
                 behind_count: 0,
                 message: format!(
-                    "Quellcode erfolgreich aktualisiert:\n{out}\n\n\
-                     Bitte für die neue Binary 'cargo build --release' ausführen und RustyTrace neu starten."
+                    "Source updated:\n{out}\n\n\
+                     Run 'cargo build --release' and restart RustyTrace."
                 ),
             }
         }
@@ -340,7 +337,7 @@ fn pull_git_checkout() -> UpdateStatus {
                 local_sha: cur_sha,
                 remote_sha: String::new(),
                 behind_count: 0,
-                message: format!("git pull --ff-only fehlgeschlagen:\n{e}"),
+                message: format!("git pull --ff-only failed:\n{e}"),
             }
         }
     }

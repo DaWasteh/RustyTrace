@@ -747,11 +747,11 @@ pub fn u_to_log_age(u: f32, span_secs: f32, knee_secs: f32) -> f32 {
     (knee * (((1.0 - uc) * denom).exp() - 1.0)).clamp(0.0, span)
 }
 
-/// Compact German/neutral relative age label (`"jetzt"`, `"-10s"`, `"-5m"`, `"-1h"`, `"-2h15m"`).
+/// Compact relative age label (`"now"`, `"-10s"`, `"-5m"`, `"-1h"`, `"-2h15m"`).
 pub fn format_age_short(age_secs: f32) -> String {
     let a = age_secs.max(0.0);
     if a < 0.05 {
-        "jetzt".to_string()
+        "now".to_string()
     } else if a < 10.0 {
         if (a - a.round()).abs() < 0.08 {
             format!("-{:.0}s", a.round())
@@ -824,7 +824,7 @@ pub fn pick_time_ticks(
                 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0,
                 3600.0, 7200.0, 14400.0, 28800.0, 43200.0, 86400.0, 172800.0,
             ];
-            ticks.push((1.0, "jetzt".to_string()));
+            ticks.push((1.0, "now".to_string()));
             let mut last_x = w;
             for &age in CANDIDATES {
                 if age >= span * 0.96 {
@@ -847,7 +847,7 @@ pub fn pick_time_ticks(
                 let frac = i as f32 / divs as f32;
                 let age = (1.0 - frac) * span;
                 let lbl = if i == divs {
-                    "jetzt".to_string()
+                    "now".to_string()
                 } else {
                     format_age_short(age)
                 };

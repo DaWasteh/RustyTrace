@@ -76,23 +76,23 @@ pub fn render(
     p.card_frame_compact().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("Ansicht:")
+                egui::RichText::new("View:")
                     .size(10.5)
                     .color(p.text_muted),
             );
             if ui
-                .selectable_label(false, "Tricorder (Kacheln · 30 FPS)")
-                .on_hover_text("Zum anpassbaren System Tricorder Kachel-Grid wechseln (Ctrl+T)")
+                .selectable_label(false, "Tricorder (30 FPS)")
+                .on_hover_text("Switch to System Tricorder tile grid (Ctrl+T)")
                 .clicked()
             {
                 out.navigate_to = Some(NavView::Tricorder);
             }
-            let _ = ui.selectable_label(true, format!("Oszilloskop (TMOG · {span_txt})"));
+            let _ = ui.selectable_label(true, format!("Oscilloscope ({span_txt})"));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .selectable_label(summary_mode, if summary_mode { "Full View" } else { "Summary" })
-                    .on_hover_text("TMOG Summary View: Sidebar & Chrome ausblenden (oder Doppelklick auf Graph · Esc)")
+                    .on_hover_text("Summary view: hide sidebar and chrome (or double-click a graph; Esc to exit)")
                     .clicked()
                 {
                     out.toggle_summary_view = true;
@@ -108,7 +108,7 @@ pub fn render(
                     out.graph_style_changed = true;
                 }
                 ui.label(
-                    egui::RichText::new("Stil:")
+                    egui::RichText::new("Style:")
                         .size(10.5)
                         .color(p.text_muted),
                 );
@@ -117,7 +117,7 @@ pub fn render(
                     out.graph_style_changed = true;
                 }
                 ui.label(
-                    egui::RichText::new("Achse:")
+                    egui::RichText::new("Axis:")
                         .size(10.5)
                         .color(p.text_muted),
                 );
@@ -345,7 +345,7 @@ fn render_cpu_detail(
                 ui.checkbox(show_all_cores, "Per-Core Grid");
                 if ui
                     .checkbox(show_kernel_times, "Kernel Times")
-                    .on_hover_text("Klassische rote NT-Task-Manager/TMOG-Spur für Kernel-CPU-Zeit einblenden")
+                    .on_hover_text("Overlay kernel-mode CPU time in red")
                     .changed()
                 {
                     kernel_changed = true;
@@ -431,7 +431,7 @@ fn render_cpu_detail(
             if snap.hardware.l3_cache_bytes > 0 {
                 stat_box(ui, p, "L3 Cache", &format_bytes(snap.hardware.l3_cache_bytes), p.text_muted);
             }
-            stat_box(ui, p, "Up time", &format_uptime(snap.uptime_secs), p.green);
+            stat_box(ui, p, "Uptime", &format_uptime(snap.uptime_secs), p.green);
         });
 
         if *show_all_cores && !snap.per_core_pct.is_empty() {
@@ -1058,7 +1058,7 @@ fn render_power_thermals(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySn
         });
         ui.add_space(12.0);
         ui.label(
-            egui::RichText::new("Hardware Temperature Sensors (unresponsive sensors are labeled honestly, never guessed)")
+            egui::RichText::new("Hardware Temperature Sensors")
                 .size(11.5)
                 .color(p.text_muted),
         );
@@ -1072,7 +1072,7 @@ fn render_power_thermals(ui: &mut egui::Ui, p: &ThemePalette, snap: &TelemetrySn
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(
-                            "No OS thermal zones reported. On Windows, motherboard/CPU die sensors require ACPI thermal zone exposure or a signed Ring-0 driver (Linux exposes lm-sensors / hwmon natively). For NVMe drive temperatures, see Storage & SMART.",
+                            "No OS thermal zones reported. On Windows, CPU and motherboard temperatures require ACPI exposure or a kernel driver. See Storage & SMART for drive temperatures.",
                         )
                         .size(11.5)
                         .color(p.text_muted),

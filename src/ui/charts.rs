@@ -158,7 +158,7 @@ pub fn graph_style_picker(
             ui.set_min_width(210.0);
             for &candidate in GraphStyle::ALL {
                 let text = if candidate == default_style {
-                    format!("{}  (Std)", candidate.label())
+                    format!("{} (default)", candidate.label())
                 } else {
                     candidate.label().to_string()
                 };
@@ -168,7 +168,7 @@ pub fn graph_style_picker(
         })
         .response
         .on_hover_text(format!(
-            "Graph-Darstellung: {}\n{}",
+            "Graph style: {}\n{}",
             style.label(),
             style.description()
         ));
@@ -218,7 +218,7 @@ pub fn paint_plot_grid(
     }
     match style {
         GraphStyle::TricorderClassic => {
-            // Fixed 25 px horizontal pitch + 25/50/75 % value lines (exact Tricorder v2.7.9 look)
+            // Fixed 25 px horizontal pitch + 25/50/75 % value lines (Tricorder Classic grid)
             let pitch = 25.0_f32;
             let mut x = plot.min.x + pitch;
             while x < plot.max.x {

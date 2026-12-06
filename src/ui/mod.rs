@@ -1,4 +1,4 @@
-/// GUI modules for RustyTrace OG (eframe / egui)
+/// GUI modules for RustyTrace (`eframe` / `egui`).
 pub mod app;
 pub mod charts;
 pub mod connections_view;

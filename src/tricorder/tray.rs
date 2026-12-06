@@ -1,11 +1,10 @@
-//! Pure-Rust native System Tray & Windows titlebar theming helper (zero extra crates).
+//! Native system tray and Windows DWM titlebar theming helper.
 //!
 //! - On Windows: uses `Shell_NotifyIconW` on a dedicated hidden Win32 message window thread,
-//!   with a programmatically rendered 16×16 Tricorder-accent icon, left/double-click restore,
-//!   and right-click context menu (`Fenster anzeigen` / `In den Tray minimieren`,
-//!   `System Tricorder öffnen`, `Optionen…`, `Beenden`). Also syncs native DWM dark/light
-//!   titlebars via `dwmapi.dll!DwmSetWindowAttribute`.
-//! - On Linux/macOS: honest non-blocking stub (`is_system_tray_available() == false`).
+//!   loading the embedded multi-resolution `assets/rustytrace.ico` with left/double-click restore
+//!   and right-click context menu. Also syncs native DWM dark/light titlebars via
+//!   `dwmapi.dll!DwmSetWindowAttribute`.
+//! - On Linux/macOS: non-blocking no-op stub (`is_system_tray_available() == false`).
 
 /// User actions emitted from the system tray icon or context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +82,7 @@ impl SystemTrayController {
         }
     }
 
-    /// Update the dynamic context-menu label (`Fenster anzeigen` vs `In den Tray minimieren`).
+    /// Update the dynamic context-menu label (`Show Window` vs `Minimize to Tray`).
     pub fn set_window_hidden_flag(&mut self, hidden: bool) {
         self.window_hidden = hidden;
         #[cfg(windows)]
@@ -347,13 +346,13 @@ mod win_impl {
                     };
                     let hidden = TRAY_HIDDEN_FLAG.load(Ordering::Relaxed);
                     let toggle_txt = to_wide_null(if hidden {
-                        "Fenster anzeigen"
+                        "Show Window"
                     } else {
-                        "In den Tray minimieren"
+                        "Minimize to Tray"
                     });
-                    let tric_txt = to_wide_null("System Tricorder öffnen");
-                    let opt_txt = to_wide_null("Optionen…");
-                    let quit_txt = to_wide_null("Beenden");
+                    let tric_txt = to_wide_null("Open System Tricorder");
+                    let opt_txt = to_wide_null("Options…");
+                    let quit_txt = to_wide_null("Quit");
                     let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE, PCWSTR(toggle_txt.as_ptr()));
                     let _ = AppendMenuW(menu, MF_STRING, CMD_TRICORDER, PCWSTR(tric_txt.as_ptr()));
                     let _ = AppendMenuW(menu, MF_STRING, CMD_OPTIONS, PCWSTR(opt_txt.as_ptr()));
@@ -509,10 +508,7 @@ mod win_impl {
                             hIcon: icon,
                             ..Default::default()
                         };
-                        let tip = format!(
-                            "RustyTrace OG v{} — System Tricorder",
-                            env!("CARGO_PKG_VERSION")
-                        );
+                        let tip = format!("RustyTrace v{}", env!("CARGO_PKG_VERSION"));
                         let tip_w: Vec<u16> = tip.encode_utf16().collect();
                         let copy_len = tip_w.len().min(nid.szTip.len().saturating_sub(1));
                         nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);

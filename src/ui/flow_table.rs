@@ -253,7 +253,7 @@ impl FlowTableWidget {
         // Show filter badges
         if let Some(pid) = self.pid_filter {
             ui.horizontal(|ui| {
-                ui.label(format!("🔒 Filtered by PID {}", pid));
+                ui.label(format!("Filtered by PID {}", pid));
                 if ui.small("✕ Clear").clicked() {
                     self.clear_pid_filter();
                     ui.ctx().request_repaint();
@@ -263,7 +263,7 @@ impl FlowTableWidget {
         }
         if let Some(rule_id) = self.rule_filter {
             ui.horizontal(|ui| {
-                ui.label(format!("📋 Filtered by Rule #{}", rule_id));
+                ui.label(format!("Filtered by Rule #{}", rule_id));
                 if ui.small("✕ Clear").clicked() {
                     self.clear_rule_filter();
                     ui.ctx().request_repaint();

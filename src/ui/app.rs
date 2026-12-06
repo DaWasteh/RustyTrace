@@ -1,4 +1,4 @@
-//! Unified RustyTrace OG Application Shell (Network Control + Task Manager OG).
+//! Main RustyTrace application shell.
 use crate::config::AppConfig;
 use crate::telemetry::{HubCommand, TelemetryHub};
 use crate::trace_file::TraceFile;
@@ -105,20 +105,20 @@ impl NavView {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            NavView::Dashboard => "Unified System & Network Overview",
-            NavView::TrafficGraph => "Interactive App ↔ Destination Flow Map & Charts",
-            NavView::Connections => "Live Sockets, Per-IP Quick Block, DNS Cache & Trie",
-            NavView::Rules => "Permanent & Temporary Kernel Firewall Enforcement",
-            NavView::Tricorder => "30 FPS Customisable Hardware Dashboard (ADLX / NVML / PDH / RAPL)",
-            NavView::Processes => "Persistent-Identity Process Manager & Network Inspector",
-            NavView::Performance => "CPU (P/E Cores), RAM, Multi-GPU, Adapters & Thermals",
-            NavView::FlightRecorder => "Continuous Ring Buffer — Rewind & Inspect Spikes",
-            NavView::AppHistory => "Cumulative Multi-Session Resource & Network Totals",
-            NavView::Services => "Background OS Services (Start / Stop / Restart)",
-            NavView::StartupApps => "Boot-Time Auto-Start Programs",
-            NavView::StorageSmart => "Mounted Volumes, SMART Health & Treemap Analyzer",
-            NavView::UsersApps => "Active Sessions & Installed Software Inventory",
-            NavView::HardwareBench => "System Hardware Specs & Built-in Benchmarks",
+            NavView::Dashboard => "System & network overview",
+            NavView::TrafficGraph => "App-to-destination flow map & charts",
+            NavView::Connections => "Live sockets, quick block, DNS cache & matcher",
+            NavView::Rules => "Permanent & temporary kernel firewall rules",
+            NavView::Tricorder => "30 FPS customizable hardware tiles",
+            NavView::Processes => "Process manager & socket inspector",
+            NavView::Performance => "CPU, memory, GPU, network & disk",
+            NavView::FlightRecorder => "Rolling history & spike replay",
+            NavView::AppHistory => "Cumulative per-app resource totals",
+            NavView::Services => "Background OS services",
+            NavView::StartupApps => "Login startup items",
+            NavView::StorageSmart => "Volumes, SMART health & disk treemap",
+            NavView::UsersApps => "Active sessions & installed software",
+            NavView::HardwareBench => "Hardware info & benchmarks",
         }
     }
 }
@@ -593,7 +593,7 @@ impl RustyTraceApp {
         let mut tc_graph_dirty = false;
         let mut new_theme = self.config.theme;
 
-        egui::Window::new("Settings — RustyTrace OG")
+        egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -680,7 +680,7 @@ impl RustyTraceApp {
                         if ui
                             .checkbox(
                                 &mut self.config.always_on_top,
-                                "Keep main window Always on Top (TMOG classic)",
+                                "Keep main window always on top",
                             )
                             .changed()
                         {
@@ -711,7 +711,7 @@ impl RustyTraceApp {
                         ui.separator();
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("Graph-Darstellung (pro Ansicht)")
+                                egui::RichText::new("Graph Style (per view)")
                                     .strong()
                                     .size(12.0)
                                     .color(p.accent),
@@ -720,9 +720,9 @@ impl RustyTraceApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .small_button("↺ Standards")
+                                        .small_button("↺ Reset Defaults")
                                         .on_hover_text(
-                                            "Alle TMOG-Ansichten auf Oszilloskop, Tricorder auf Tricorder Classic (3s) zurücksetzen",
+                                            "Reset monitor views to Oscilloscope and Tricorder to Tricorder Classic (3s)",
                                         )
                                         .clicked()
                                     {
@@ -747,7 +747,7 @@ impl RustyTraceApp {
                                             TricorderTimeWindow::Live3s;
                                         tc_graph_dirty = true;
                                     }
-                                    ui.menu_button("Auf alle anwenden", |ui| {
+                                    ui.menu_button("Apply to All", |ui| {
                                         ui.set_min_width(195.0);
                                         for &st in GraphStyle::ALL {
                                             if ui
@@ -776,11 +776,11 @@ impl RustyTraceApp {
                             .num_columns(2)
                             .spacing([18.0, 5.0])
                             .show(ui, |ui| {
-                                ui.label("TMOG Zeitachse (Std: Log)");
+                                ui.label("Time Axis (default: Log)");
                                 time_axis_toggle(ui, &mut self.config.time_axis_mode);
                                 ui.end_row();
 
-                                ui.label("System Tricorder (Std: Classic)");
+                                ui.label("System Tricorder (default: Classic)");
                                 ui.horizontal(|ui| {
                                     if graph_style_picker(
                                         ui,
@@ -810,7 +810,7 @@ impl RustyTraceApp {
                                 });
                                 ui.end_row();
 
-                                ui.label("Dashboard (KPIs & Oszilloskope)");
+                                ui.label("Dashboard");
                                 graph_style_picker(
                                     ui,
                                     "set_gs_dashboard",
@@ -820,7 +820,7 @@ impl RustyTraceApp {
                                 );
                                 ui.end_row();
 
-                                ui.label("Performance (TMOG)");
+                                ui.label("Performance");
                                 graph_style_picker(
                                     ui,
                                     "set_gs_perf",
@@ -1477,7 +1477,7 @@ impl eframe::App for RustyTraceApp {
                         }
                         if ui
                             .selectable_label(self.config.always_on_top, "Pin")
-                            .on_hover_text("Immer im Vordergrund (Always on Top)")
+                            .on_hover_text("Always on top")
                             .clicked()
                         {
                             self.config.always_on_top = !self.config.always_on_top;
@@ -1485,7 +1485,7 @@ impl eframe::App for RustyTraceApp {
                         }
                         if ui
                             .small_button("Mini")
-                            .on_hover_text("Toggle floating Winamp-style Mini-Mode (Ctrl+M)")
+                            .on_hover_text("Toggle compact floating view (Ctrl+M)")
                             .clicked()
                         {
                             self.toggle_mini_mode(ctx);
@@ -1547,7 +1547,7 @@ impl eframe::App for RustyTraceApp {
                                 }
                             })
                             .response
-                            .on_hover_text("TMOG Update-Geschwindigkeit / Ansicht einfrieren");
+                            .on_hover_text("Update speed / freeze UI");
                         if let Some(p_on) = set_pause {
                             self.paused_ui = p_on;
                             if p_on {
@@ -1626,7 +1626,7 @@ impl eframe::App for RustyTraceApp {
                                 .fill(p.amber),
                             )
                             .on_hover_text(
-                                "Relaunch with Administrator/root privileges to unlock WFP/nftables blocking, ETW byte counters, TCP RTT & service control",
+                                "Relaunch as Administrator/root for firewall blocking, byte counters, RTT, and service control",
                             )
                             .clicked()
                         {
@@ -1768,7 +1768,7 @@ impl eframe::App for RustyTraceApp {
                                 .color(p.text),
                         );
                         ui.label(
-                            egui::RichText::new("NET CONTROL + TMOG")
+                            egui::RichText::new("NETWORK & SYSTEM")
                                 .font(mono(8.2))
                                 .color(p.accent),
                         );
@@ -1805,12 +1805,12 @@ impl eframe::App for RustyTraceApp {
                         );
                         sresp
                             .on_hover_text(format!(
-                                "CPU-Sparkline ({})\nRechtsklick: Graph-Stil ändern",
+                                "CPU sparkline ({})\nRight-click to change graph style",
                                 self.config.sidebar_graph_style.label()
                             ))
                             .context_menu(|ui| {
                                 ui.label(
-                                    egui::RichText::new("Sidebar Graph-Stil")
+                                    egui::RichText::new("Sidebar Graph Style")
                                         .size(10.0)
                                         .strong()
                                         .color(p.text_muted),
@@ -1818,7 +1818,7 @@ impl eframe::App for RustyTraceApp {
                                 ui.separator();
                                 for &st in GraphStyle::ALL {
                                     let lbl = if st == GraphStyle::TmogOscilloscope {
-                                        format!("{}  (Std)", st.label())
+                                        format!("{} (default)", st.label())
                                     } else {
                                         st.label().to_string()
                                     };
@@ -1885,7 +1885,7 @@ impl eframe::App for RustyTraceApp {
 
                     ui.add_space(12.0);
                     ui.label(
-                        egui::RichText::new("SYSTEM (TMOG)")
+                        egui::RichText::new("SYSTEM")
                             .font(mono(9.0))
                             .color(p.text_dim),
                     );
@@ -2139,18 +2139,18 @@ impl RustyTraceApp {
         let mut open = true;
         let mut cancel = false;
         let mut run_now = false;
-        egui::Window::new("Create New Task — RustyTrace OG")
+        egui::Window::new("Run New Task")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .min_width(390.0)
             .show(ctx, |ui| {
-                ui.label("Programm, Ordner, Dokument oder Befehl ausführen:");
+                ui.label("Program, folder, document, or command:");
                 ui.add_space(4.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.run_task_input)
-                        .hint_text("z. B. notepad.exe, wt.exe, services.msc ...")
+                        .hint_text("e.g. notepad.exe, wt.exe, services.msc")
                         .desired_width(360.0),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -2161,7 +2161,7 @@ impl RustyTraceApp {
                     ui.add_space(4.0);
                     ui.checkbox(
                         &mut self.run_task_elevated,
-                        "Mit Administratorrechten starten (UAC)",
+                        "Run with Administrator privileges (UAC)",
                     );
                 }
                 ui.separator();
@@ -2175,7 +2175,7 @@ impl RustyTraceApp {
                     {
                         run_now = true;
                     }
-                    if ui.button("Abbrechen").clicked() {
+                    if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
                 });

@@ -1,5 +1,4 @@
-//! Precision-instrumentation theme system with 5 TMOG-inspired presets.
-//! Uses clean sRGB colors calibrated for crisp legibility on OpenGL/glow framebuffers.
+//! Theme system with 5 WCAG-AA sRGB palettes.
 use crate::types::ThemeKind;
 use eframe::egui::{self, Color32, Rounding, Stroke};
 

@@ -217,7 +217,7 @@ impl BenchmarkRunner {
                     primary_value: format!("{copy_gbps:.2} GB/s copy"),
                     score: (copy_gbps * 1000.0) as u64,
                     detail: format!(
-                        "256 MB working set (1T) · Write: {write_gbps:.2} GB/s | Read: {read_gbps:.2} GB/s | Copy: {copy_gbps:.2} GB/s"
+                        "256 MB/buffer (512 MB working set, 1T) · Write: {write_gbps:.2} GB/s | Read: {read_gbps:.2} GB/s | Copy: {copy_gbps:.2} GB/s"
                     ),
                     duration_ms: start_all.elapsed().as_millis() as u64,
                 };

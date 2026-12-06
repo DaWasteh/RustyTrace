@@ -2258,7 +2258,7 @@ fn render_topology(
                                     } else if state.inspector_pin_order {
                                         "Order pinned · new entries append below"
                                     } else {
-                                        "Calm order · hover to pause · idle fades 10s"
+                                        "Auto-sorted · hover to pause · idle clears in 10s"
                                     };
                                     ui.label(
                                         egui::RichText::new(status_txt)
@@ -2406,9 +2406,9 @@ fn render_topology(
                                     };
                                     ui.horizontal(|ui| {
                                         let hdr = if pending_new > 0 {
-                                            format!("Apps Talking ({app_cnt}, +{pending_new})")
+                                            format!("Connected Apps ({app_cnt}, +{pending_new})")
                                         } else {
-                                            format!("Apps Talking ({app_cnt})")
+                                            format!("Connected Apps ({app_cnt})")
                                         };
                                         ui.label(egui::RichText::new(hdr).size(11.5).strong());
                                         ui.with_layout(
@@ -2448,7 +2448,7 @@ fn render_topology(
                                     } else if state.inspector_pin_order {
                                         "Order pinned · new entries append below"
                                     } else {
-                                        "Calm order · hover to pause · idle fades 10s"
+                                        "Auto-sorted · hover to pause · idle clears in 10s"
                                     };
                                     ui.label(
                                         egui::RichText::new(status_txt)
@@ -2492,16 +2492,20 @@ fn render_topology(
                                                         )
                                                         .truncate(),
                                                     );
+                                                    let ports_str = am
+                                                        .ports
+                                                        .iter()
+                                                        .map(u16::to_string)
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ");
                                                     let meta_str = if entry.stale {
                                                         format!(
-                                                            "Ports: {:?} · {} · idle",
-                                                            am.ports,
+                                                            "Ports: {ports_str} · {} · idle",
                                                             format_bytes(entry.bytes)
                                                         )
                                                     } else {
                                                         format!(
-                                                            "Ports: {:?} · {}",
-                                                            am.ports,
+                                                            "Ports: {ports_str} · {}",
                                                             format_bytes(entry.bytes)
                                                         )
                                                     };
@@ -2591,7 +2595,7 @@ fn render_topology(
                                         app_exe
                                     };
                                     ui.label(
-                                        egui::RichText::new("Block this App -> IP:")
+                                        egui::RichText::new("Block this App → IP:")
                                             .size(11.5)
                                             .strong(),
                                     );
@@ -2678,7 +2682,7 @@ fn render_bandwidth_charts(
                         style_changed = true;
                     }
                     ui.label(
-                        egui::RichText::new("Achse / Stil:")
+                        egui::RichText::new("Axis / Style:")
                             .size(10.0)
                             .color(p.text_dim),
                     );

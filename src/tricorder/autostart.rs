@@ -137,7 +137,7 @@ pub fn build_linux_autostart_desktop(cmd: &[String]) -> String {
         "[Desktop Entry]\n\
          Type=Application\n\
          Version=1.0\n\
-         Name=RustyTrace OG\n\
+         Name=RustyTrace\n\
          Comment=Network monitor, firewall control & System Tricorder\n\
          Exec={}\n\
          Icon=rustytrace\n\
@@ -267,7 +267,7 @@ pub fn set_os_autostart(
                 )
             };
             if let Err(e) = rc.ok() {
-                return Err(format!("Registry-Schlüssel konnte nicht geöffnet werden: {e}"));
+                return Err(format!("Could not open registry key: {e}"));
             }
             let set_rc = unsafe {
                 RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
@@ -277,7 +277,7 @@ pub fn set_os_autostart(
             }
             set_rc
                 .ok()
-                .map_err(|e| format!("Autostart-Wert konnte nicht gespeichert werden: {e}"))?;
+                .map_err(|e| format!("Could not save autostart entry: {e}"))?;
         } else {
             let mut hkey = HKEY::default();
             if unsafe {
@@ -338,7 +338,7 @@ pub fn set_os_autostart(
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (enabled, mode, open_tricorder);
-        Err("Autostart wird auf dieser Plattform nicht unterstützt.".to_string())
+        Err("Autostart is not supported on this platform.".to_string())
     }
 }
 

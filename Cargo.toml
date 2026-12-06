@@ -1,8 +1,8 @@
 [package]
 name = "rustytrace"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
-description = "Cross-platform network monitoring, per-app/per-IP firewall control, and TMOG-inspired system monitor in pure Rust"
+description = "Cross-platform network monitor, per-app/per-IP kernel firewall, and system monitor"
 authors = ["RustyTrace"]
 license = "MIT"
 readme = "README.md"

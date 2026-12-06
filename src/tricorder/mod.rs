@@ -1,4 +1,4 @@
-//! Pure-Rust port of System Tricorder v2.7.9 integrated into RustyTrace OG.
+//! Integrated System Tricorder module for RustyTrace.
 //!
 //! Includes:
 //! - Total configuration sanitization & atomic JSON persistence (`config`)
@@ -21,6 +21,5 @@ pub mod telemetry;
 pub mod tray;
 pub mod updater;
 
-pub const TRICORDER_VERSION: &str = "2.7.9";
 pub const CONFIG_VERSION: &str = "1.0";
 pub const ROW_BREAK: &str = "__row__";

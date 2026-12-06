@@ -1,4 +1,4 @@
-//! Integrated System Tricorder v2.7.9 interactive dashboard tab (pure Rust / egui).
+//! Integrated System Tricorder interactive dashboard tab.
 //!
 //! Renders at 30 FPS from `TricorderEngine` with:
 //! - Customisable free-form row grid (drag-and-drop left/right insert, `+` row append,
@@ -37,7 +37,7 @@ use crate::tricorder::updater::{UpdateChecker, UpdateStatus};
 use crate::telemetry::history::{
     format_age_short, format_span_label, log_age_to_u, LogTimeSeries,
 };
-use crate::tricorder::{ROW_BREAK, TRICORDER_VERSION};
+use crate::tricorder::ROW_BREAK;
 use crate::types::{current_timestamp_ms, GraphStyle, TimeAxisMode, TricorderTimeWindow};
 use crate::ui::app::NavView;
 use crate::ui::charts::{
@@ -306,7 +306,6 @@ struct TricorderColors {
     drop_text: Color32,
     edit_accent: Color32,
     title_green: Color32,
-    version_green: Color32,
     text_primary: Color32,
     text_muted: Color32,
     text_dim: Color32,
@@ -335,7 +334,6 @@ impl TricorderColors {
                 drop_text: parse_hex_color("#5ec282"),
                 edit_accent: parse_hex_color("#ffdd55"),
                 title_green: parse_hex_color("#00ff88"),
-                version_green: parse_hex_color("#00c868"),
                 text_primary: parse_hex_color("#e6edf3"),
                 text_muted: parse_hex_color("#a3adb8"),
                 text_dim: parse_hex_color("#8590a0"),
@@ -360,7 +358,6 @@ impl TricorderColors {
                 drop_text: parse_hex_color("#2f5d42"),
                 edit_accent: parse_hex_color("#7a5800"),
                 title_green: parse_hex_color("#006e3a"),
-                version_green: parse_hex_color("#006132"),
                 text_primary: parse_hex_color("#18202a"),
                 text_muted: parse_hex_color("#3d4854"),
                 text_dim: parse_hex_color("#4c5866"),
@@ -385,7 +382,6 @@ impl TricorderColors {
                 drop_text: ensure_contrast(app.green, app.bg, 4.6),
                 edit_accent: ensure_contrast(app.amber, app.card_alt, 4.6),
                 title_green: ensure_contrast(app.green, app.bg, 4.6),
-                version_green: ensure_contrast(app.green, app.bg, 4.6),
                 text_primary: app.text,
                 text_muted: app.text_muted,
                 text_dim: app.text_dim,
@@ -578,7 +574,7 @@ impl TricorderViewState {
             {
                 hist.push_at(m.cpu_total_percent, now_ms);
                 *display_text = format!("{}%", hist.latest() as u32);
-                *detail = format!("CPU Gesamt: {:.1}%", m.cpu_total_percent);
+                *detail = format!("CPU Total: {:.1}%", m.cpu_total_percent);
             }
         }
         if let Some(tile) = self.tiles.get_mut("ram") {
@@ -1066,13 +1062,13 @@ impl TricorderViewState {
             crate::app_icon::paint_logo(ui, icon_r);
             let mut src_info = vec!["PDH 30 FPS".to_string()];
             if self.adlx_active {
-                src_info.push("AMD ADLX aktiv".to_string());
+                src_info.push("AMD ADLX".to_string());
             }
             if self.nvml_active {
-                src_info.push("NVIDIA NVML aktiv".to_string());
+                src_info.push("NVIDIA NVML".to_string());
             }
             icon_resp.on_hover_text(format!(
-                "System Tricorder v{TRICORDER_VERSION} (Rust)\nFrames: {}\nQuellen: {}",
+                "System Tricorder\nFrames: {}\nSources: {}",
                 self.metric_frames,
                 src_info.join(" · ")
             ));
@@ -1083,12 +1079,6 @@ impl TricorderViewState {
                         .font(prop(22.0))
                         .strong()
                         .color(tc.title_green),
-                );
-                ui.label(
-                    egui::RichText::new(format!("v{TRICORDER_VERSION}"))
-                        .font(mono(13.0))
-                        .strong()
-                        .color(tc.version_green),
                 );
             }
 
@@ -1162,9 +1152,9 @@ impl TricorderViewState {
 
                 // Focus Mode button (hide/show RustyTrace chrome)
                 let focus_tip = if self.config.focus_mode {
-                    "RustyTrace Sidebar & Topbar wieder einblenden"
+                    "Show sidebar and top bar"
                 } else {
-                    "Fokus-Modus: Nur System Tricorder anzeigen"
+                    "Focus mode: show only System Tricorder"
                 };
                 if tc_toolbar_button(
                     ui,
@@ -1190,9 +1180,9 @@ impl TricorderViewState {
                     )
                     .width(82.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut picked, TricorderThemeMode::Dark, "Darkmode");
-                        ui.selectable_value(&mut picked, TricorderThemeMode::Light, "Lightmode");
-                        ui.selectable_value(&mut picked, TricorderThemeMode::Auto, "App-Theme");
+                        ui.selectable_value(&mut picked, TricorderThemeMode::Dark, "Dark");
+                        ui.selectable_value(&mut picked, TricorderThemeMode::Light, "Light");
+                        ui.selectable_value(&mut picked, TricorderThemeMode::Auto, "App Theme");
                     });
                 if picked != prev_mode {
                     self.config.set_theme_mode(picked);
@@ -1220,7 +1210,7 @@ impl TricorderViewState {
                             ui.set_min_width(148.0);
                             for &w in TricorderTimeWindow::ALL {
                                 let lbl = if w == TricorderTimeWindow::Live3s {
-                                    format!("{} (Std)", w.label())
+                                    format!("{} (default)", w.label())
                                 } else {
                                     w.label().to_string()
                                 };
@@ -1229,7 +1219,7 @@ impl TricorderViewState {
                         })
                         .response
                         .on_hover_text(format!(
-                            "Zeitfenster: {}\nZeitstempel-basiert mit Peak-Erhalt (3s / 30s / 120s / 5m / Log TMOG).",
+                            "Time window: {}\nTimestamp-accurate with peak preservation.",
                             picked_win.label()
                         ));
                     if picked_win != prev_win {
@@ -1263,10 +1253,10 @@ impl TricorderViewState {
                         );
                         p.galley(text_pos, galley, pill_fg);
                         resp.on_hover_text(format!(
-                            "Logarithmische Sitzungsansicht ({span_lbl})\n\
-                             • Linie: zeitgewichteter Durchschnitt (Avg — ruhig & ohne Spalten-Springen)\n\
-                             • Schleier: echte Spitzenwerte (Peak-Erhalt)\n\
-                             • Gestrichelte Linie: Übergang Live-Detail (0–{} s) ↔ gestauchte Historie",
+                            "Logarithmic session view ({span_lbl})\n\
+                             • Line: time-weighted average\n\
+                             • Band: peak values\n\
+                             • Dashed marker: 0–{} s live detail vs. compressed history",
                             TRICORDER_LOG_KNEE_SECS as u32
                         ));
                     }
@@ -1282,15 +1272,15 @@ impl TricorderViewState {
                         let _ = self.config.save_default();
                     }
 
-                    // 1-click view switcher to TMOG Performance Oscilloscope
+                    // 1-click view switcher to Performance Oscilloscope
                     if tc_toolbar_button(
                         ui,
                         tc,
-                        if compact { "" } else { "TMOG" },
+                        if compact { "" } else { "Perf" },
                         false,
                         VecIcon::Oscilloscope,
                     )
-                    .on_hover_text("Zur TMOG Performance-Ansicht (großes Oszilloskop) wechseln")
+                    .on_hover_text("Switch to Performance view")
                     .clicked()
                     {
                         events.navigate_to = Some(NavView::Performance);
@@ -1306,7 +1296,7 @@ impl TricorderViewState {
                         false,
                         VecIcon::None,
                     )
-                    .on_hover_text("Werkslayout & Zeilenhöhe (75px) wiederherstellen")
+                    .on_hover_text("Restore default layout & row height (75 px)")
                     .clicked()
                     {
                         let (ord, hid) =
@@ -1322,7 +1312,7 @@ impl TricorderViewState {
 
                     // › = shorter rows (-30px)
                     if tc_toolbar_button(ui, tc, "›", false, VecIcon::None)
-                        .on_hover_text("Mindest-Zeilenhöhe verringern (-30 px)")
+                        .on_hover_text("Decrease minimum row height (-30 px)")
                         .clicked()
                     {
                         self.config.min_row_h = (self.config.min_row_h - 30)
@@ -1333,13 +1323,13 @@ impl TricorderViewState {
                     let rh_lbl = if compact {
                         format!("{}px", self.config.min_row_h)
                     } else {
-                        format!("Zeilenhöhe {}px", self.config.min_row_h)
+                        format!("Row height {}px", self.config.min_row_h)
                     };
                     ui.label(egui::RichText::new(rh_lbl).font(mono(10.0)).color(tc.text_dim));
 
                     // ‹ = taller rows (+30px)
                     if tc_toolbar_button(ui, tc, "‹", false, VecIcon::None)
-                        .on_hover_text("Mindest-Zeilenhöhe vergrößern (+30 px)")
+                        .on_hover_text("Increase minimum row height (+30 px)")
                         .clicked()
                     {
                         self.config.min_row_h = (self.config.min_row_h + 30)
@@ -1360,7 +1350,7 @@ impl TricorderViewState {
                         "+ Add Tile".to_string()
                     };
                     if tc_toolbar_button(ui, tc, &add_label, false, VecIcon::None)
-                        .on_hover_text("Ausgeblendete Kacheln wiederherstellen")
+                        .on_hover_text("Restore hidden tiles")
                         .clicked()
                     {
                         self.add_modal.selected.clear();
@@ -1372,7 +1362,7 @@ impl TricorderViewState {
                 let edit_label = match (compact, self.edit_mode) {
                     (true, true) => "OK",
                     (true, false) => "Edit",
-                    (false, true) => "Fertig",
+                    (false, true) => "Done",
                     (false, false) => "Edit Layout",
                 };
                 if tc_toolbar_button(
@@ -1386,7 +1376,7 @@ impl TricorderViewState {
                         VecIcon::Pencil
                     },
                 )
-                .on_hover_text("Kacheln verschieben; per Rechtsklick Farbe über RGB/HEX wählen")
+                .on_hover_text("Drag tiles to reorder; right-click a tile for custom RGB/HEX color")
                 .clicked()
                 {
                     self.edit_mode = !self.edit_mode;
@@ -1399,15 +1389,15 @@ impl TricorderViewState {
                 }
 
                 if !(compact && self.edit_mode) {
-                    // Optionen button
+                    // Options button
                     if tc_toolbar_button(
                         ui,
                         tc,
-                        if compact { "" } else { "Optionen" },
+                        if compact { "" } else { "Options" },
                         false,
                         VecIcon::Gear,
                     )
-                    .on_hover_text("System-Tray-, Autostart- und Layout-Optionen")
+                    .on_hover_text("System tray, autostart, and layout options")
                     .clicked()
                     {
                         self.open_options_modal();
@@ -1416,14 +1406,14 @@ impl TricorderViewState {
                     // Update button
                     let busy = self.updater.is_busy();
                     let upd_txt = if busy {
-                        if compact { "..." } else { "Prüfe..." }
+                        if compact { "..." } else { "Checking..." }
                     } else if compact {
                         ""
                     } else {
                         "Update"
                     };
                     if tc_toolbar_button(ui, tc, upd_txt, false, VecIcon::Download)
-                        .on_hover_text("Nach Git-Updates für RustyTrace OG suchen")
+                        .on_hover_text("Check Git remote for updates")
                         .clicked()
                     {
                         self.show_update_modal = true;
@@ -1455,7 +1445,7 @@ impl TricorderViewState {
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Alle Kacheln ausgeblendet — klicke auf 'Edit Layout' → '+ Add Tile'",
+                "All tiles hidden — click 'Edit Layout' → '+ Add Tile'",
                 prop(12.5),
                 tc.text_muted,
             );
@@ -1472,7 +1462,7 @@ impl TricorderViewState {
             (allocated_h - drop_zone_count as f32 * drop_zone_h - total_gaps).max(0.0);
         let equal_share = (avail_for_rows / n_rows as f32).floor();
 
-        // Scale-to-fit surface (matches System Tricorder v2.7.9): every active row fits inside
+        // Scale-to-fit surface: every active row fits inside
         // the viewport with zero scrollbars. Only fall back to vertical scrolling if a huge
         // row count compresses individual rows below 34 px.
         let min_readable = 34.0_f32;
@@ -1621,7 +1611,7 @@ impl TricorderViewState {
                                 rn_fg,
                             );
                             if rn_resp
-                                .on_hover_text("Zeilenumbruch vor dieser Kachel umschalten")
+                                .on_hover_text("Toggle row break before this tile")
                                 .clicked()
                             {
                                 rowbreak_req = Some(tid.clone());
@@ -1640,7 +1630,7 @@ impl TricorderViewState {
                                 mono(11.5),
                                 Color32::WHITE,
                             );
-                            if x_resp.on_hover_text("Kachel ausblenden").clicked() {
+                            if x_resp.on_hover_text("Hide tile").clicked() {
                                 hide_req = Some(tid.clone());
                             }
 
@@ -2061,7 +2051,7 @@ impl TricorderViewState {
                         ui.separator();
                         if ui
                             .button(
-                                egui::RichText::new("Farbe ändern … (RGB / HEX)")
+                                egui::RichText::new("Change color… (RGB / HEX)")
                                     .font(prop(11.5))
                                     .color(tc.text_primary),
                             )
@@ -2075,7 +2065,7 @@ impl TricorderViewState {
                             .add_enabled(
                                 has_custom,
                                 egui::Button::new(
-                                    egui::RichText::new("↺  Standardfarbe")
+                                    egui::RichText::new("↺  Default color")
                                         .font(prop(11.5))
                                         .color(if has_custom {
                                             tc.text_primary
@@ -2093,7 +2083,7 @@ impl TricorderViewState {
                         ui.separator();
                         if ui
                             .button(
-                                egui::RichText::new("↵  Zeilenumbruch umschalten")
+                                egui::RichText::new("↵  Toggle row break")
                                     .font(prop(11.0))
                                     .color(tc.text_primary),
                             )
@@ -2105,7 +2095,7 @@ impl TricorderViewState {
                         }
                         if ui
                             .button(
-                                egui::RichText::new("×  Kachel ausblenden")
+                                egui::RichText::new("×  Hide tile")
                                     .font(prop(11.0))
                                     .color(ensure_contrast(
                                         parse_hex_color("#ff6666"),
@@ -2161,7 +2151,7 @@ impl TricorderViewState {
             })
             .collect();
 
-        egui::Window::new("Add Tiles — System Tricorder")
+        egui::Window::new("Add Tiles")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2170,12 +2160,12 @@ impl TricorderViewState {
             .show(ctx, |ui| {
                 if hidden_list.is_empty() {
                     ui.label(
-                        egui::RichText::new("Alle Kacheln sind bereits sichtbar.")
+                        egui::RichText::new("All tiles are already visible.")
                             .color(tc.text_muted),
                     );
                 } else {
                     ui.label(
-                        egui::RichText::new("Kacheln zum Wiederherstellen auswählen:")
+                        egui::RichText::new("Select tiles to restore:")
                             .font(prop(11.5))
                             .strong()
                             .color(tc.text_muted),
@@ -2197,12 +2187,12 @@ impl TricorderViewState {
                         });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.small_button("Alle auswählen").clicked() {
+                        if ui.small_button("Select all").clicked() {
                             for (tid, _) in &hidden_list {
                                 self.add_modal.selected.insert(tid.clone());
                             }
                         }
-                        if ui.small_button("Keine").clicked() {
+                        if ui.small_button("None").clicked() {
                             self.add_modal.selected.clear();
                         }
                     });
@@ -2219,7 +2209,7 @@ impl TricorderViewState {
                     {
                         apply = true;
                     }
-                    if ui.button("Abbrechen").clicked() {
+                    if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
                 });
@@ -2265,7 +2255,7 @@ impl TricorderViewState {
         let mut apply_hex: Option<String> = None;
         let mut reset_default = false;
 
-        egui::Window::new(format!("Kachelfarbe auswählen — {}", modal.tile_name))
+        egui::Window::new(format!("Tile Color — {}", modal.tile_name))
             .open(&mut keep_open)
             .collapsible(false)
             .resizable(false)
@@ -2368,7 +2358,7 @@ impl TricorderViewState {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "Hinweis: Eigene RGB/HEX-Farben bleiben gespeichert; Text & Linien werden bei geringem Kontrast automatisch lesbar angepasst.",
+                        "Custom colors are saved as-is; low-contrast text and lines are adjusted at render time.",
                     )
                     .font(prop(9.5))
                     .color(tc.text_dim),
@@ -2377,15 +2367,15 @@ impl TricorderViewState {
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!modal.hex_error, egui::Button::new("Übernehmen"))
+                        .add_enabled(!modal.hex_error, egui::Button::new("Apply"))
                         .clicked()
                     {
                         apply_hex = Some(format_hex_color(modal.color));
                     }
-                    if ui.button("↺ Standardfarbe").clicked() {
+                    if ui.button("↺ Default color").clicked() {
                         reset_default = true;
                     }
-                    if ui.button("Abbrechen").clicked() {
+                    if ui.button("Cancel").clicked() {
                         cancel_color = true;
                     }
                 });
@@ -2399,14 +2389,14 @@ impl TricorderViewState {
             self.persist_layout(true);
             events.toast = Some((
                 true,
-                format!("Farbe für '{}' auf {hex} gesetzt", modal.tile_name),
+                format!("Set '{}' color to {hex}", modal.tile_name),
             ));
         } else if reset_default {
             self.config.tile_colors.remove(&modal.tile_id);
             self.persist_layout(true);
             events.toast = Some((
                 true,
-                format!("Standardfarbe für '{}' wiederhergestellt", modal.tile_name),
+                format!("Restored default color for '{}'", modal.tile_name),
             ));
         } else if keep_open {
             self.color_modal = Some(modal);
@@ -2434,7 +2424,7 @@ impl TricorderViewState {
         let legacy_path = TricorderConfig::legacy_home_path();
         let legacy_exists = legacy_path.as_ref().is_some_and(|p| p.is_file());
 
-        egui::Window::new("Optionen — System Tricorder")
+        egui::Window::new("Tricorder Options")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2442,23 +2432,23 @@ impl TricorderViewState {
             .min_width(420.0)
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("System-Tray")
+                    egui::RichText::new("System Tray")
                         .font(prop(12.5))
                         .strong()
                         .color(tc.title_green),
                 );
                 ui.checkbox(
                     &mut self.options_modal.minimize_to_tray,
-                    "Beim Minimieren in den System-Tray ausblenden",
+                    "Hide to system tray when minimized",
                 );
                 ui.checkbox(
                     &mut self.options_modal.close_to_tray,
-                    "Beim Schließen (×) in den System-Tray minimieren",
+                    "Minimize to system tray on close (×)",
                 );
                 if !tray_avail {
                     ui.label(
                         egui::RichText::new(
-                            "Hinweis: Auf diesem System wurde aktuell kein nativer System-Tray erkannt.",
+                            "Note: No native system tray detected on this platform.",
                         )
                         .font(prop(10.5))
                         .color(ensure_contrast(
@@ -2478,13 +2468,13 @@ impl TricorderViewState {
                 );
                 ui.checkbox(
                     &mut self.options_modal.autostart,
-                    format!("Mit {} starten", autostart_platform_label()),
+                    format!("Start with {}", autostart_platform_label()),
                 );
 
                 ui.add_enabled_ui(self.options_modal.autostart, |ui| {
                     ui.indent("tc_autostart_indent", |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Startmodus:");
+                            ui.label("Start mode:");
                             egui::ComboBox::from_id_salt("tc_autostart_mode_cb")
                                 .selected_text(self.options_modal.autostart_mode.label())
                                 .width(205.0)
@@ -2500,7 +2490,7 @@ impl TricorderViewState {
                         });
                         ui.checkbox(
                             &mut self.options_modal.autostart_open_tricorder,
-                            "Direkt im System-Tricorder-Reiter starten (--view tricorder)",
+                            "Open directly in System Tricorder (--view tricorder)",
                         );
                     });
                 });
@@ -2508,18 +2498,18 @@ impl TricorderViewState {
                 let tray_on =
                     self.options_modal.minimize_to_tray || self.options_modal.close_to_tray;
                 let hint = if !self.options_modal.autostart {
-                    "RustyTrace startet nicht automatisch beim Anmelden."
+                    "RustyTrace does not start automatically at login."
                 } else {
                     match self.options_modal.autostart_mode {
-                        AutostartMode::Maximized => "Startet automatisch als maximiertes Fenster.",
+                        AutostartMode::Maximized => "Starts automatically as a maximized window.",
                         AutostartMode::Minimized if tray_on => {
-                            "Startet direkt im System-Tray, ohne das Fenster anzuzeigen."
+                            "Starts hidden directly in the system tray."
                         }
                         AutostartMode::Minimized => {
-                            "Startet minimiert in der Taskleiste. Aktiviere eine Tray-Option oben, um direkt im System-Tray zu starten."
+                            "Starts minimized to the taskbar. Enable a tray option above to start hidden in the tray."
                         }
                         AutostartMode::Normal => {
-                            "Startet automatisch mit der zuletzt gespeicherten Fensterposition."
+                            "Starts automatically at the last saved window position."
                         }
                     }
                 };
@@ -2528,13 +2518,13 @@ impl TricorderViewState {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("Graph-Darstellung (Standard: Tricorder Classic · 3s)")
+                    egui::RichText::new("Graph Style (default: Tricorder Classic · 3s)")
                         .font(prop(11.5))
                         .strong()
                         .color(tc.title_green),
                 );
                 ui.horizontal(|ui| {
-                    ui.label("Graph-Stil:");
+                    ui.label("Style:");
                     graph_style_picker(
                         ui,
                         "tc_opt_graph_style_cb",
@@ -2543,14 +2533,14 @@ impl TricorderViewState {
                         140.0,
                     );
                     ui.add_space(6.0);
-                    ui.label("Zeitfenster:");
+                    ui.label("Window:");
                     egui::ComboBox::from_id_salt("tc_opt_time_win_cb")
                         .selected_text(self.options_modal.time_window.label())
                         .width(126.0)
                         .show_ui(ui, |ui| {
                             for &w in TricorderTimeWindow::ALL {
                                 let lbl = if w == TricorderTimeWindow::Live3s {
-                                    format!("{} (Std)", w.label())
+                                    format!("{} (default)", w.label())
                                 } else {
                                     w.label().to_string()
                                 };
@@ -2560,7 +2550,7 @@ impl TricorderViewState {
                 });
                 if (self.options_modal.graph_style != GraphStyle::TricorderClassic
                     || self.options_modal.time_window != TricorderTimeWindow::Live3s)
-                    && ui.small_button("↺ Graph-Standard wiederherstellen").clicked()
+                    && ui.small_button("↺ Reset graph defaults").clicked()
                 {
                     self.options_modal.graph_style = GraphStyle::TricorderClassic;
                     self.options_modal.time_window = TricorderTimeWindow::Live3s;
@@ -2569,14 +2559,14 @@ impl TricorderViewState {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.label(
-                    egui::RichText::new("Layout & Farben (kompatibel mit ~/.tricorder_layout.json)")
+                    egui::RichText::new("Layout & Colors (compatible with ~/.tricorder_layout.json)")
                         .font(prop(11.5))
                         .strong()
                         .color(tc.text_primary),
                 );
                 ui.label(
                     egui::RichText::new(format!(
-                        "RustyTrace-Layout: {}",
+                        "Layout file: {}",
                         TricorderConfig::rustytrace_path().display()
                     ))
                     .font(mono(9.5))
@@ -2588,21 +2578,21 @@ impl TricorderViewState {
                             legacy_exists,
                             egui::Button::new("Import ~/.tricorder_layout.json"),
                         )
-                        .on_hover_text("Liest Kachel-Reihenfolge, Farben & Zeilenhöhe aus ~/.tricorder_layout.json (nur lesend)")
+                        .on_hover_text("Read tile order, colors, and row height from ~/.tricorder_layout.json")
                         .clicked()
                     {
                         import_legacy = true;
                     }
                     if ui
                         .button("Export ~/.tricorder_layout.json")
-                        .on_hover_text("Schreibt aktuelles Layout & Farben in ~/.tricorder_layout.json")
+                        .on_hover_text("Write current layout and colors to ~/.tricorder_layout.json")
                         .clicked()
                     {
                         export_legacy = true;
                     }
                 });
                 if !self.config.tile_colors.is_empty()
-                    && ui.small_button("↺ Alle eigenen Kachelfarben zurücksetzen").clicked()
+                    && ui.small_button("↺ Reset all custom tile colors").clicked()
                 {
                     reset_colors = true;
                 }
@@ -2623,7 +2613,7 @@ impl TricorderViewState {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "CLI-Flags: --start-normal · --start-maximized · --start-minimized · --start-tray · --view tricorder",
+                        "CLI flags: --start-normal · --start-maximized · --start-minimized · --start-tray · --view tricorder",
                     )
                     .font(mono(9.0))
                     .color(tc.text_dim),
@@ -2634,7 +2624,7 @@ impl TricorderViewState {
                     if ui.button("OK").clicked() {
                         save_clicked = true;
                     }
-                    if ui.button("Abbrechen").clicked() {
+                    if ui.button("Cancel").clicked() {
                         cancel_opt = true;
                     }
                 });
@@ -2649,7 +2639,7 @@ impl TricorderViewState {
                 self.reload_layout_from_config(imported);
                 events.toast = Some((
                     true,
-                    "Layout & Farben aus ~/.tricorder_layout.json importiert".to_string(),
+                    "Imported layout & colors from ~/.tricorder_layout.json".to_string(),
                 ));
             }
         }
@@ -2659,11 +2649,11 @@ impl TricorderViewState {
                     Ok(()) => {
                         events.toast = Some((
                             true,
-                            "Layout nach ~/.tricorder_layout.json exportiert".to_string(),
+                            "Exported layout to ~/.tricorder_layout.json".to_string(),
                         ));
                     }
                     Err(e) => {
-                        self.options_modal.error_text = Some(format!("Export fehlgeschlagen: {e}"));
+                        self.options_modal.error_text = Some(format!("Export failed: {e}"));
                     }
                 }
             }
@@ -2671,7 +2661,7 @@ impl TricorderViewState {
         if reset_colors {
             self.config.tile_colors.clear();
             self.persist_layout(true);
-            events.toast = Some((true, "Alle Kachelfarben zurückgesetzt".to_string()));
+            events.toast = Some((true, "All custom tile colors reset".to_string()));
         }
 
         if save_clicked {
@@ -2701,12 +2691,12 @@ impl TricorderViewState {
                     self.config.time_window = self.options_modal.time_window;
                     let _ = self.config.save_default();
                     events.tray_config_changed = true;
-                    events.toast = Some((true, "Tricorder-Optionen gespeichert".to_string()));
+                    events.toast = Some((true, "Tricorder options saved".to_string()));
                     open = false;
                 }
                 Err(e) => {
                     self.options_modal.error_text =
-                        Some(format!("Autostart konnte nicht konfiguriert werden:\n{e}"));
+                        Some(format!("Could not configure autostart:\n{e}"));
                 }
             }
         }
@@ -2722,7 +2712,7 @@ impl TricorderViewState {
         let mut open = true;
         let mut close_upd = false;
         let status = self.updater.status();
-        egui::Window::new("RustyTrace / System Tricorder Update")
+        egui::Window::new("Check for Updates")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2731,18 +2721,18 @@ impl TricorderViewState {
             .show(ctx, |ui| {
                 match status {
                     UpdateStatus::Idle => {
-                        ui.label("Bereit zur Update-Prüfung.");
+                        ui.label("Ready to check for updates.");
                     }
                     UpdateStatus::Checking => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Prüfe Git-Remote auf neue Commits…");
+                            ui.label("Checking Git remote for new commits…");
                         });
                     }
                     UpdateStatus::Pulling => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Führe git pull --ff-only --autostash aus…");
+                            ui.label("Running git pull --ff-only --autostash…");
                         });
                     }
                     UpdateStatus::Result {
@@ -2765,7 +2755,7 @@ impl TricorderViewState {
                             if can_pull && ui.button("Git Pull (--ff-only)").clicked() {
                                 self.updater.start_pull();
                             }
-                            if ui.button("Erneut prüfen").clicked() {
+                            if ui.button("Check again").clicked() {
                                 self.updater.start_check();
                             }
                         });
@@ -2774,13 +2764,13 @@ impl TricorderViewState {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "Dein Tricorder-Layout (tricorder_layout.json) wird bei Updates niemals überschrieben.",
+                        "Your layout (tricorder_layout.json) is preserved across updates.",
                     )
                     .font(prop(9.5))
                     .color(tc.text_dim),
                 );
                 ui.separator();
-                if ui.button("Schließen").clicked() {
+                if ui.button("Close").clicked() {
                     close_upd = true;
                 }
             });
@@ -2832,9 +2822,9 @@ fn build_tile_registry(
     // Row 1: CPU + RAM + CPU Power
     b.reg(
         "cpu_total".to_string(),
-        "CPU Gesamt".to_string(),
+        "CPU Total".to_string(),
         TileKind::Metric {
-            title: "CPU Gesamt".to_string(),
+            title: "CPU Total".to_string(),
             default_hex: "#00d4ff".to_string(),
             hist: SparkHistory::new(HISTORY_LEN_3S),
             display_text: "0%".to_string(),
@@ -2858,9 +2848,9 @@ fn build_tile_registry(
     if hw.supports_cpu_power_tile {
         b.reg(
             "cpu_power".to_string(),
-            "CPU · Leistungsaufnahme".to_string(),
+            "CPU · Power".to_string(),
             TileKind::Power {
-                title: "CPU · Leistungsaufnahme".to_string(),
+                title: "CPU · Power".to_string(),
                 default_hex: "#ffcc00".to_string(),
                 baseline_watts: 250.0,
                 peak_watts: 250.0,
@@ -2932,9 +2922,9 @@ fn build_tile_registry(
             );
             b.reg(
                 format!("gpu_{gi}_power"),
-                format!("{sn} · Leistungsaufnahme"),
+                format!("{sn} · Power"),
                 TileKind::Power {
-                    title: format!("{sn} · Leistungsaufnahme"),
+                    title: format!("{sn} · Power"),
                     default_hex: pal[2].to_string(),
                     baseline_watts: 350.0,
                     peak_watts: 350.0,
@@ -3445,7 +3435,7 @@ fn paint_tile(
             let val_str = match *last_watts {
                 Some(w) if w >= 100.0 => format!("{w:.0} W"),
                 Some(w) => format!("{w:.1} W"),
-                None => "k.A.".to_string(),
+                None => "N/A".to_string(),
             };
             let val_g = painter.layout_no_wrap(val_str, mono(val_fs), accent_col);
             let eff_scale = if window.is_logarithmic() {
@@ -3838,7 +3828,7 @@ fn tile_tooltip(entry: &TileEntry) -> String {
             ..
         } => match *last_watts {
             Some(w) => format!("{title}: {w:.1} W\nSkala: {peak_watts:.0} W"),
-            None => format!("{title}: k.A. (Sensor auf diesem System nicht verfügbar)"),
+            None => format!("{title}: N/A (sensor unavailable on this system)"),
         },
         TileKind::Gpu3dCompute {
             gpu_name,
@@ -3909,7 +3899,7 @@ fn paint_row_append_zone(
         p.text(inner.center(), Align2::CENTER_CENTER, "+", mono(13.0), tc.drop_text);
     }
     if !dragging {
-        resp.on_hover_text("Kachel hierher ziehen, um sie an das Ende dieser Zeile anzuhängen");
+        resp.on_hover_text("Drop a tile here to append it to this row");
     }
     hovered
 }

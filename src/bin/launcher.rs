@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
-//! Lightweight GUI launcher for RustyTrace OG (no console/terminal flash).
+//! Lightweight GUI launcher for RustyTrace (no console/terminal window).
 //!
 //! Place the compiled `RustyTrace.exe` in the repository root (next to `target/`).
 //! Double-clicking it resolves the freshest local build (`target/release/rustytrace.exe`,
@@ -27,24 +27,24 @@ fn main() -> ExitCode {
         Ok(p) => p,
         Err(e) => {
             show_error(&format!(
-                "Launcher-Pfad konnte nicht ermittelt werden:\n{e}"
+                "Could not determine launcher path:\n{e}"
             ));
             return ExitCode::from(1);
         }
     };
     let Some(launcher_dir) = current_exe.parent() else {
-        show_error("Launcher-Verzeichnis konnte nicht ermittelt werden.");
+        show_error("Could not determine launcher directory.");
         return ExitCode::from(1);
     };
 
     let Some(target) = resolve_target_exe(launcher_dir, Some(&current_exe)) else {
         show_error(&format!(
-            "Kein RustyTrace-Build gefunden.\n\n\
-             Ordner:\n{}\n\n\
-             Gesucht:\n\
+            "No RustyTrace build found.\n\n\
+             Directory:\n{}\n\n\
+             Searched:\n\
              • target\\release\\{TARGET_BIN_NAME}\n\
              • target\\debug\\{TARGET_BIN_NAME}\n\n\
-             Bitte zuerst 'cargo build --release' ausführen.",
+             Run 'cargo build --release' first.",
             launcher_dir.display(),
         ));
         return ExitCode::from(1);
@@ -176,7 +176,7 @@ fn spawn_detached(target: &Path, work_dir: &Path, args: &[OsString]) -> Result<(
         .map(|_| ())
         .map_err(|e| {
             format!(
-                "RustyTrace konnte nicht gestartet werden:\n{}\n\nFehler: {e}",
+                "Could not start RustyTrace:\n{}\n\nError: {e}",
                 target.display()
             )
         })
@@ -226,9 +226,9 @@ fn launch_target(target: &Path, work_dir: &Path, plan: &LaunchPlan) -> Result<()
         return Ok(());
     }
     Err(format!(
-        "RustyTrace konnte nicht mit Administratorrechten gestartet werden:\n{}\n\n\
-         ShellExecuteW-Code: {code}\n\
-         Tipp: Für den Start ohne Admin-Rechte '--no-elevate' übergeben.",
+        "Could not start RustyTrace with Administrator privileges:\n{}\n\n\
+         ShellExecuteW code: {code}\n\
+         Tip: Pass '--no-elevate' to start without admin rights.",
         target.display()
     ))
 }

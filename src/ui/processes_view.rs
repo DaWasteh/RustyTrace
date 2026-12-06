@@ -106,7 +106,7 @@ pub fn render(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button("Run Task...")
-                    .on_hover_text("Neuen Prozess / Befehl starten (Ctrl+Shift+R)")
+                    .on_hover_text("Run a new process or command (Ctrl+Shift+R)")
                     .clicked()
                 {
                     *open_run_dialog = true;
@@ -793,7 +793,7 @@ fn render_inspector(
                             }
                         } else if ui
                             .small_button("End Tree")
-                            .on_hover_text("Prozess und alle Kindprozesse rekursiv beenden")
+                            .on_hover_text("Terminate process and all child processes")
                             .clicked()
                         {
                             state.confirm_tree_pid = Some(pr.pid);
@@ -838,7 +838,7 @@ fn render_inspector(
                         });
                     if ui
                         .small_button("Affinity...")
-                        .on_hover_text("CPU-Kern-Affinität (P/E-Cores) festlegen")
+                        .on_hover_text("Set CPU core affinity")
                         .clicked()
                     {
                         if let Some((pm, sm)) = crate::platform::get_process_affinity(pr.pid) {
@@ -863,7 +863,7 @@ fn render_inspector(
                     if !pr.is_self {
                         if ui
                             .small_button("EcoQoS On")
-                            .on_hover_text("Windows Efficiency Mode (EcoQoS + Idle Priority) aktivieren")
+                            .on_hover_text("Enable Windows Efficiency Mode (EcoQoS + Idle priority)")
                             .clicked()
                         {
                             hub.send(HubCommand::ProcessSetEfficiency {
@@ -874,7 +874,7 @@ fn render_inspector(
                         }
                         if ui
                             .small_button("Eco Off")
-                            .on_hover_text("Efficiency Mode deaktivieren (Normal QoS)")
+                            .on_hover_text("Disable Efficiency Mode (normal QoS)")
                             .clicked()
                         {
                             hub.send(HubCommand::ProcessSetEfficiency {

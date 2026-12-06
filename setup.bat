@@ -37,7 +37,7 @@ echo.
 echo [1/3] Building RustyTrace...
 cargo build --release
 if %errorLevel% neq 0 (
-    echo [ERROR] Build failed!
+    echo [ERROR] Build failed.
     pause
     exit /b 1
 )
@@ -77,15 +77,15 @@ powershell -Command "$shell = New-Object -ComObject WScript.Shell; $shortcut = $
 
 echo.
 echo ============================================
-echo   Setup Complete!
+echo   Setup Complete
 echo ============================================
 echo.
 echo RustyTrace is now installed and configured:
-echo   - Double-click RustyTrace.exe (no terminal window!) or any .rtrace file
+echo   - Double-click RustyTrace.exe or any .rtrace file to launch
 echo   - Admin rights will be requested automatically via UAC
 echo   - A Start Menu shortcut has been created
 echo.
 echo To start monitoring, run RustyTrace.exe (or start.bat)
-echo To uninstall, run: rustytrace --uninstall-assoc
+echo To uninstall file association, run: RustyTrace.exe --uninstall-assoc
 echo.
 pause

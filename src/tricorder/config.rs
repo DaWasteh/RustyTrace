@@ -54,9 +54,9 @@ impl TricorderThemeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            TricorderThemeMode::Dark => "Darkmode",
-            TricorderThemeMode::Light => "Lightmode",
-            TricorderThemeMode::Auto => "App-Theme",
+            TricorderThemeMode::Dark => "Dark",
+            TricorderThemeMode::Light => "Light",
+            TricorderThemeMode::Auto => "App Theme",
         }
     }
 }
@@ -82,9 +82,9 @@ impl AutostartMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            AutostartMode::Normal => "Normal (letzte Position)",
-            AutostartMode::Maximized => "Maximiert",
-            AutostartMode::Minimized => "Minimiert",
+            AutostartMode::Normal => "Normal (last position)",
+            AutostartMode::Maximized => "Maximized",
+            AutostartMode::Minimized => "Minimized",
         }
     }
 

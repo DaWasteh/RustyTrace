@@ -1,4 +1,4 @@
-//! Extended TMOG System Views:
+//! System management and hardware views:
 //! - App History (cumulative per-app CPU/RAM/Disk/Network/IPs)
 //! - Services (Windows SCM / Linux systemd / macOS launchctl)
 //! - Startup Apps (Registry Run + StartupApproved / XDG autostart / LaunchAgents)
@@ -892,7 +892,7 @@ pub fn render_hardware_and_benchmarks(
                 ui,
                 p,
                 "Integrated Hardware Benchmarks",
-                Some("runs off UI thread; temp disk files are auto-deleted"),
+                Some("runs in background; temp files are deleted automatically"),
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {

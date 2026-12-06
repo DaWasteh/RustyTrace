@@ -1,4 +1,4 @@
-//! TMOG-inspired Winamp-style floating always-on-top compact Mini-Mode telemetry strip!
+//! Compact always-on-top mini-mode telemetry strip.
 use crate::telemetry::history::LogSeriesSnapshot;
 use crate::telemetry::TelemetrySnapshot;
 use crate::types::{GraphStyle, RuleAction, TimeAxisMode};

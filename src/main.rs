@@ -1,8 +1,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
-/// RustyTrace OG — Main Entry Point
+/// RustyTrace — Main Entry Point
 ///
-/// Pure Rust cross-platform network monitoring, per-app & per-IP firewall control
-/// (Windows WFP, Ubuntu/Linux nftables + cgroup v2, macOS pf), and TMOG-inspired Task Manager.
+/// Cross-platform network monitor, per-app & per-IP firewall controller
+/// (Windows WFP, Linux nftables + cgroup v2, macOS pf), and system monitor.
 ///
 /// Usage:
 ///     rustytrace                    Run GUI application
@@ -127,7 +127,7 @@ fn main() -> error::Result<()> {
 
     let diag = rustytrace::diagnostics::runtime_info();
     info!(
-        "RustyTrace OG v{} starting (pid={}, elevated={}, debug={}, log_level={}, log={})",
+        "RustyTrace v{} starting (pid={}, elevated={}, debug={}, log_level={}, log={})",
         diag.version,
         diag.pid,
         diag.elevated,
@@ -294,11 +294,12 @@ fn parse_theme_kind(s: &str) -> Option<rustytrace::ThemeKind> {
 }
 
 fn print_usage() {
-    println!("RustyTrace OG v{} — Network Monitor, Firewall Control & Task Manager", env!("CARGO_PKG_VERSION"));
+    println!("RustyTrace v{} — Network Monitor, Firewall & System Monitor", env!("CARGO_PKG_VERSION"));
     println!();
     println!("Usage:");
     println!("  rustytrace                    Run GUI application");
-    println!("  rustytrace --view tricorder   Open directly in the System Tricorder tab");
+    println!("  rustytrace --view <name>      Open a specific view (dashboard, graph, connections, rules, tricorder, ...)");
+    println!("  rustytrace --theme <name>     Override theme (obsidian, phosphor, amber, blueprint, light)");
     println!("  rustytrace --start-normal     Start with last saved window placement");
     println!("  rustytrace --start-maximized  Start maximized (--maximized)");
     println!("  rustytrace --start-minimized  Start minimized or in system tray (--minimized)");
@@ -533,7 +534,7 @@ fn run_verify_firewall_cli() -> error::Result<()> {
         std::process::exit(1);
     }
 
-    println!("ALL LIVE KERNEL FIREWALL CHECKS PASSED (0 orphan filters left)!");
+    println!("All firewall checks passed (0 leftover filters).");
     Ok(())
 }
 
@@ -583,7 +584,7 @@ fn setup_windows_console(args: &[String], want_debug_console: bool) -> bool {
             return true;
         }
         if want_debug_console && AllocConsole() != 0 {
-            let title: Vec<u16> = "RustyTrace OG — Debug Console\0".encode_utf16().collect();
+            let title: Vec<u16> = "RustyTrace — Debug Console\0".encode_utf16().collect();
             let _ = SetConsoleTitleW(title.as_ptr());
             return true;
         }
@@ -739,11 +740,11 @@ fn run_gui(
     startup_mode: Option<rustytrace::tricorder::autostart::StartupMode>,
 ) -> error::Result<()> {
     let title = if trace_file.is_some() {
-        "RustyTrace OG — Trace Viewer"
+        "RustyTrace — Trace Viewer"
     } else if rustytrace::winmanifest::is_elevated() {
-        "RustyTrace OG — Network Control, Task Manager & Tricorder [ADMIN]"
+        "RustyTrace — Network & System Monitor [Admin]"
     } else {
-        "RustyTrace OG — Network Control, Task Manager & Tricorder"
+        "RustyTrace — Network & System Monitor"
     };
 
     let tc_cfg = rustytrace::tricorder::config::TricorderConfig::load_default();
@@ -844,7 +845,7 @@ fn run_gui(
         }
         info!("Initializing eframe GUI with renderer={renderer:?}");
         match eframe::run_native(
-            "RustyTrace OG",
+            "RustyTrace",
             native_options,
             Box::new(move |cc| {
                 Ok(Box::new(ui::app::RustyTraceApp::new_with_startup(
@@ -880,11 +881,11 @@ fn run_gui(
     error!("All GUI renderers failed: {final_msg}");
     if capture_tour.is_none() {
         rustytrace::diagnostics::show_fatal_error_dialog(
-            "RustyTrace OG — Startfehler (Renderer)",
+            "RustyTrace — Startup Error (Renderer)",
             &format!(
-                "Die grafische Oberfläche konnte nicht gestartet werden:\n{final_msg}\n\n\
-                 Log-Datei:\n{}\n\n\
-                 Tipp: Teste 'RustyTrace.exe --debug --renderer glow'.",
+                "Failed to start the graphical interface:\n{final_msg}\n\n\
+                 Log file:\n{}\n\n\
+                 Tip: Try 'RustyTrace.exe --debug --renderer glow'.",
                 rustytrace::diagnostics::log_file_path().display()
             ),
         );
