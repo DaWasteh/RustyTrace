@@ -2,7 +2,7 @@
 
 > Pure Rust cross-platform **Network Monitor & Per-App/Per-IP Kernel Firewall**, unified with a **TMOG-inspired Task Manager** and the full **System Tricorder v2.7.9** 30 FPS hardware dashboard — native GPU-accelerated `egui` UI with zero Electron or Python runtime overhead.
 
-![Version](https://img.shields.io/badge/version-1.0.0-4da3ff?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.0.1-4da3ff?style=flat-square)
 ![Rust](https://img.shields.io/badge/rust-pure%20Rust%20(2021)-orange?style=flat-square)
 ![Tricorder](https://img.shields.io/badge/tricorder-v2.7.9%20integrated-00ff88?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)

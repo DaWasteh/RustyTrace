@@ -140,7 +140,7 @@ pub fn build_linux_autostart_desktop(cmd: &[String]) -> String {
          Name=RustyTrace OG\n\
          Comment=Network monitor, firewall control & System Tricorder\n\
          Exec={}\n\
-         Icon=utilities-system-monitor\n\
+         Icon=rustytrace\n\
          Terminal=false\n\
          Categories=Utility;System;\n\
          X-GNOME-Autostart-enabled=true\n",
@@ -201,6 +201,28 @@ pub fn macos_launch_agent_path() -> PathBuf {
         .join("Library")
         .join("LaunchAgents")
         .join(format!("{MACOS_LAUNCH_AGENT_LABEL}.plist"))
+}
+
+/// Install the embedded 256×256 PNG logo into the user's XDG hicolor icon theme on Linux.
+#[cfg(target_os = "linux")]
+fn install_linux_app_icon() {
+    let base = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")));
+    let Some(data_home) = base else {
+        return;
+    };
+    let dir = data_home.join("icons").join("hicolor").join("256x256").join("apps");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let icon_path = dir.join("rustytrace.png");
+        let tmp = dir.join("rustytrace.png.tmp");
+        if std::fs::write(&tmp, crate::app_icon::RUSTYTRACE_PNG_BYTES).is_ok() {
+            let _ = std::fs::rename(&tmp, &icon_path);
+        }
+    }
 }
 
 /// Register or remove RustyTrace's per-user login autostart entry.
@@ -285,6 +307,7 @@ pub fn set_os_autostart(
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
+            install_linux_app_icon();
             let content = build_linux_autostart_desktop(&autostart_command(&exe, mode, open_tricorder));
             let tmp = target.with_extension("tmp");
             std::fs::write(&tmp, content).map_err(|e| e.to_string())?;

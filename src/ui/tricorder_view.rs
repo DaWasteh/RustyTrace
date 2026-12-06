@@ -1061,9 +1061,9 @@ impl TricorderViewState {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 7.0;
 
-            // Circular Tricorder Emblem Icon
+            // RustyTrace logo emblem
             let (icon_r, icon_resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-            paint_tricorder_emblem(ui.painter(), icon_r, tc);
+            crate::app_icon::paint_logo(ui, icon_r);
             let mut src_info = vec!["PDH 30 FPS".to_string()];
             if self.adlx_active {
                 src_info.push("AMD ADLX aktiv".to_string());
@@ -4420,39 +4420,6 @@ fn tc_toolbar_button(
         );
     }
     resp
-}
-
-fn paint_tricorder_emblem(p: &egui::Painter, rect: Rect, tc: &TricorderColors) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.48;
-    p.circle_filled(c, r, parse_hex_color("#0e1320"));
-    p.circle_stroke(c, r, Stroke::new(2.0_f32, tc.title_green));
-    p.circle_stroke(c, r - 3.2, Stroke::new(1.0_f32, with_alpha(tc.cpu_header, 140)));
-
-    // Stylized dual oscilloscope pulse inside the emblem
-    let offsets: &[(f32, f32)] = &[
-        (-0.62, 0.08),
-        (-0.38, 0.08),
-        (-0.22, -0.35),
-        (-0.04, 0.40),
-        (0.14, -0.46),
-        (0.30, 0.22),
-        (0.46, 0.02),
-        (0.62, 0.02),
-    ];
-    let pts: Vec<Pos2> = offsets
-        .iter()
-        .map(|&(ox, oy)| Pos2::new(c.x + ox * r, c.y + oy * r))
-        .collect();
-    p.add(Shape::line(pts, Stroke::new(1.9_f32, tc.cpu_header)));
-    let pts2: Vec<Pos2> = offsets
-        .iter()
-        .map(|&(ox, oy)| Pos2::new(c.x + ox * r, c.y + oy * r * 0.45 + r * 0.16))
-        .collect();
-    p.add(Shape::line(
-        pts2,
-        Stroke::new(1.2_f32, with_alpha(parse_hex_color("#ff007f"), 200)),
-    ));
 }
 
 fn paint_vec_icon(p: &egui::Painter, r: Rect, icon: VecIcon, col: Color32) {

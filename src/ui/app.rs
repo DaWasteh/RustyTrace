@@ -1757,12 +1757,8 @@ impl eframe::App for RustyTraceApp {
             .show(ctx, |ui| {
                 // Brand mark
                 ui.horizontal(|ui| {
-                    let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                    let painter = ui.painter();
-                    painter.rect_filled(logo_r, Rounding::same(6.0), with_alpha(p.accent, 36));
-                    painter.rect_stroke(logo_r, Rounding::same(6.0), Stroke::new(1.4_f32, p.accent));
-                    painter.circle_filled(logo_r.center(), 4.5, p.accent);
-                    painter.circle_stroke(logo_r.center(), 8.5, Stroke::new(1.1_f32, with_alpha(p.green, 190)));
+                    let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                    crate::app_icon::paint_logo(ui, logo_r);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(

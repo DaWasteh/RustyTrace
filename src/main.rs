@@ -593,34 +593,94 @@ fn setup_windows_console(args: &[String], want_debug_console: bool) -> bool {
 
 #[cfg(windows)]
 fn install_file_association() {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let exe_path = env::current_exe().expect("Failed to get executable path");
-    let exe_escaped = exe_path.to_string_lossy().replace('\\', "\\\\");
-    let reg_script = format!(
-        "Windows Registry Editor Version 5.00\r\n\r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\.rtrace]\r\n\
-@=\"RustyTrace.Trace\"\r\n\
-\"Content Type\"=\"application/json\"\r\n\r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\RustyTrace.Trace]\r\n\
-@=\"RustyTrace Network Trace\"\r\n\r\n\
-[HKEY_CURRENT_USER\\Software\\Classes\\RustyTrace.Trace\\shell\\open\\command]\r\n\
-@=\"\\\"{exe_escaped}\\\" \\\"%1\\\"\"\r\n"
-    );
-    let tmp = env::temp_dir().join("rustytrace_assoc.reg");
-    if std::fs::write(&tmp, reg_script).is_ok() {
-        let out = Command::new("reg.exe")
-            .args(["import", tmp.to_str().unwrap_or("")])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => println!("Installed .rtrace file association."),
-            Ok(o) => eprintln!("reg.exe failed: {}", String::from_utf8_lossy(&o.stderr)),
-            Err(e) => eprintln!("Failed to run reg.exe: {e}"),
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let to_wide = |s: &str| -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let set_reg_sz = |subkey: &str, name: Option<&str>, value: &str| -> Result<(), String> {
+        let sk_w = to_wide(subkey);
+        let mut hkey = HKEY::default();
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sk_w.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .ok()
+            .map_err(|e| format!("RegCreateKeyExW({subkey}): {e}"))?;
         }
-        let _ = std::fs::remove_file(&tmp);
+        let val_w = to_wide(value);
+        let bytes =
+            unsafe { std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2) };
+        let name_w = name.map(to_wide);
+        let name_ptr = name_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
+        let rc = unsafe { RegSetValueExW(hkey, name_ptr, Some(0), REG_SZ, Some(bytes)) };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        rc.ok()
+            .map_err(|e| format!("RegSetValueExW({subkey}): {e}"))
+    };
+
+    let exe_path = match env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed to get executable path: {e}");
+            return;
+        }
+    };
+    let exe_str = exe_path.to_string_lossy();
+    let open_cmd = format!("\"{exe_str}\" \"%1\"");
+    let default_icon = format!("\"{exe_str}\",0");
+
+    let steps = [
+        (r"Software\Classes\.rtrace", None, "RustyTrace.Trace"),
+        (
+            r"Software\Classes\.rtrace",
+            Some("Content Type"),
+            "application/json",
+        ),
+        (
+            r"Software\Classes\RustyTrace.Trace",
+            None,
+            "RustyTrace Network Trace",
+        ),
+        (
+            r"Software\Classes\RustyTrace.Trace\DefaultIcon",
+            None,
+            default_icon.as_str(),
+        ),
+        (
+            r"Software\Classes\RustyTrace.Trace\shell\open\command",
+            None,
+            open_cmd.as_str(),
+        ),
+    ];
+    for (sk, name, val) in steps {
+        if let Err(e) = set_reg_sz(sk, name, val) {
+            eprintln!("Failed to install .rtrace file association: {e}");
+            return;
+        }
     }
+    println!("Installed .rtrace file association.");
 }
 
 #[cfg(not(windows))]
@@ -630,21 +690,24 @@ fn install_file_association() {
 
 #[cfg(windows)]
 fn uninstall_file_association() {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let reg_script = "Windows Registry Editor Version 5.00\r\n\r\n\
-[-HKEY_CURRENT_USER\\Software\\Classes\\.rtrace]\r\n\
-[-HKEY_CURRENT_USER\\Software\\Classes\\RustyTrace.Trace]\r\n";
-    let tmp = env::temp_dir().join("rustytrace_unassoc.reg");
-    if std::fs::write(&tmp, reg_script).is_ok() {
-        let _ = Command::new("reg.exe")
-            .args(["import", tmp.to_str().unwrap_or("")])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let _ = std::fs::remove_file(&tmp);
-        println!("Removed .rtrace file association.");
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+
+    for subkey in [
+        r"Software\Classes\.rtrace",
+        r"Software\Classes\RustyTrace.Trace",
+    ] {
+        let sk_w: Vec<u16> = OsStr::new(subkey)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sk_w.as_ptr()));
+        }
     }
+    println!("Removed .rtrace file association.");
 }
 
 #[cfg(not(windows))]
@@ -688,6 +751,9 @@ fn run_gui(
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([640.0, 360.0])
         .with_title(title);
+    if let Some(icon) = rustytrace::app_icon::viewport_icon_data() {
+        vp = vp.with_icon(icon);
+    }
 
     if capture_tour.is_none() {
         if let Some(ref w) = tc_cfg.window {

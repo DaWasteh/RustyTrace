@@ -35,8 +35,10 @@ pub fn render(
         .show(ctx, |ui| {
             // Compact title / drag header
             ui.horizontal(|ui| {
+                let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                crate::app_icon::paint_logo(ui, logo_r);
                 ui.label(
-                    egui::RichText::new("◆ RUSTYTRACE OG")
+                    egui::RichText::new("RUSTYTRACE")
                         .font(mono(10.5))
                         .strong()
                         .color(p.accent),

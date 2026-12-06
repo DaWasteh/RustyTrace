@@ -189,12 +189,12 @@ mod win_impl {
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
         DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW,
         GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
         IsWindowVisible, IsZoomed, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
         SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-        GWL_EXSTYLE, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_MAXIMIZE,
+        GWL_EXSTYLE, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_MAXIMIZE,
         SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WINDOW_EX_STYLE,
         WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
         WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
@@ -236,7 +236,7 @@ mod win_impl {
             return false;
         }
         let title = String::from_utf16_lossy(&buf[..len as usize]);
-        title.starts_with("RustyTrace OG")
+        title.starts_with("RustyTrace")
     }
 
     fn find_process_main_hwnd() -> Option<HWND> {
@@ -290,6 +290,9 @@ mod win_impl {
         let Some(hwnd) = cached_or_find_main_hwnd() else {
             return;
         };
+        unsafe {
+            crate::app_icon::win32::apply_window_icons(hwnd);
+        }
         let dwm_w = to_wide_null("dwmapi.dll");
         let Ok(dll) = (unsafe { LoadLibraryW(PCWSTR(dwm_w.as_ptr())) }) else {
             return;
@@ -310,50 +313,6 @@ mod win_impl {
         unsafe {
             let _ = FreeLibrary(dll);
         }
-    }
-
-    /// Build a crisp 16×16 32-bit BGRA Tricorder emblem icon (`#0a0a0f` disc + `#00ff88`/`#00d4ff` pulse).
-    unsafe fn create_tricorder_icon() -> Option<HICON> {
-        const W: usize = 16;
-        const H: usize = 16;
-        let mut xor_bits = vec![0u8; W * H * 4];
-        let mut and_bits = vec![0u8; (W / 8) * H];
-        let wave_y: [f32; W] = [
-            8.0, 8.0, 8.0, 6.0, 10.5, 4.0, 12.0, 7.5, 8.0, 5.5, 9.5, 8.0, 8.0, 8.0, 8.0, 8.0,
-        ];
-        for y in 0..H {
-            for x in 0..W {
-                let dx = x as f32 - 7.5;
-                let dy = y as f32 - 7.5;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let off = (y * W + x) * 4;
-                if dist > 7.4 {
-                    xor_bits[off..off + 4].copy_from_slice(&[0, 0, 0, 0]);
-                    and_bits[y * 2 + (x / 8)] |= 1 << (7 - (x % 8));
-                } else if dist >= 6.1 {
-                    // Neon emerald ring (#00ff88 -> BGRA 0x88, 0xff, 0x00, 0xff)
-                    xor_bits[off..off + 4].copy_from_slice(&[0x88, 0xff, 0x00, 0xff]);
-                } else if (y as f32 - wave_y[x]).abs() <= 1.05 && (2..=13).contains(&x) {
-                    // Cyan oscilloscope pulse (#00d4ff -> BGRA 0xff, 0xd4, 0x00, 0xff)
-                    xor_bits[off..off + 4].copy_from_slice(&[0xff, 0xd4, 0x00, 0xff]);
-                } else {
-                    // Dark disc (#0c1018 -> BGRA)
-                    xor_bits[off..off + 4].copy_from_slice(&[0x18, 0x10, 0x0c, 0xff]);
-                }
-            }
-        }
-        let hinst = GetModuleHandleW(None).ok();
-        CreateIcon(
-            hinst.map(Into::into),
-            W as i32,
-            H as i32,
-            1,
-            32,
-            and_bits.as_ptr(),
-            xor_bits.as_ptr(),
-        )
-        .ok()
-        .filter(|h| !h.is_invalid())
     }
 
     fn emit(action: TrayAction) {
@@ -482,7 +441,11 @@ mod win_impl {
         }
 
         pub fn capture_main_window(&self) {
-            let _ = cached_or_find_main_hwnd();
+            if let Some(hwnd) = cached_or_find_main_hwnd() {
+                unsafe {
+                    crate::app_icon::win32::apply_window_icons(hwnd);
+                }
+            }
         }
 
         pub fn set_hidden_flag(&self, hidden: bool) {
@@ -532,7 +495,7 @@ mod win_impl {
                         hwnd_arc.store(hwnd.0 as isize, Ordering::SeqCst);
                         TRAY_HWND_GLOBAL.store(hwnd.0 as isize, Ordering::SeqCst);
 
-                        let custom_icon = create_tricorder_icon();
+                        let custom_icon = crate::app_icon::win32::load_tray_icon();
                         let icon = custom_icon
                             .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
                             .unwrap_or_default();

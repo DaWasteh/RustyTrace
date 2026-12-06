@@ -2,6 +2,7 @@
 ///
 /// Cross-platform pure Rust network traffic monitor, per-app/per-IP kernel firewall controller
 /// (Windows WFP, Linux nftables + cgroup v2, macOS pf), and TMOG-inspired system monitor.
+pub mod app_icon;
 pub mod config;
 pub mod core;
 pub mod diagnostics;
