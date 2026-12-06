@@ -907,43 +907,86 @@ pub fn strip_ipv6_scope(ip: &str) -> &str {
     ip.split('%').next().unwrap_or(ip)
 }
 
-/// Resolve a domain name to all currently known IP addresses (from local cache + OS resolver).
+/// Resolve a domain pattern to known IP addresses:
+/// - `/regex/flags`: matches cached DNS domains only (offline, never queries OS resolver)
+/// - `=exact.com`: strict exact match in cache + OS resolver lookup
+/// - `*.wild.com`: strict subdomain match in cache (does not block bare apex domain)
+/// - `example.com`: suffix match (exact + subdomains) in cache + OS resolver lookup
 pub fn resolve_domain_ips(domain: &str) -> Vec<IpAddr> {
-    let clean = domain
-        .trim()
-        .trim_start_matches("*.")
-        .trim_end_matches('.')
-        .to_lowercase();
-    if clean.is_empty() {
+    let raw = domain.trim();
+    if raw.is_empty() {
         return Vec::new();
     }
 
     let mut out: Vec<IpAddr> = Vec::new();
+    let mut push_unique = |ip: IpAddr| {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    };
 
-    // 1. Check cached DNS entries (exact + subdomain matches)
+    if let Some((body, _)) = crate::suffix_trie::parse_regex_literal(raw) {
+        if let Ok(re) = regex::Regex::new(&format!("(?i){body}")) {
+            if let Ok(dcache) = DOMAIN_TO_IPS_CACHE.read() {
+                for (dom, ips) in dcache.iter() {
+                    if re.is_match(dom) {
+                        for ip_s in ips {
+                            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+                                push_unique(ip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if raw.starts_with('/') {
+        return out;
+    }
+
+    let (is_exact, is_wildcard, stripped) = if let Some(rest) = raw.strip_prefix('=') {
+        (true, false, rest)
+    } else if let Some(rest) = raw.strip_prefix("*.") {
+        (false, true, rest)
+    } else {
+        (false, false, raw)
+    };
+    let clean = stripped.trim().trim_matches('.').to_lowercase();
+    if clean.is_empty() {
+        return out;
+    }
+    let dot_suffix = format!(".{clean}");
+
+    // 1. Check cached DNS entries according to pattern semantics
     if let Ok(dcache) = DOMAIN_TO_IPS_CACHE.read() {
         for (dom, ips) in dcache.iter() {
-            if dom == &clean || dom.ends_with(&format!(".{clean}")) {
+            let matched = if is_exact {
+                dom == &clean
+            } else if is_wildcard {
+                dom.ends_with(&dot_suffix)
+            } else {
+                dom == &clean || dom.ends_with(&dot_suffix)
+            };
+            if matched {
                 for ip_s in ips {
                     if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                        if !out.contains(&ip) {
-                            out.push(ip);
-                        }
+                        push_unique(ip);
                     }
                 }
             }
         }
     }
 
-    // 2. Ask OS resolver via ToSocketAddrs
-    if let Ok(addrs) = (clean.as_str(), 0u16).to_socket_addrs() {
-        for sa in addrs {
-            let ip = match sa {
-                SocketAddr::V4(v4) => IpAddr::V4(*v4.ip()),
-                SocketAddr::V6(v6) => IpAddr::V6(*v6.ip()),
-            };
-            if !out.contains(&ip) {
-                out.push(ip);
+    // 2. Ask OS resolver for exact/suffix rules (skip bare apex resolution for strict `*.` wildcards)
+    if !is_wildcard {
+        if let Ok(addrs) = (clean.as_str(), 0u16).to_socket_addrs() {
+            for sa in addrs {
+                let ip = match sa {
+                    SocketAddr::V4(v4) => IpAddr::V4(*v4.ip()),
+                    SocketAddr::V6(v6) => IpAddr::V6(*v6.ip()),
+                };
+                push_unique(ip);
             }
         }
     }

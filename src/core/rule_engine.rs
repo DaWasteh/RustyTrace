@@ -358,14 +358,24 @@ impl AccessRule {
         if let Some(ref dom) = self.remote_domain {
             let trimmed = dom.trim();
             if !trimmed.is_empty() {
-                if trimmed.starts_with('/') && trimmed.len() >= 2 && trimmed[1..].contains('/') {
-                    // Regex domain patterns validated separately if compiled.
+                if trimmed.starts_with('/') {
+                    let Some((body, _)) = crate::suffix_trie::parse_regex_literal(trimmed) else {
+                        return Err(format!(
+                            "Invalid regex domain pattern '{trimmed}' (use /pattern/ or /pattern/i)"
+                        ));
+                    };
+                    regex::Regex::new(&format!("(?i){body}"))
+                        .map_err(|e| format!("Invalid regex domain pattern '{trimmed}': {e}"))?;
                 } else {
-                    let norm = trimmed
-                        .trim_start_matches('=')
-                        .trim_start_matches("*.")
-                        .trim_matches('.');
-                    if norm.is_empty() || norm.chars().any(char::is_whitespace) {
+                    let stripped = trimmed
+                        .strip_prefix('=')
+                        .or_else(|| trimmed.strip_prefix("*."))
+                        .unwrap_or(trimmed);
+                    let norm = stripped.trim().trim_matches('.');
+                    if norm.is_empty()
+                        || norm.chars().any(char::is_whitespace)
+                        || norm.contains('/')
+                    {
                         return Err(format!("Invalid remote domain pattern '{trimmed}'"));
                     }
                 }
@@ -457,19 +467,14 @@ impl AccessRule {
             }
         }
 
-        // 6. Remote domain match (exact or suffix/wildcard)
+        // 6. Remote domain match (`=exact`, `*.wildcard` strict subdomain, suffix, or `/regex/flags`)
         if let Some(ref raw_dom) = self.remote_domain {
-            let pat = raw_dom
-                .trim()
-                .trim_start_matches("*.")
-                .trim_end_matches('.')
-                .to_lowercase();
+            let pat = raw_dom.trim();
             if !pat.is_empty() {
                 let Some(actual) = q.remote_domain else {
                     return false;
                 };
-                let actual = actual.trim().trim_end_matches('.').to_lowercase();
-                if actual != pat && !actual.ends_with(&format!(".{pat}")) {
+                if !domain_pattern_matches(pat, actual) {
                     return false;
                 }
             }
@@ -720,6 +725,35 @@ impl RuleSet {
         rules.iter().find(|r| r.matches_flow(query)).cloned()
     }
 
+    /// Evaluate a flow and return ALL enabled, non-expired matching rules in priority order
+    /// (first element is the winning rule; subsequent elements are shadowed matches).
+    pub fn match_all_flows(&self, query: &FlowQuery<'_>) -> Vec<AccessRule> {
+        let rules = self.rules.read().unwrap();
+        rules
+            .iter()
+            .filter(|r| r.matches_flow(query))
+            .cloned()
+            .collect()
+    }
+
+    /// Swap priority (`rule_id`) between two existing rules and keep the list sorted.
+    pub fn swap_priority(&self, id_a: u32, id_b: u32) -> bool {
+        if id_a == id_b {
+            return false;
+        }
+        let mut rules = self.rules.write().unwrap();
+        let pos_a = rules.iter().position(|r| r.rule_id == id_a);
+        let pos_b = rules.iter().position(|r| r.rule_id == id_b);
+        if let (Some(ia), Some(ib)) = (pos_a, pos_b) {
+            rules[ia].rule_id = id_b;
+            rules[ib].rule_id = id_a;
+            rules.sort_by_key(|r| r.rule_id);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn get_rules(&self) -> Vec<AccessRule> {
         self.rules.read().unwrap().clone()
     }
@@ -808,6 +842,14 @@ impl RuleEngine {
 
     pub fn evaluate_flow(&self, query: &FlowQuery<'_>) -> Option<AccessRule> {
         self.rule_set.match_flow(query)
+    }
+
+    pub fn evaluate_all_matches(&self, query: &FlowQuery<'_>) -> Vec<AccessRule> {
+        self.rule_set.match_all_flows(query)
+    }
+
+    pub fn swap_rule_priority(&self, id_a: u32, id_b: u32) -> bool {
+        self.rule_set.swap_priority(id_a, id_b)
     }
 
     pub fn clear_rules(&self) {
@@ -919,6 +961,251 @@ impl RuleEngine {
 impl Default for RuleEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+static REGEX_RULE_CACHE: LazyLock<RwLock<std::collections::HashMap<String, regex::Regex>>> =
+    LazyLock::new(|| RwLock::new(std::collections::HashMap::new()));
+
+/// Match a domain against a rule pattern:
+/// - `/regex/flags`: case-insensitive regex match (compiled regexes are cached)
+/// - `=exact.com`: strict exact match (does NOT match subdomains)
+/// - `*.wild.com`: strict wildcard match (requires at least one subdomain label)
+/// - `example.com`: suffix match (exact domain OR any subdomain)
+pub fn domain_pattern_matches(pattern: &str, actual: &str) -> bool {
+    let pat = pattern.trim();
+    let act = actual.trim().trim_matches('.').to_lowercase();
+    if pat.is_empty() || act.is_empty() {
+        return false;
+    }
+    if let Some((body, _)) = crate::suffix_trie::parse_regex_literal(pat) {
+        if let Ok(cache) = REGEX_RULE_CACHE.read() {
+            if let Some(re) = cache.get(body) {
+                return re.is_match(&act);
+            }
+        }
+        let Ok(compiled) = regex::Regex::new(&format!("(?i){body}")) else {
+            return false;
+        };
+        let hit = compiled.is_match(&act);
+        if let Ok(mut cache) = REGEX_RULE_CACHE.write() {
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(body.to_string(), compiled);
+        }
+        return hit;
+    }
+    if pat.starts_with('/') {
+        return false;
+    }
+    if let Some(exact) = pat.strip_prefix('=') {
+        let clean = exact.trim().trim_matches('.').to_lowercase();
+        return !clean.is_empty() && act == clean;
+    }
+    if let Some(wild) = pat.strip_prefix("*.") {
+        let clean = wild.trim().trim_matches('.').to_lowercase();
+        return !clean.is_empty() && act.ends_with(&format!(".{clean}"));
+    }
+    let clean = pat.trim_matches('.').to_lowercase();
+    !clean.is_empty() && (act == clean || act.ends_with(&format!(".{clean}")))
+}
+
+/// Canonical deduplication key for importing / merging firewall rules.
+pub fn rule_dedup_key(r: &AccessRule) -> String {
+    let app = if r.is_global_app() {
+        "*".to_string()
+    } else {
+        r.process_path.trim().replace('/', "\\").to_lowercase()
+    };
+    let ip = r
+        .parsed_ip_target()
+        .map(|t| t.to_canonical())
+        .or_else(|| r.remote_ip.as_deref().map(|s| s.trim().to_lowercase()))
+        .unwrap_or_default();
+    let dom = r
+        .remote_domain
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    let port = match (r.remote_port, r.remote_port_end) {
+        (Some(s), Some(e)) if e > s => format!("{s}-{e}"),
+        (Some(s), _) => s.to_string(),
+        _ => String::new(),
+    };
+    format!(
+        "{}|{:?}|{:?}|{:?}|{}|{}|{}",
+        app, r.action, r.direction, r.protocol, ip, dom, port
+    )
+}
+
+/// Detect enabled, non-expired rules that are shadowed or duplicated by an earlier
+/// (higher-priority, lower `rule_id`) enabled rule.
+pub fn detect_rule_conflicts(rules: &[AccessRule]) -> std::collections::HashMap<u32, Vec<String>> {
+    let now = current_timestamp_ms();
+    let mut active: Vec<&AccessRule> = rules
+        .iter()
+        .filter(|r| r.enabled && !r.is_expired_at(now))
+        .collect();
+    active.sort_by_key(|r| r.rule_id);
+
+    let mut out: std::collections::HashMap<u32, Vec<String>> = std::collections::HashMap::new();
+    for i in 0..active.len() {
+        let b = active[i];
+        for a in &active[..i] {
+            if rule_covers(a, b) {
+                let msg = if a.action == b.action {
+                    format!(
+                        "Duplicate/redundant — shadowed by rule #{} ({} {} → {})",
+                        a.rule_id,
+                        a.action,
+                        a.app_display(),
+                        a.target_summary()
+                    )
+                } else {
+                    format!(
+                        "CONFLICT ({} overridden) — shadowed by rule #{} ({} {} → {})",
+                        b.action,
+                        a.rule_id,
+                        a.action,
+                        a.app_display(),
+                        a.target_summary()
+                    )
+                };
+                out.entry(b.rule_id).or_default().push(msg);
+            }
+        }
+    }
+    out
+}
+
+fn rule_covers(a: &AccessRule, b: &AccessRule) -> bool {
+    app_covers(a, b)
+        && direction_covers(a.direction, b.direction)
+        && protocol_covers(a.protocol, b.protocol)
+        && port_covers(a, b)
+        && ip_covers(a, b)
+        && domain_covers(a, b)
+}
+
+fn app_covers(a: &AccessRule, b: &AccessRule) -> bool {
+    if a.is_global_app() {
+        return true;
+    }
+    if b.is_global_app() {
+        return false;
+    }
+    let ap = a.process_path.trim().replace('/', "\\").to_lowercase();
+    let bp = b.process_path.trim().replace('/', "\\").to_lowercase();
+    if ap.is_empty() || bp.is_empty() {
+        return false;
+    }
+    if ap == bp {
+        return true;
+    }
+    // Basename-only rule (`chrome.exe`) covers any full-path rule for that same executable name.
+    if !ap.contains('\\') && basename_of(&bp) == ap {
+        return true;
+    }
+    false
+}
+
+fn direction_covers(a: RuleDirection, b: RuleDirection) -> bool {
+    a == RuleDirection::Both || a == b
+}
+
+fn protocol_covers(a: RuleProtocol, b: RuleProtocol) -> bool {
+    a == RuleProtocol::Any || a == b
+}
+
+fn port_covers(a: &AccessRule, b: &AccessRule) -> bool {
+    let Some(a_start) = a.remote_port else {
+        return true;
+    };
+    let Some(b_start) = b.remote_port else {
+        return false;
+    };
+    let a_end = a.remote_port_end.unwrap_or(a_start);
+    let b_end = b.remote_port_end.unwrap_or(b_start);
+    a_start <= b_start && a_end >= b_end
+}
+
+fn ip_covers(a: &AccessRule, b: &AccessRule) -> bool {
+    if !a.has_remote_ip() {
+        return true;
+    }
+    let (Some(ta), Some(tb)) = (a.parsed_ip_target(), b.parsed_ip_target()) else {
+        return false;
+    };
+    match (ta, tb) {
+        (
+            IpTarget::V4 { prefix: pa, .. },
+            IpTarget::V4 {
+                addr: ab,
+                prefix: pb,
+            },
+        ) => pa <= pb && ta.matches_ip(IpAddr::V4(ab)),
+        (
+            IpTarget::V6 { prefix: pa, .. },
+            IpTarget::V6 {
+                addr: ab,
+                prefix: pb,
+            },
+        ) => pa <= pb && ta.matches_ip(IpAddr::V6(ab)),
+        _ => false,
+    }
+}
+
+fn domain_covers(a: &AccessRule, b: &AccessRule) -> bool {
+    let a_raw = a.remote_domain.as_deref().map(str::trim).unwrap_or("");
+    if a_raw.is_empty() {
+        return true;
+    }
+    let b_raw = b.remote_domain.as_deref().map(str::trim).unwrap_or("");
+    if b_raw.is_empty() {
+        return false;
+    }
+    if a_raw.eq_ignore_ascii_case(b_raw) {
+        return true;
+    }
+    // Do not attempt full regex containment equivalence; handle exact identity above & regex-vs-concrete.
+    if b_raw.starts_with('/') {
+        return false;
+    }
+    if a_raw.starts_with('/') {
+        if let Some(b_exact) = b_raw.strip_prefix('=') {
+            return domain_pattern_matches(a_raw, b_exact);
+        }
+        return false;
+    }
+    #[derive(Clone, Copy)]
+    enum DomKind {
+        Exact,
+        Wild,
+        Suffix,
+    }
+    let parse = |s: &str| -> (DomKind, String) {
+        if let Some(rest) = s.strip_prefix('=') {
+            (DomKind::Exact, rest.trim().trim_matches('.').to_lowercase())
+        } else if let Some(rest) = s.strip_prefix("*.") {
+            (DomKind::Wild, rest.trim().trim_matches('.').to_lowercase())
+        } else {
+            (DomKind::Suffix, s.trim().trim_matches('.').to_lowercase())
+        }
+    };
+    let (ka, da) = parse(a_raw);
+    let (kb, db) = parse(b_raw);
+    if da.is_empty() || db.is_empty() {
+        return false;
+    }
+    let same = da == db;
+    let b_sub_of_a = db.ends_with(&format!(".{da}"));
+    match (ka, kb) {
+        (DomKind::Exact, DomKind::Exact) => same,
+        (DomKind::Exact, _) => false,
+        (DomKind::Suffix, _) => same || b_sub_of_a,
+        (DomKind::Wild, DomKind::Wild) => same || b_sub_of_a,
+        (DomKind::Wild, DomKind::Exact | DomKind::Suffix) => b_sub_of_a,
     }
 }
 
@@ -1153,5 +1440,68 @@ created_at = 1700000000000
             ]),
             Some("TLS 1.2+".to_string())
         );
+    }
+
+    #[test]
+    fn test_domain_modes_conflicts_and_priority_swap() {
+        // Exact, strict wildcard, suffix, regex
+        assert!(domain_pattern_matches("=example.com", "example.com"));
+        assert!(!domain_pattern_matches("=example.com", "sub.example.com"));
+
+        assert!(!domain_pattern_matches("*.example.com", "example.com"));
+        assert!(domain_pattern_matches("*.example.com", "sub.example.com"));
+
+        assert!(domain_pattern_matches("example.com", "example.com"));
+        assert!(domain_pattern_matches("example.com", "a.b.example.com"));
+
+        assert!(domain_pattern_matches("/^ads\\d*\\./i", "ads42.tracker.io"));
+        assert!(!domain_pattern_matches("/^ads\\d*\\./i", "good.tracker.io"));
+
+        // Invalid regex must fail validation
+        let mut bad_re = AccessRule::default();
+        bad_re.rule_id = 1;
+        bad_re.process_path = "*".to_string();
+        bad_re.remote_domain = Some("/[unclosed/".to_string());
+        assert!(bad_re.validate().is_err());
+
+        // Evaluate all matches + conflict detection + priority swap
+        let engine = RuleEngine::new();
+        let mut r1 = AccessRule::default();
+        r1.rule_id = 1;
+        r1.process_path = "*".to_string();
+        r1.remote_domain = Some("tracker.io".to_string());
+        r1.action = RuleAction::Block;
+
+        let mut r2 = AccessRule::default();
+        r2.rule_id = 2;
+        r2.process_path = "chrome.exe".to_string();
+        r2.remote_domain = Some("=api.tracker.io".to_string());
+        r2.action = RuleAction::Allow;
+
+        engine.add_rule(r1, None);
+        engine.add_rule(r2, None);
+
+        let q = FlowQuery {
+            process_name: "chrome.exe",
+            process_path: r"C:\Apps\chrome.exe",
+            remote_ip: "198.51.100.10",
+            remote_port: 443,
+            remote_domain: Some("api.tracker.io"),
+            protocol: ProtocolType::Tcp,
+            direction: Direction::Outbound,
+        };
+        let all = engine.evaluate_all_matches(&q);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].rule_id, 1);
+        assert_eq!(all[0].action, RuleAction::Block);
+
+        let conflicts = detect_rule_conflicts(&engine.get_rules());
+        assert!(conflicts.contains_key(&2));
+        assert!(conflicts[&2][0].starts_with("CONFLICT"));
+
+        assert!(engine.swap_rule_priority(1, 2));
+        let all_after = engine.evaluate_all_matches(&q);
+        assert_eq!(all_after[0].action, RuleAction::Allow);
+        assert!(detect_rule_conflicts(&engine.get_rules()).is_empty());
     }
 }

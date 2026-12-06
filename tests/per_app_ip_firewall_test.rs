@@ -208,11 +208,58 @@ fn test_domain_wildcard_and_suffix_rule() {
             .is_some()
     };
 
-    assert!(check(Some("telemetry.example.com")));
+    // Strict subdomain wildcard (`*.`) requires at least one subdomain label.
+    assert!(!check(Some("telemetry.example.com")));
     assert!(check(Some("eu.telemetry.example.com")));
+    assert!(check(Some("a.b.telemetry.example.com")));
     assert!(!check(Some("nottelemetry.example.com")));
     assert!(!check(Some("example.com")));
     assert!(!check(None));
+
+    // Plain suffix rule matches both apex and subdomains.
+    let suffix_engine = RuleEngine::new();
+    let mut suf = AccessRule::new(2, "app.exe", RuleAction::Block);
+    suf.remote_domain = Some("telemetry.example.com".to_string());
+    assert!(suf.validate().is_ok());
+    suffix_engine.add_rule(suf, None);
+    let check_suf = |dom: Option<&str>| {
+        suffix_engine
+            .evaluate_flow(&FlowQuery {
+                process_name: "app.exe",
+                process_path: "app.exe",
+                remote_ip: "93.184.216.34",
+                remote_port: 443,
+                remote_domain: dom,
+                protocol: ProtocolType::Tcp,
+                direction: Direction::Outbound,
+            })
+            .is_some()
+    };
+    assert!(check_suf(Some("telemetry.example.com")));
+    assert!(check_suf(Some("eu.telemetry.example.com")));
+    assert!(!check_suf(Some("nottelemetry.example.com")));
+
+    // Exact rule (`=`) matches only the exact host.
+    let exact_engine = RuleEngine::new();
+    let mut ex = AccessRule::new(3, "app.exe", RuleAction::Block);
+    ex.remote_domain = Some("=telemetry.example.com".to_string());
+    assert!(ex.validate().is_ok());
+    exact_engine.add_rule(ex, None);
+    let check_ex = |dom: Option<&str>| {
+        exact_engine
+            .evaluate_flow(&FlowQuery {
+                process_name: "app.exe",
+                process_path: "app.exe",
+                remote_ip: "93.184.216.34",
+                remote_port: 443,
+                remote_domain: dom,
+                protocol: ProtocolType::Tcp,
+                direction: Direction::Outbound,
+            })
+            .is_some()
+    };
+    assert!(check_ex(Some("telemetry.example.com")));
+    assert!(!check_ex(Some("eu.telemetry.example.com")));
 }
 
 #[test]

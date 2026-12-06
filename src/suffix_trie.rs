@@ -1,23 +1,16 @@
-/// DomainSuffixTrie — Fast domain suffix matching
-///
-/// Inspired by PyGuardDNS's `DomainSuffixTrie` implementation.
-///
-/// A trie (prefix tree) that stores domain labels in REVERSE order,
-/// enabling O(k) suffix matching where k is the number of labels
-/// in the domain (typically 2-6 for most domains).
-///
-/// Example:
-/// ```
-/// use rustytrace::suffix_trie::DomainSuffixTrieSet;
-/// let mut trie = DomainSuffixTrieSet::new();
-/// trie.add_suffix("example.com");
-/// assert!(trie.check_block("www.example.com").is_some());
-/// assert!(trie.check_block("notexample.com").is_none());
-/// ```
+//! DomainSuffixTrie, RegexIndex & Blocklist Parser
+//!
+//! Inspired by `PyGuardDNS` (`DomainSuffixTrie` & `RegexIndex`).
+//!
+//! Stores domain labels in reverse order for `O(k)` matching where `k` is the label count
+//! (typically 2–6), with separate block, allow, and rewrite tries, strict exact vs suffix vs
+//! wildcard semantics, safe regex literal-bucket pre-filtering, and an offline parser for
+//! `hosts`, Adblock (`||domain^`), plain domain, and IP/CIDR blocklists.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 
-/// A node in the domain suffix trie
+/// A node in the reverse-label domain trie.
 #[derive(Debug, Default)]
 struct TrieNode {
     children: HashMap<String, TrieNode>,
@@ -30,27 +23,39 @@ impl TrieNode {
         Self::default()
     }
 
-    /// Add a domain to the trie
+    fn normalized_labels(domain: &str) -> Vec<String> {
+        domain
+            .trim()
+            .trim_matches('.')
+            .split('.')
+            .filter(|l| !l.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    }
+
     pub fn add(&mut self, domain: &str, value: Option<String>) {
+        let labels = Self::normalized_labels(domain);
+        if labels.is_empty() {
+            return;
+        }
         let mut node = self;
-        let labels: Vec<&str> = domain.split('.').filter(|l| !l.is_empty()).collect();
         for label in labels.iter().rev() {
-            let label = label.to_lowercase();
-            node = node.children.entry(label).or_insert_with(TrieNode::new);
+            node = node.children.entry(label.clone()).or_insert_with(TrieNode::new);
         }
         node.terminal = true;
         node.value = value;
     }
 
-    /// Match a domain against the trie, returning the matched domain suffix
-    pub fn match_domain(&self, domain: &str) -> Option<String> {
+    /// Suffix match: matches exact domain OR any subdomain (returns most specific terminal).
+    pub fn match_suffix(&self, domain: &str) -> Option<String> {
+        let labels = Self::normalized_labels(domain);
+        if labels.is_empty() {
+            return None;
+        }
         let mut best: Option<String> = None;
         let mut node = self;
-
-        let labels: Vec<&str> = domain.split('.').filter(|l| !l.is_empty()).collect();
         for label in labels.iter().rev() {
-            let label = label.to_lowercase();
-            node = match node.children.get(&label) {
+            node = match node.children.get(label) {
                 Some(n) => n,
                 None => break,
             };
@@ -58,75 +63,149 @@ impl TrieNode {
                 best = node.value.clone();
             }
         }
-
         best
     }
 
-    /// Check if a domain matches any entry in the trie
-    #[allow(dead_code)]
-    pub fn contains(&self, domain: &str) -> bool {
-        self.match_domain(domain).is_some()
+    /// Strict exact match: matches only when all labels match and the final node is terminal.
+    pub fn match_exact(&self, domain: &str) -> Option<String> {
+        let labels = Self::normalized_labels(domain);
+        if labels.is_empty() {
+            return None;
+        }
+        let mut node = self;
+        for label in labels.iter().rev() {
+            node = node.children.get(label)?;
+        }
+        if node.terminal {
+            node.value.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Strict wildcard match (`*.example.com`): requires at least one extra subdomain label
+    /// (`sub.example.com` matches, bare `example.com` does NOT).
+    pub fn match_wildcard(&self, domain: &str) -> Option<String> {
+        let labels = Self::normalized_labels(domain);
+        if labels.len() < 2 {
+            return None;
+        }
+        let mut best: Option<String> = None;
+        let mut node = self;
+        // Stop before consuming the leftmost label so at least one subdomain label remains.
+        for label in labels[1..].iter().rev() {
+            node = match node.children.get(label) {
+                Some(n) => n,
+                None => break,
+            };
+            if node.terminal {
+                best = node.value.clone();
+            }
+        }
+        best
     }
 }
 
-/// A domain suffix trie for efficient block/allow/rewrite lookups
+/// Separate reverse-label tries for block, allow, and rewrite lookups.
 ///
-/// Maintains separate tries for different rule types, enabling
-/// fast O(k) matching where k is the number of domain labels.
+/// Priority within `check_block`: exact > suffix > wildcard.
 #[derive(Debug, Default)]
 pub struct DomainSuffixTrieSet {
     exact: TrieNode,
     suffix: TrieNode,
     wildcard: TrieNode,
+    allow_exact: TrieNode,
+    allow_suffix: TrieNode,
+    allow_wildcard: TrieNode,
+    rewrite_exact: TrieNode,
+    rewrite_wildcard: TrieNode,
 }
 
 impl DomainSuffixTrieSet {
-    /// Create a new empty trie set
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add an exact match rule
+    /// Add a strict exact block rule (matches `domain`, NOT `sub.domain`).
     pub fn add_exact(&mut self, domain: &str) {
-        self.exact.add(domain, Some(domain.to_string()));
+        let clean = domain.trim().trim_start_matches('=');
+        if !clean.is_empty() {
+            self.exact.add(clean, Some(format!("={clean}")));
+        }
     }
 
-    /// Add a suffix match rule (matches subdomains)
+    /// Add a suffix block rule (matches `domain` and all subdomains).
     pub fn add_suffix(&mut self, domain: &str) {
-        self.suffix.add(domain, Some(domain.to_string()));
+        let clean = domain.trim();
+        if !clean.is_empty() {
+            self.suffix.add(clean, Some(clean.to_string()));
+        }
     }
 
-    /// Add a wildcard rule (e.g., "*.example.com")
+    /// Add a wildcard block rule (e.g. `"*.example.com"` — matches subdomains only).
     pub fn add_wildcard(&mut self, domain: &str) {
-        let clean = domain.strip_prefix('*').unwrap_or(domain);
-        self.wildcard.add(clean, Some(domain.to_string()));
+        let clean = domain
+            .trim()
+            .strip_prefix("*.")
+            .or_else(|| domain.trim().strip_prefix('*'))
+            .unwrap_or(domain.trim());
+        if !clean.is_empty() {
+            self.wildcard.add(clean, Some(domain.trim().to_string()));
+        }
     }
 
-    /// Check if a domain is blocked (exact > suffix > wildcard priority)
+    /// Add an explicit allow rule (`=exact`, `*.wildcard`, or suffix).
+    pub fn add_allow(&mut self, domain: &str) {
+        let t = domain.trim();
+        if let Some(exact) = t.strip_prefix('=') {
+            if !exact.is_empty() {
+                self.allow_exact.add(exact, Some(t.to_string()));
+            }
+        } else if let Some(wild) = t.strip_prefix("*.") {
+            if !wild.is_empty() {
+                self.allow_wildcard.add(wild, Some(t.to_string()));
+            }
+        } else if !t.is_empty() {
+            self.allow_suffix.add(t, Some(t.to_string()));
+        }
+    }
+
+    /// Add a rewrite rule (`*.local` or exact domain).
+    pub fn add_rewrite(&mut self, domain: &str) {
+        let t = domain.trim();
+        if let Some(wild) = t.strip_prefix("*.") {
+            if !wild.is_empty() {
+                self.rewrite_wildcard.add(wild, Some(t.to_string()));
+            }
+        } else if !t.is_empty() {
+            self.rewrite_exact.add(t, Some(t.to_string()));
+        }
+    }
+
+    /// Check if a domain is blocked (`exact > suffix > wildcard`).
     pub fn check_block(&self, domain: &str) -> Option<String> {
-        if let Some(matched) = self.exact.match_domain(domain) {
-            return Some(matched);
-        }
-        if let Some(matched) = self.suffix.match_domain(domain) {
-            return Some(matched);
-        }
-        if let Some(matched) = self.wildcard.match_domain(domain) {
-            return Some(matched);
-        }
-        None
+        self.exact
+            .match_exact(domain)
+            .or_else(|| self.suffix.match_suffix(domain))
+            .or_else(|| self.wildcard.match_wildcard(domain))
     }
 
-    /// Check if a domain is explicitly allowed
+    /// Check if a domain is explicitly allowed (uses dedicated allow tries, never block tries).
     pub fn check_allow(&self, domain: &str) -> Option<String> {
-        self.exact.match_domain(domain)
+        self.allow_exact
+            .match_exact(domain)
+            .or_else(|| self.allow_suffix.match_suffix(domain))
+            .or_else(|| self.allow_wildcard.match_wildcard(domain))
     }
 
-    /// Check if a rewrite rule applies
+    /// Check if a rewrite rule applies (uses dedicated rewrite tries).
     pub fn check_rewrite(&self, domain: &str) -> Option<String> {
-        self.wildcard.match_domain(domain)
+        self.rewrite_exact
+            .match_exact(domain)
+            .or_else(|| self.rewrite_wildcard.match_wildcard(domain))
     }
 
-    /// Get the number of rules in each category
+    /// Return counts of `(exact, suffix, wildcard)` block rules.
     pub fn stats(&self) -> (usize, usize, usize) {
         (
             count_nodes(&self.exact),
@@ -134,119 +213,152 @@ impl DomainSuffixTrieSet {
             count_nodes(&self.wildcard),
         )
     }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
-/// Count the number of terminal nodes in a trie
 fn count_nodes(node: &TrieNode) -> usize {
-    let mut count = if node.terminal { 1 } else { 0 };
+    let mut count = usize::from(node.terminal);
     for child in node.children.values() {
         count += count_nodes(child);
     }
     count
 }
 
-/// RegexIndex — Fast regex rule matching with literal bucket pre-filtering
-///
-/// Inspired by PyGuardDNS's `RegexIndex` implementation.
-/// Uses required literal extraction to avoid running regex on every domain.
+/// Parse a `/pattern/flags` literal into `(pattern_body, case_insensitive)`.
+pub fn parse_regex_literal(raw: &str) -> Option<(&str, bool)> {
+    let t = raw.trim();
+    if !t.starts_with('/') || t.len() < 3 {
+        return None;
+    }
+    let last_slash = t.rfind('/')?;
+    if last_slash == 0 {
+        return None;
+    }
+    let body = &t[1..last_slash];
+    let flags = &t[last_slash + 1..];
+    if body.is_empty() || !flags.chars().all(|c| matches!(c, 'i' | 'm' | 's' | 'u')) {
+        return None;
+    }
+    // Domain matching is case-insensitive by default unless specified otherwise.
+    Some((body, true))
+}
+
+/// Fast regex rule matcher with conservative literal-bucket pre-filtering (zero false negatives).
 #[derive(Debug, Default)]
 pub struct RegexIndex {
     rules: Vec<(regex::Regex, String)>,
-    literal_buckets: HashMap<String, Vec<usize>>,
+    /// Literal substring (lowercased, ≥ 3 chars) -> indices of rules requiring that substring.
+    literal_buckets: Vec<(String, Vec<usize>)>,
+    literal_pos: HashMap<String, usize>,
     fallback: Vec<usize>,
 }
 
 impl RegexIndex {
-    /// Create a new empty regex index
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add a regex rule (raw pattern with delimiters, e.g., "/pattern/i")
+    /// Compile and add a regex rule (`/pattern/` or `/pattern/i` or raw regex). Silently ignores invalid patterns.
     pub fn add(&mut self, raw_pattern: &str) {
-        let pattern = raw_pattern
-            .strip_prefix('/')
-            .and_then(|s| s.strip_suffix('/'))
-            .unwrap_or(raw_pattern);
-
-        let compiled = match regex::Regex::new(&format!("(?i){}", pattern)) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-
-        let idx = self.rules.len();
-        self.rules.push((compiled, raw_pattern.to_string()));
-
-        let literals = extract_required_literals(pattern);
-        if literals.is_empty() {
-            self.fallback.push(idx);
-        } else {
-            for lit in literals {
-                self.literal_buckets.entry(lit).or_default().push(idx);
-            }
-        }
+        let _ = self.try_add(raw_pattern);
     }
 
-    /// Check if a domain matches any regex rule
+    /// Compile and add a regex rule, returning an error message if the pattern is invalid.
+    pub fn try_add(&mut self, raw_pattern: &str) -> Result<(), String> {
+        let trimmed = raw_pattern.trim();
+        let pattern = if let Some((body, _)) = parse_regex_literal(trimmed) {
+            body
+        } else if trimmed.starts_with('/') {
+            return Err("Unclosed regex delimiter (use /pattern/ or /pattern/i)".to_string());
+        } else {
+            trimmed
+        };
+        if pattern.is_empty() {
+            return Err("Regex pattern cannot be empty".to_string());
+        }
+
+        let compiled = regex::Regex::new(&format!("(?i){pattern}"))
+            .map_err(|e| format!("Invalid regex: {e}"))?;
+
+        let idx = self.rules.len();
+        self.rules.push((compiled, trimmed.to_string()));
+
+        // Pick a SINGLE guaranteed-required literal anchor per rule (prevents redundant hits).
+        if let Some(lit) = extract_best_required_literal(pattern) {
+            if let Some(&pos) = self.literal_pos.get(&lit) {
+                self.literal_buckets[pos].1.push(idx);
+            } else {
+                let pos = self.literal_buckets.len();
+                self.literal_pos.insert(lit.clone(), pos);
+                self.literal_buckets.push((lit, vec![idx]));
+            }
+        } else {
+            self.fallback.push(idx);
+        }
+        Ok(())
+    }
+
+    /// Check if `domain` matches any indexed regex rule (substring-safe, zero false negatives).
     pub fn matches(&self, domain: &str) -> Option<String> {
-        // Generate case-folded label and suffix n-gram tokens
-        let lowered = domain.to_lowercase();
-        let labels: Vec<&str> = lowered.split('.').filter(|l| !l.is_empty()).collect();
-        let mut all_tokens: std::collections::HashSet<String> =
-            labels.iter().map(|s| (*s).to_string()).collect();
+        let lowered = domain.trim().trim_end_matches('.').to_lowercase();
+        let mut candidates: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
 
-        for i in 0..labels.len() {
-            for j in (i + 1)..=labels.len() {
-                let joined = labels[i..j].join(".");
-                if joined.len() >= 3 {
-                    all_tokens.insert(joined);
-                }
-            }
-        }
-
-        let mut candidates: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
-        for token in &all_tokens {
-            if let Some(indices) = self.literal_buckets.get(token.as_str()) {
+        for (lit, indices) in &self.literal_buckets {
+            if lowered.contains(lit.as_str()) {
                 for &idx in indices {
-                    candidates.insert(idx);
+                    if seen.insert(idx) {
+                        candidates.push(idx);
+                    }
                 }
             }
         }
-
         for &idx in &self.fallback {
-            candidates.insert(idx);
+            if seen.insert(idx) {
+                candidates.push(idx);
+            }
         }
+        candidates.sort_unstable();
 
-        for &idx in &candidates {
-            if self.rules[idx].0.is_match(domain) {
+        for idx in candidates {
+            if self.rules[idx].0.is_match(&lowered) {
                 return Some(self.rules[idx].1.clone());
             }
         }
-
         None
     }
 
-    /// Get statistics about the regex index
     pub fn stats(&self) -> RegexStats {
         let total = self.rules.len();
         let fallback = self.fallback.len();
-        let ratio = fallback as f64 / total.max(1) as f64;
-
+        let ratio = if total == 0 {
+            0.0
+        } else {
+            fallback as f64 / total as f64
+        };
         RegexStats {
             total_rules: total,
             fallback_rules: fallback,
             fallback_ratio: ratio,
-            warning: if ratio > 0.10 {
-                Some("High regex fallback ratio: many regex rules cannot be indexed".to_string())
+            warning: if total > 0 && ratio > 0.25 {
+                Some(format!(
+                    "{fallback}/{total} regex rule(s) ({:.0}%) lack a required literal and run in fallback scan",
+                    ratio * 100.0
+                ))
             } else {
                 None
             },
         }
     }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
-/// Statistics for a RegexIndex
 #[derive(Debug)]
 pub struct RegexStats {
     pub total_rules: usize,
@@ -255,58 +367,220 @@ pub struct RegexStats {
     pub warning: Option<String>,
 }
 
-/// Extract required literal substrings from a regex pattern
-fn extract_required_literals(pattern: &str) -> Vec<String> {
-    // Normalize escaped dots (`\.` and double-escaped `\\.`) to literal dots before splitting
-    let p = pattern
-        .to_lowercase()
-        .replace("\\\\.", ".")
-        .replace("\\.", ".");
-    let mut literals = Vec::new();
+/// Conservatively extract one guaranteed-required lowercase literal substring (≥ 3 chars)
+/// from `pattern`. Any pattern with top-level alternation `|` or literals inside groups `(...)`,
+/// char classes `[...]`, or followed by `?`, `*`, `{0,...}` is skipped to guarantee zero false negatives.
+fn extract_best_required_literal(pattern: &str) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let n = chars.len();
+    let mut paren_depth = 0usize;
+    let mut in_bracket = false;
+    let mut current = String::new();
+    let mut literals: Vec<String> = Vec::new();
 
-    // If pattern uses top-level alternation `|`, literals are not guaranteed required
-    if p.contains('|') {
-        return literals;
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if cur.len() >= 3 {
+            out.push(cur.to_lowercase());
+        }
+        cur.clear();
+    };
+
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if in_bracket {
+            if ch == '\\' && i + 1 < n {
+                i += 2;
+                continue;
+            }
+            if ch == ']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == '\\' && i + 1 < n {
+            let next = chars[i + 1];
+            let followed_by_opt = is_optional_quantifier(&chars, i + 2);
+            if paren_depth == 0
+                && !followed_by_opt
+                && matches!(next, '.' | '-' | '_')
+            {
+                current.push(next);
+            } else {
+                flush(&mut current, &mut literals);
+            }
+            i += 2;
+            continue;
+        }
+
+        match ch {
+            '|' if paren_depth == 0 => {
+                // Top-level alternation means no single branch is guaranteed required.
+                return None;
+            }
+            '(' => {
+                flush(&mut current, &mut literals);
+                paren_depth += 1;
+            }
+            ')' => {
+                flush(&mut current, &mut literals);
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            '[' => {
+                flush(&mut current, &mut literals);
+                in_bracket = true;
+            }
+            '^' | '$' | '.' | '*' | '+' | '?' | '{' | '}' => {
+                flush(&mut current, &mut literals);
+            }
+            _ if paren_depth == 0 => {
+                if is_optional_quantifier(&chars, i + 1) {
+                    flush(&mut current, &mut literals);
+                } else if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    current.push(ch);
+                } else {
+                    flush(&mut current, &mut literals);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
+    flush(&mut current, &mut literals);
 
-    let chunks: Vec<&str> = regex::Regex::new(r"\\[a-zA-Z]|[\[\]\(\)\{\}\^\$\*\+\?\\]")
-        .ok()
-        .map(|re| re.split(&p).collect())
-        .unwrap_or_default();
+    const IGNORED: &[&str] = &["com", "net", "org", "www", "http", "https"];
+    literals
+        .into_iter()
+        .map(|s| s.trim_matches('.').to_string())
+        .filter(|s| s.len() >= 3 && !IGNORED.contains(&s.as_str()))
+        .max_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+}
 
-    let ignored = ["com", "net", "org", "www", "http", "https", "invalid", "local"];
+fn is_optional_quantifier(chars: &[char], idx: usize) -> bool {
+    match chars.get(idx).copied() {
+        Some('?' | '*') => true,
+        Some('{') => chars.get(idx + 1).copied() == Some('0'),
+        _ => false,
+    }
+}
 
-    for chunk in chunks {
-        let chunk = chunk
-            .trim()
-            .trim_matches(|c| c == '.' || c == '-' || c == '_');
-        if chunk.len() < 3 {
-            continue;
-        }
-        if ignored.contains(&chunk) {
-            continue;
-        }
-        if !chunk
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_')
+/// Parsed entry from an imported `hosts`, Adblock (`||domain^`), plain domain, or CIDR blocklist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlocklistEntry {
+    BlockDomain(String),
+    AllowDomain(String),
+    BlockIp(String),
+}
+
+/// Parse lines from common offline blocklist formats:
+/// - `hosts` files (`0.0.0.0 ads.example.com`, `127.0.0.1 tracker.io`, `:: bad.host`)
+/// - Adblock / Pi-hole syntax (`||ads.example.com^`, `@@||safe.example.com^`)
+/// - Plain domains (`doubleclick.net`), wildcards (`*.telemetry.io`), exact (`=api.foo.com`), regex (`/ads\..+/i`)
+/// - IPv4 / IPv6 addresses and CIDRs (`198.51.100.0/24`, `1.1.1.1`)
+pub fn parse_blocklist_text(text: &str) -> Vec<BlocklistEntry> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with('!')
+            || line.starts_with('[')
+            || line.starts_with("//")
         {
             continue;
         }
-
-        literals.push(chunk.to_string());
-
-        for label in chunk.split('.') {
-            if label.len() >= 3 && !ignored.contains(&label) {
-                literals.push(label.to_string());
+        // Strip inline `#` comments (except inside `/regex/`).
+        if !line.starts_with('/') {
+            if let Some((before, _)) = line.split_once('#') {
+                line = before.trim();
             }
+        }
+        if line.is_empty() {
+            continue;
+        }
+
+        // Adblock allow `@@||domain^`
+        if let Some(rest) = line.strip_prefix("@@||") {
+            let dom = rest.split(['^', '$', '/']).next().unwrap_or("").trim().to_lowercase();
+            if is_valid_domain_token(&dom) && seen.insert(format!("A:{dom}")) {
+                out.push(BlocklistEntry::AllowDomain(dom));
+            }
+            continue;
+        }
+        // Adblock block `||domain^`
+        if let Some(rest) = line.strip_prefix("||") {
+            let dom = rest.split(['^', '$', '/']).next().unwrap_or("").trim().to_lowercase();
+            if is_valid_domain_token(&dom) && seen.insert(format!("D:{dom}")) {
+                out.push(BlocklistEntry::BlockDomain(dom));
+            }
+            continue;
+        }
+
+        // Regex rule `/pattern/i`
+        if parse_regex_literal(line).is_some() {
+            if seen.insert(format!("D:{line}")) {
+                out.push(BlocklistEntry::BlockDomain(line.to_string()));
+            }
+            continue;
+        }
+
+        // `hosts` format: `<ip> <host1> [host2 ...]`
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 && parts[0].parse::<IpAddr>().is_ok() {
+            let is_sink = matches!(parts[0], "0.0.0.0" | "127.0.0.1" | "::" | "::1");
+            if is_sink {
+                for &host in &parts[1..] {
+                    let dom = host.trim().trim_end_matches('.').to_lowercase();
+                    if is_valid_domain_token(&dom)
+                        && !matches!(
+                            dom.as_str(),
+                            "localhost" | "localhost.localdomain" | "local" | "broadcasthost" | "ip6-localhost" | "ip6-loopback"
+                        )
+                        && seen.insert(format!("D:{dom}"))
+                    {
+                        out.push(BlocklistEntry::BlockDomain(dom));
+                    }
+                }
+            }
+            continue;
+        }
+
+        let token = parts[0].trim();
+        // Single IP or CIDR
+        if crate::core::rule_engine::IpTarget::parse(token).is_ok() {
+            let canon = token.to_lowercase();
+            if seen.insert(format!("I:{canon}")) {
+                out.push(BlocklistEntry::BlockIp(canon));
+            }
+            continue;
+        }
+
+        // Exact `=domain`, wildcard `*.domain`, or plain suffix domain
+        let lower = token.trim_end_matches('.').to_lowercase();
+        let body = lower
+            .strip_prefix('=')
+            .or_else(|| lower.strip_prefix("*."))
+            .unwrap_or(&lower);
+        if is_valid_domain_token(body) && seen.insert(format!("D:{lower}")) {
+            out.push(BlocklistEntry::BlockDomain(lower));
         }
     }
 
-    literals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    literals.dedup();
-    literals.truncate(6);
+    out
+}
 
-    literals
+fn is_valid_domain_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.contains('.')
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 #[cfg(test)]
@@ -328,30 +602,79 @@ mod tests {
     }
 
     #[test]
-    fn test_suffix_trie_wildcard() {
+    fn test_exact_allow_and_wildcard_semantics() {
         let mut trie = DomainSuffixTrieSet::new();
-        trie.add_wildcard("*.local");
+        trie.add_exact("example.com");
+        assert!(trie.check_block("example.com").is_some());
+        assert!(
+            trie.check_block("sub.example.com").is_none(),
+            "exact rule must not match subdomains"
+        );
+        assert!(
+            trie.check_allow("example.com").is_none(),
+            "block exact rule must not mark domain allowed"
+        );
 
+        trie.add_allow("=safe.example.com");
+        assert!(trie.check_allow("safe.example.com").is_some());
+        assert!(trie.check_allow("other.safe.example.com").is_none());
+
+        trie.add_wildcard("*.ads.io");
+        assert!(trie.check_block("a.ads.io").is_some());
+        assert!(trie.check_block("x.y.ads.io").is_some());
+        assert!(
+            trie.check_block("ads.io").is_none(),
+            "wildcard rule requires at least one subdomain label"
+        );
+
+        trie.add_rewrite("*.local");
         assert!(trie.check_rewrite("printer.local").is_some());
-        assert!(trie.check_rewrite("nas.local").is_some());
+        assert!(trie.check_rewrite("local").is_none());
         assert!(trie.check_rewrite("notlocal.com").is_none());
     }
 
     #[test]
-    fn test_regex_index_basic() {
+    fn test_regex_index_substring_optional_and_flags() {
         let mut index = RegexIndex::new();
-        index.add("/ads\\.example\\.com/");
-        index.add("/tracker\\.\\w+\\.com/");
+        index.try_add("/ads\\.example\\.com/").unwrap();
+        index.try_add("/adserver/i").unwrap();
+        index.try_add("/^a(tracker)?\\.com$/").unwrap();
+        assert!(index.try_add("/[unclosed/").is_err());
 
         assert!(index.matches("ads.example.com").is_some());
-        assert!(index.matches("tracker.analytics.com").is_some());
-        assert!(index.matches("normal.example.com").is_none());
+        assert!(index.matches("myadserver.cdn.net").is_some());
+        assert!(index.matches("a.com").is_some());
+        assert!(index.matches("atracker.com").is_some());
+        assert!(index.matches("clean.example.org").is_none());
     }
 
     #[test]
-    fn test_extract_literals() {
-        let literals = extract_required_literals("ads\\\\.example\\\\.com");
-        assert!(literals.iter().any(|l| l.contains("ads")));
-        assert!(literals.iter().any(|l| l.contains("example")));
+    fn test_parse_blocklist_formats() {
+        let raw = r#"
+# Comment
+! Adblock header
+0.0.0.0 localhost
+0.0.0.0 tracker.example.com ads.example.com
+||telemetry.vendor.io^$third-party
+@@||allow.vendor.io^
+*.metrics.app
+=exact.host.net
+198.51.100.0/24
+/^pixel[0-9]+\./i
+"#;
+        let parsed = parse_blocklist_text(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                BlocklistEntry::BlockDomain("tracker.example.com".into()),
+                BlocklistEntry::BlockDomain("ads.example.com".into()),
+                BlocklistEntry::BlockDomain("telemetry.vendor.io".into()),
+                BlocklistEntry::AllowDomain("allow.vendor.io".into()),
+                BlocklistEntry::BlockDomain("*.metrics.app".into()),
+                BlocklistEntry::BlockDomain("=exact.host.net".into()),
+                BlocklistEntry::BlockIp("198.51.100.0/24".into()),
+                BlocklistEntry::BlockDomain("/^pixel[0-9]+\\./i".into()),
+            ]
+        );
     }
 }

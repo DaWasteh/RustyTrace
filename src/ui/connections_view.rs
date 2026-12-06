@@ -97,7 +97,7 @@ impl Default for ConnectionsViewState {
             "/^ads\\..+/".to_string(),
         ];
         for d in &defaults {
-            add_pattern_to_indexes(d, &mut trie_set, &mut regex_index);
+            let _ = add_pattern_to_indexes(d, &mut trie_set, &mut regex_index);
         }
         Self {
             sub_tab: ConnSubTab::Connections,
@@ -131,14 +131,44 @@ impl Default for ConnectionsViewState {
     }
 }
 
-fn add_pattern_to_indexes(raw: &str, trie: &mut DomainSuffixTrieSet, re: &mut RegexIndex) {
+fn add_pattern_to_indexes(
+    raw: &str,
+    trie: &mut DomainSuffixTrieSet,
+    re: &mut RegexIndex,
+) -> Result<(), String> {
     let t = raw.trim();
-    if t.starts_with('/') && t.ends_with('/') && t.len() > 2 {
-        re.add(t);
-    } else if t.starts_with("*.") {
+    if t.is_empty() {
+        return Err("Pattern cannot be empty.".to_string());
+    }
+    if t.starts_with('/') {
+        re.try_add(t)?;
+    } else if let Some(exact) = t.strip_prefix('=') {
+        let clean = exact.trim().trim_matches('.');
+        if clean.is_empty() || clean.chars().any(char::is_whitespace) {
+            return Err(format!("Invalid exact domain pattern '{t}'."));
+        }
+        trie.add_exact(t);
+    } else if let Some(wild) = t.strip_prefix("*.") {
+        let clean = wild.trim().trim_matches('.');
+        if clean.is_empty() || clean.chars().any(char::is_whitespace) {
+            return Err(format!("Invalid wildcard domain pattern '{t}'."));
+        }
         trie.add_wildcard(t);
-    } else if !t.is_empty() {
-        trie.add_suffix(t);
+    } else {
+        let clean = t.trim_matches('.');
+        if clean.is_empty() || clean.chars().any(char::is_whitespace) {
+            return Err(format!("Invalid domain suffix pattern '{t}'."));
+        }
+        trie.add_suffix(clean);
+    }
+    Ok(())
+}
+
+fn rebuild_trie_indexes(state: &mut ConnectionsViewState) {
+    state.trie_set.clear();
+    state.regex_index.clear();
+    for pat in &state.trie_entries {
+        let _ = add_pattern_to_indexes(pat, &mut state.trie_set, &mut state.regex_index);
     }
 }
 
@@ -1497,32 +1527,55 @@ fn render_domain_trie_tab(
         );
         ui.label(
             egui::RichText::new(
-                "Test suffix rules (example.com), wildcards (*.telemetry.io), or regex (/ads\\..+/).",
+                "Test exact (=api.example.com), suffix (example.com), strict subdomain wildcard (*.telemetry.io), or regex (/ads\\..+/i).",
             )
             .size(11.5)
             .color(p.text_muted),
         );
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.add(
+        ui.horizontal_wrapped(|ui| {
+            let add_resp = ui.add(
                 egui::TextEdit::singleline(&mut state.trie_input)
-                    .hint_text("e.g. tracker.io  or  *.ads.net  or  /^metrics\\./")
-                    .desired_width(300.0),
+                    .hint_text("e.g. =api.foo.com  |  tracker.io  |  *.ads.net  |  /^metrics\\./i")
+                    .desired_width(360.0),
             );
-            if ui.button("+ Add Pattern").clicked() && !state.trie_input.trim().is_empty() {
+            let submit_add = ui.button("+ Add Pattern").clicked()
+                || (add_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if submit_add && !state.trie_input.trim().is_empty() {
                 let pat = state.trie_input.trim().to_string();
-                add_pattern_to_indexes(&pat, &mut state.trie_set, &mut state.regex_index);
-                state.trie_entries.push(pat);
-                state.trie_input.clear();
+                match add_pattern_to_indexes(&pat, &mut state.trie_set, &mut state.regex_index) {
+                    Ok(()) => {
+                        if !state.trie_entries.iter().any(|e| e.eq_ignore_ascii_case(&pat)) {
+                            state.trie_entries.push(pat);
+                        }
+                        state.trie_input.clear();
+                        state.trie_error = None;
+                    }
+                    Err(err) => {
+                        state.trie_error = Some(err);
+                    }
+                }
+            }
+            if !state.trie_entries.is_empty() && ui.button("Clear All").clicked() {
+                state.trie_entries.clear();
+                rebuild_trie_indexes(state);
+                state.trie_result = None;
+                state.trie_error = None;
             }
         });
+        if let Some(ref err) = state.trie_error {
+            ui.add_space(3.0);
+            ui.label(egui::RichText::new(err).font(mono(10.5)).color(p.red));
+        }
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Test domain:");
-            ui.add(
+            let test_resp = ui.add(
                 egui::TextEdit::singleline(&mut state.trie_test_domain).desired_width(260.0),
             );
-            if ui.button("Match").clicked() {
+            let run_match = ui.button("Match").clicked()
+                || (test_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if run_match {
                 let d = state.trie_test_domain.trim();
                 if let Some(m) = state.trie_set.check_block(d) {
                     state.trie_result = Some(format!("MATCH (SuffixTrie): '{m}'"));
@@ -1550,15 +1603,60 @@ fn render_domain_trie_tab(
         let (ex, suf, wc) = state.trie_set.stats();
         let rstats = state.regex_index.stats();
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             badge_pill(ui, &format!("Exact: {ex}"), p.accent);
             badge_pill(ui, &format!("Suffix: {suf}"), p.cyan);
             badge_pill(ui, &format!("Wildcard: {wc}"), p.purple);
             badge_pill(ui, &format!("Regex: {}", rstats.total_rules), p.amber);
+            if rstats.fallback_rules > 0 {
+                badge_pill(ui, &format!("Fallback: {}", rstats.fallback_rules), p.text_muted);
+            }
         });
+        if let Some(ref warn) = rstats.warning {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(warn).size(10.5).color(p.amber));
+        }
         ui.separator();
-        for pat in &state.trie_entries {
-            ui.label(egui::RichText::new(format!("· {pat}")).font(mono(10.5)));
+        let mut remove_idx: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("domain_trie_entries")
+            .max_height(260.0)
+            .show(ui, |ui| {
+                if state.trie_entries.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No patterns loaded.")
+                            .size(11.0)
+                            .color(p.text_dim),
+                    );
+                }
+                for (i, pat) in state.trie_entries.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let kind = if pat.starts_with('/') {
+                            ("REGEX", p.amber)
+                        } else if pat.starts_with('=') {
+                            ("EXACT", p.accent)
+                        } else if pat.starts_with("*.") {
+                            ("WILD", p.purple)
+                        } else {
+                            ("SUFFIX", p.cyan)
+                        };
+                        badge_pill(ui, kind.0, kind.1);
+                        ui.label(egui::RichText::new(pat).font(mono(10.5)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Remove pattern")
+                                .clicked()
+                            {
+                                remove_idx = Some(i);
+                            }
+                        });
+                    });
+                }
+            });
+        if let Some(i) = remove_idx {
+            state.trie_entries.remove(i);
+            rebuild_trie_indexes(state);
         }
     });
     open_rule

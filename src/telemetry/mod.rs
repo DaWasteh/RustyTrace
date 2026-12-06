@@ -161,6 +161,14 @@ pub struct GpuEngineLogs {
     pub vram_pct: LogSeriesSnapshot,
 }
 
+/// Per-rule session hit counters shown in the Firewall Rules view.
+#[derive(Debug, Clone, Default)]
+pub struct RuleHitStats {
+    pub active_matches: usize,
+    pub total_hits: u64,
+    pub last_hit_ms: Option<u64>,
+}
+
 /// RustyTrace's own resource footprint (TMOG self-monitoring badge!).
 #[derive(Debug, Clone, Default)]
 pub struct SelfUsage {
@@ -260,6 +268,7 @@ pub struct TelemetrySnapshot {
     // Firewall & Rules
     pub rules: Vec<AccessRule>,
     pub rule_states: HashMap<u32, RuleEnforcementState>,
+    pub rule_hits: HashMap<u32, RuleHitStats>,
     pub firewall_summary: FirewallBackendSummary,
     pub firewall_events: Vec<FirewallEvent>,
     pub sockets_killed: u64,
@@ -361,6 +370,7 @@ impl Default for TelemetrySnapshot {
             total_connections_seen: 0,
             rules: Vec::new(),
             rule_states: HashMap::new(),
+            rule_hits: HashMap::new(),
             firewall_summary: FirewallBackendSummary::default(),
             firewall_events: Vec::new(),
             sockets_killed: 0,
@@ -401,6 +411,15 @@ pub enum HubCommand {
         extra_seconds: u64,
     },
     MakeRulePermanent(u32),
+    SwapRulePriority {
+        id_a: u32,
+        id_b: u32,
+    },
+    ImportRules {
+        rules: Vec<AccessRule>,
+        replace: bool,
+        kill_existing: bool,
+    },
     ResyncRules {
         kill_existing: bool,
     },
@@ -661,6 +680,8 @@ fn run_hub_loop(
     let mut seen_conn_keys_for_history: HashSet<String> = HashSet::new();
     let mut dest_seen_counts: HashMap<String, u32> = HashMap::new();
     let mut total_connections_seen: u64 = 0;
+    let mut rule_hit_totals: HashMap<u32, (u64, Option<u64>)> = HashMap::new();
+    let mut rule_hit_seen_conns: HashSet<(u32, String)> = HashSet::new();
     let mut net_session_rx: u64 = 0;
     let mut net_session_tx: u64 = 0;
 
@@ -711,6 +732,8 @@ fn run_hub_loop(
                         &mut cfg,
                         &mut firewall,
                         &mut conn_state,
+                        &mut rule_hit_totals,
+                        &mut rule_hit_seen_conns,
                         &services_shared,
                         &startup_shared,
                         &installed_shared,
@@ -733,6 +756,27 @@ fn run_hub_loop(
                             let fw_sum = firewall.summary();
                             patched.rules = firewall.engine.get_rules();
                             patched.rule_states = firewall.all_states();
+                            patched.rule_hits = patched
+                                .rules
+                                .iter()
+                                .filter_map(|r| {
+                                    let prev_active = patched
+                                        .rule_hits
+                                        .get(&r.rule_id)
+                                        .map(|h| h.active_matches)
+                                        .unwrap_or(0);
+                                    rule_hit_totals.get(&r.rule_id).map(|&(total, last)| {
+                                        (
+                                            r.rule_id,
+                                            RuleHitStats {
+                                                active_matches: prev_active,
+                                                total_hits: total,
+                                                last_hit_ms: last,
+                                            },
+                                        )
+                                    })
+                                })
+                                .collect();
                             patched.firewall_events = firewall.events();
                             patched.firewall_summary = fw_sum;
                             patched.sockets_killed = firewall.sockets_killed;
@@ -1009,6 +1053,7 @@ fn run_hub_loop(
         let mut current_keys: HashSet<String> = HashSet::with_capacity(raw_conns.len());
         let mut pid_net_stats: HashMap<u32, (u64, u64, f64, f64, usize, HashSet<String>, u64, u64, u64)> =
             HashMap::new();
+        let mut rule_active_counts: HashMap<u32, usize> = HashMap::new();
 
         for rc in raw_conns {
             current_keys.insert(rc.key.clone());
@@ -1053,6 +1098,16 @@ fn run_hub_loop(
                 direction: rc.direction,
             };
             let matched = firewall.engine.evaluate_flow(&fq);
+            if let Some(ref mr) = matched {
+                if rc.state.is_active() {
+                    *rule_active_counts.entry(mr.rule_id).or_insert(0) += 1;
+                }
+                if rule_hit_seen_conns.insert((mr.rule_id, rc.key.clone())) {
+                    let ent = rule_hit_totals.entry(mr.rule_id).or_insert((0, None));
+                    ent.0 = ent.0.saturating_add(1);
+                    ent.1 = Some(now_ms);
+                }
+            }
             let is_new_for_hist =
                 !rc.state.is_listening() && seen_conn_keys_for_history.insert(rc.key.clone());
             let seen_count = if !rc.state.is_listening() && rc.remote_port != 0 {
@@ -1191,6 +1246,9 @@ fn run_hub_loop(
         }
         if seen_conn_keys_for_history.len() > 50_000 {
             seen_conn_keys_for_history.clear();
+        }
+        if rule_hit_seen_conns.len() > 50_000 {
+            rule_hit_seen_conns.retain(|(_, k)| current_keys.contains(k));
         }
 
         let mut connections: Vec<LiveConnection> =
@@ -1876,8 +1934,33 @@ fn run_hub_loop(
             inbound_count,
             outbound_count,
             total_connections_seen,
-            rules,
+            rules: {
+                let valid_ids: HashSet<u32> = rules.iter().map(|r| r.rule_id).collect();
+                rule_hit_totals.retain(|id, _| valid_ids.contains(id));
+                rules
+            },
             rule_states: firewall.all_states(),
+            rule_hits: {
+                let mut hm: HashMap<u32, RuleHitStats> = HashMap::new();
+                for (&id, &(total, last)) in &rule_hit_totals {
+                    hm.insert(
+                        id,
+                        RuleHitStats {
+                            active_matches: rule_active_counts.get(&id).copied().unwrap_or(0),
+                            total_hits: total,
+                            last_hit_ms: last,
+                        },
+                    );
+                }
+                for (&id, &active) in &rule_active_counts {
+                    hm.entry(id).or_insert(RuleHitStats {
+                        active_matches: active,
+                        total_hits: active as u64,
+                        last_hit_ms: Some(now_ms),
+                    });
+                }
+                hm
+            },
             firewall_summary: fw_summary,
             firewall_events: firewall.events(),
             sockets_killed: firewall.sockets_killed,
@@ -1927,6 +2010,8 @@ fn handle_command(
     cfg: &mut AppConfig,
     firewall: &mut FirewallManager,
     conn_state: &mut HashMap<String, PrevConnState>,
+    rule_hit_totals: &mut HashMap<u32, (u64, Option<u64>)>,
+    rule_hit_seen_conns: &mut HashSet<(u32, String)>,
     services_shared: &Arc<RwLock<(bool, bool, Vec<ServiceEntry>)>>,
     startup_shared: &Arc<RwLock<(bool, bool, Vec<StartupEntry>)>>,
     installed_shared: &Arc<RwLock<(bool, bool, Vec<InstalledApp>)>>,
@@ -1958,6 +2043,8 @@ fn handle_command(
         },
         HubCommand::DeleteRule(id) => {
             firewall.delete_rule(id);
+            rule_hit_totals.remove(&id);
+            rule_hit_seen_conns.retain(|(rid, _)| *rid != id);
             Some((true, format!("Deleted rule #{id}")))
         }
         HubCommand::ToggleRule {
@@ -1978,12 +2065,64 @@ fn handle_command(
             firewall.make_rule_permanent(rule_id);
             Some((true, format!("Rule #{rule_id} is now PERMANENT")))
         }
+        HubCommand::SwapRulePriority { id_a, id_b } => {
+            if firewall.swap_rule_priority(id_a, id_b) {
+                let ha = rule_hit_totals.remove(&id_a);
+                let hb = rule_hit_totals.remove(&id_b);
+                if let Some(v) = ha {
+                    rule_hit_totals.insert(id_b, v);
+                }
+                if let Some(v) = hb {
+                    rule_hit_totals.insert(id_a, v);
+                }
+                let updated: HashSet<(u32, String)> = rule_hit_seen_conns
+                    .drain()
+                    .map(|(rid, k)| {
+                        let mapped = if rid == id_a {
+                            id_b
+                        } else if rid == id_b {
+                            id_a
+                        } else {
+                            rid
+                        };
+                        (mapped, k)
+                    })
+                    .collect();
+                *rule_hit_seen_conns = updated;
+                Some((true, format!("Swapped priority: #{id_a} <-> #{id_b}")))
+            } else {
+                Some((false, format!("Could not swap #{id_a} and #{id_b}")))
+            }
+        }
+        HubCommand::ImportRules {
+            rules,
+            replace,
+            kill_existing,
+        } => match firewall.import_rules(rules, replace, kill_existing) {
+            Ok((added, dup, invalid)) => {
+                if replace {
+                    rule_hit_totals.clear();
+                    rule_hit_seen_conns.clear();
+                }
+                Some((
+                    true,
+                    format!(
+                        "Imported {added} rule(s) ({dup} duplicate(s), {invalid} invalid skipped)"
+                    ),
+                ))
+            }
+            Err(e) => Some((false, e)),
+        },
         HubCommand::ResyncRules { kill_existing } => {
             firewall.resync_all(kill_existing);
             Some((true, "Re-synchronized all firewall rules with OS kernel".to_string()))
         }
         HubCommand::PurgeAllRules => match firewall.purge_all() {
-            Ok(n) => Some((true, format!("Purged all rules & {n} OS firewall filters"))),
+            Ok(n) => {
+                rule_hit_totals.clear();
+                rule_hit_seen_conns.clear();
+                Some((true, format!("Purged all rules & {n} OS firewall filters")))
+            }
             Err(e) => Some((false, format!("Purge failed: {e}"))),
         },
         HubCommand::KillTcpConnection {

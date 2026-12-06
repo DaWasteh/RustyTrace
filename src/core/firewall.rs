@@ -458,6 +458,114 @@ impl FirewallManager {
         changed
     }
 
+    /// Swap priority (`rule_id`) between two rules, persist `rules.toml`, and resync kernel weights.
+    pub fn swap_rule_priority(&mut self, id_a: u32, id_b: u32) -> bool {
+        if !self.engine.swap_rule_priority(id_a, id_b) {
+            return false;
+        }
+        let dom_a = self.domain_ips.remove(&id_a);
+        let dom_b = self.domain_ips.remove(&id_b);
+        if let Some(v) = dom_a {
+            self.domain_ips.insert(id_b, v);
+        }
+        if let Some(v) = dom_b {
+            self.domain_ips.insert(id_a, v);
+        }
+        let _ = self.engine.save_rules();
+        self.resync_all(false);
+        self.log(
+            EventSeverity::Info,
+            None,
+            format!("Swapped rule priority between #{id_a} and #{id_b}"),
+        );
+        true
+    }
+
+    /// Import rules (from a TOML/JSON backup, blocklist, or offline preset).
+    /// Returns `(added, skipped_duplicates, skipped_invalid)`.
+    pub fn import_rules(
+        &mut self,
+        incoming: Vec<AccessRule>,
+        replace: bool,
+        kill_existing: bool,
+    ) -> Result<(usize, usize, usize), String> {
+        let mut valid_rules = Vec::with_capacity(incoming.len());
+        let mut skipped_invalid = 0usize;
+        for r in incoming {
+            if r.validate().is_ok() {
+                valid_rules.push(r);
+            } else {
+                skipped_invalid += 1;
+            }
+        }
+        if valid_rules.is_empty() && !replace {
+            return Err(if skipped_invalid > 0 {
+                format!("No valid rules to import ({skipped_invalid} invalid skipped).")
+            } else {
+                "No rules to import.".to_string()
+            });
+        }
+
+        if replace {
+            self.handles.clear();
+            self.states.clear();
+            self.domain_ips.clear();
+            self.engine.clear_rules();
+        }
+
+        let mut existing_keys: std::collections::HashSet<String> = self
+            .engine
+            .get_rules()
+            .iter()
+            .map(crate::core::rule_engine::rule_dedup_key)
+            .collect();
+        let mut used_ids: std::collections::HashSet<u32> = self
+            .engine
+            .get_rules()
+            .iter()
+            .map(|r| r.rule_id)
+            .collect();
+        let mut next_id = self.engine.next_rule_id().max(1);
+
+        let mut added = 0usize;
+        let mut skipped_dup = 0usize;
+        for mut rule in valid_rules {
+            let key = crate::core::rule_engine::rule_dedup_key(&rule);
+            if !existing_keys.insert(key) {
+                skipped_dup += 1;
+                continue;
+            }
+            if rule.rule_id == 0 || used_ids.contains(&rule.rule_id) {
+                while used_ids.contains(&next_id) {
+                    next_id = next_id.saturating_add(1);
+                }
+                rule.rule_id = next_id;
+                next_id = next_id.saturating_add(1);
+            }
+            used_ids.insert(rule.rule_id);
+            self.engine.add_rule(rule, None);
+            added += 1;
+        }
+
+        if let Err(e) = self.engine.save_rules() {
+            self.log(
+                EventSeverity::Warning,
+                None,
+                format!("Imported {added} rule(s), failed to save rules.toml: {e}"),
+            );
+        }
+        self.resync_all(kill_existing);
+        self.log(
+            EventSeverity::Success,
+            None,
+            format!(
+                "Imported {added} rule(s) ({}, {skipped_dup} duplicate(s), {skipped_invalid} invalid skipped)",
+                if replace { "replaced all" } else { "merged" }
+            ),
+        );
+        Ok((added, skipped_dup, skipped_invalid))
+    }
+
     /// Purge all RustyTrace OS firewall filters and cleanly re-install every enabled rule.
     pub fn resync_all(&mut self, kill_existing: bool) {
         self.handles.clear();
