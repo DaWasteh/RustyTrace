@@ -23,17 +23,8 @@ pub fn elevate(args: &[&str]) -> std::io::Result<()> {
         .chain(std::iter::once(0))
         .collect();
 
-    let quoted_args: Vec<String> = args
-        .iter()
-        .map(|a| {
-            if a.contains(' ') || a.contains('"') {
-                format!("\"{}\"", a.replace('"', "\\\""))
-            } else {
-                (*a).to_string()
-            }
-        })
-        .collect();
-    let params_str = quoted_args.join(" ");
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let params_str = crate::tricorder::autostart::format_windows_cmdline(&owned_args);
     let params: Vec<u16> = OsStr::new(&params_str)
         .encode_wide()
         .chain(std::iter::once(0))

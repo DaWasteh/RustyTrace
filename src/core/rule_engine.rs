@@ -85,8 +85,14 @@ impl IpTarget {
                 }
             }
             (IpTarget::V6 { addr, prefix }, IpAddr::V4(candidate)) => {
-                let mapped = candidate.to_ipv6_mapped();
-                apply_v6_mask(mapped, prefix) == apply_v6_mask(addr, prefix)
+                // Only match IPv4 against explicit IPv4-mapped IPv6 targets (::ffff:a.b.c.d/96..128),
+                // never against broad IPv6 prefixes like ::/0 or ::/64.
+                if prefix >= 96 && addr.to_ipv4_mapped().is_some() {
+                    let mapped = candidate.to_ipv6_mapped();
+                    apply_v6_mask(mapped, prefix) == apply_v6_mask(addr, prefix)
+                } else {
+                    false
+                }
             }
         }
     }
@@ -349,6 +355,23 @@ impl AccessRule {
             }
         }
 
+        if let Some(ref dom) = self.remote_domain {
+            let trimmed = dom.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with('/') && trimmed.len() >= 2 && trimmed[1..].contains('/') {
+                    // Regex domain patterns validated separately if compiled.
+                } else {
+                    let norm = trimmed
+                        .trim_start_matches('=')
+                        .trim_start_matches("*.")
+                        .trim_matches('.');
+                    if norm.is_empty() || norm.chars().any(char::is_whitespace) {
+                        return Err(format!("Invalid remote domain pattern '{trimmed}'"));
+                    }
+                }
+            }
+        }
+
         if let (Some(start), Some(end)) = (self.remote_port, self.remote_port_end) {
             if end < start {
                 return Err(format!("Invalid port range: {start}-{end} (end < start)"));
@@ -569,23 +592,30 @@ pub fn basename_of(path: &str) -> String {
 }
 
 fn process_matches(rule_path: &str, rule_name: &str, actual_path: &str, actual_name: &str) -> bool {
-    let rp = rule_path.to_lowercase();
-    let ap = actual_path.to_lowercase();
-    let an = actual_name.to_lowercase();
+    let rp = rule_path.trim().to_lowercase();
+    let ap = actual_path.trim().to_lowercase();
+    let an = actual_name.trim().to_lowercase();
     if !rp.is_empty() {
-        if !ap.is_empty() && (ap == rp || ap.contains(&rp)) {
+        let rule_has_dir = rp.contains('\\') || rp.contains('/');
+        if rule_has_dir {
+            let rp_norm = rp.replace('/', "\\");
+            if !ap.is_empty() {
+                return ap.replace('/', "\\") == rp_norm;
+            }
+            // Fall back to basename only when the OS cannot expose the running executable path.
+            let rp_base = basename_of(&rp_norm);
+            return !an.is_empty() && an == rp_base;
+        }
+        if !ap.is_empty() && basename_of(&ap) == rp {
             return true;
         }
-        let rp_base = basename_of(&rp);
-        if !an.is_empty() && (an == rp || an == rp_base || an.contains(&rp)) {
+        if !an.is_empty() && an == rp {
             return true;
         }
+        return false;
     }
     let rn = rule_name.trim().to_lowercase();
-    if !rn.is_empty() && !an.is_empty() && an == rn {
-        return true;
-    }
-    false
+    !rn.is_empty() && !an.is_empty() && an == rn
 }
 
 /// Format remaining countdown nicely (`04:32`, `1h 12m`, `2d 3h`, `EXPIRED`).
@@ -1060,5 +1090,68 @@ created_at = 1700000000000
         assert_eq!(parsed.remote_ip, None);
         assert_eq!(parsed.protocol, RuleProtocol::Any);
         assert!(!parsed.temporary);
+    }
+
+    #[test]
+    fn test_edge_cases_ipv6_full_path_domain_and_config_nan() {
+        let v6_all = IpTarget::parse("::/0").unwrap();
+        assert!(!v6_all.matches_ip("1.2.3.4".parse().unwrap()));
+        assert!(v6_all.matches_ip("2606:4700::1".parse().unwrap()));
+
+        let v6_mapped = IpTarget::parse("::ffff:192.0.2.1/128").unwrap();
+        assert!(v6_mapped.matches_ip("192.0.2.1".parse().unwrap()));
+        assert!(!v6_mapped.matches_ip("192.0.2.2".parse().unwrap()));
+
+        assert!(process_matches(
+            r"C:\Tools\curl.exe",
+            "curl.exe",
+            r"C:\Tools\curl.exe",
+            "curl.exe"
+        ));
+        assert!(!process_matches(
+            r"C:\Tools\curl.exe",
+            "curl.exe",
+            r"C:\Windows\System32\curl.exe",
+            "curl.exe"
+        ));
+        assert!(process_matches(
+            r"C:\Tools\curl.exe",
+            "curl.exe",
+            "",
+            "curl.exe"
+        ));
+
+        let mut bad_dom = AccessRule::new_app_ip(
+            7,
+            "*",
+            "*",
+            "",
+            RuleAction::Block,
+            RuleDirection::Outbound,
+            None,
+        );
+        bad_dom.remote_ip = None;
+        bad_dom.remote_domain = Some("*.".to_string());
+        assert!(bad_dom.validate().is_err());
+
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.ui_scale = f32::NAN;
+        cfg.cpu_spike_threshold = f32::INFINITY;
+        cfg.sanitize();
+        assert_eq!(cfg.ui_scale, 1.0);
+        assert_eq!(cfg.cpu_spike_threshold, 80.0);
+
+        assert_eq!(
+            crate::core::encryption_detector::TLSHandshakeAnalyzer::detect_tls_version(&[
+                0x16, 0x03, 0x01, 0x00, 0x05
+            ]),
+            Some("TLS 1.0".to_string())
+        );
+        assert_eq!(
+            crate::core::encryption_detector::TLSHandshakeAnalyzer::detect_tls_version(&[
+                0x16, 0x03, 0x03, 0x00, 0x05
+            ]),
+            Some("TLS 1.2+".to_string())
+        );
     }
 }

@@ -458,6 +458,7 @@ pub struct TelemetryHub {
     tx: Sender<HubCommand>,
     stop: Arc<AtomicBool>,
     next_rule_id_seq: std::sync::atomic::AtomicU32,
+    worker: Option<std::thread::JoinHandle<()>>,
     pub disk_analyzer: DiskAnalyzerHandle,
     pub benchmarks: benchmark::BenchmarkRunner,
 }
@@ -474,11 +475,12 @@ impl TelemetryHub {
         let stop_bg = Arc::clone(&stop);
         let cfg_clone = config.clone();
 
-        let _ = std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("rt-telemetry-hub".to_string())
             .spawn(move || {
                 run_hub_loop(cfg_clone, snap_bg, rx, stop_bg);
-            });
+            })
+            .ok();
 
         let initial_next_id = crate::core::rule_engine::get_rule_set().next_id().max(1);
         Self {
@@ -486,6 +488,7 @@ impl TelemetryHub {
             tx,
             stop,
             next_rule_id_seq: std::sync::atomic::AtomicU32::new(initial_next_id),
+            worker,
             disk_analyzer: disk_analyzer::DiskAnalyzer::new(),
             benchmarks: benchmark::BenchmarkRunner::new(),
         }
@@ -524,6 +527,15 @@ impl TelemetryHub {
 impl Drop for TelemetryHub {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.worker.take() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+            while !handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -716,6 +728,13 @@ fn run_hub_loop(
                             patched.flight_frames = flight_recorder.snapshot_frames();
                             patched.refresh_interval_ms = cfg.refresh_interval_ms;
                             patched.user_sessions = user_sessions_cache.clone();
+                            for pr in &mut patched.processes {
+                                if suspended_pids.contains(&pr.pid) {
+                                    pr.status = "Suspended".to_string();
+                                } else if pr.status == "Suspended" {
+                                    pr.status = "Running".to_string();
+                                }
+                            }
                             let (hist_since, hist_entries) = app_history.snapshot();
                             patched.app_history_since_ms = hist_since;
                             patched.app_history = hist_entries;
@@ -921,6 +940,9 @@ fn run_hub_loop(
                 tx_log: tl.snapshot(),
             });
         }
+        // Prune removed virtual/VPN/USB NIC histories so memory never grows unboundedly.
+        let active_nic_names: HashSet<&str> = nics.iter().map(|n| n.name.as_str()).collect();
+        nic_hist.retain(|k, _| active_nic_names.contains(k.as_str()));
         nics.sort_by(|a, b| {
             (b.rx_rate_bps + b.tx_rate_bps)
                 .partial_cmp(&(a.rx_rate_bps + a.tx_rate_bps))
@@ -1228,7 +1250,9 @@ fn run_hub_loop(
             if !dent.apps.contains(&c.process_name) {
                 dent.apps.push(c.process_name.clone());
             }
-            let score = c.tx_rate_bps + c.rx_rate_bps + (c.bytes_sent + c.bytes_recv) as f64 * 0.001;
+            let score = c.tx_rate_bps
+                + c.rx_rate_bps
+                + c.bytes_sent.saturating_add(c.bytes_recv) as f64 * 0.001;
             if score > *top_score {
                 *top_score = score;
                 if !c.process_path.is_empty() {
@@ -1264,7 +1288,11 @@ fn run_hub_loop(
             (b.tx_rate_bps + b.rx_rate_bps)
                 .partial_cmp(&(a.tx_rate_bps + a.rx_rate_bps))
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| (b.bytes_sent + b.bytes_recv).cmp(&(a.bytes_sent + a.bytes_recv)))
+                .then_with(|| {
+                    b.bytes_sent
+                        .saturating_add(b.bytes_recv)
+                        .cmp(&a.bytes_sent.saturating_add(a.bytes_recv))
+                })
                 .then_with(|| b.active_connections.cmp(&a.active_connections))
                 .then_with(|| a.app_key.cmp(&b.app_key))
         });
@@ -1293,9 +1321,7 @@ fn run_hub_loop(
                 lseries.push(now_ms, 0.0);
             }
         }
-        app_rate_hist.retain(|k, (v, l)| {
-            per_name_stats.contains_key(k) || v.max() > 0.0 || l.all_time_peak() > 0.0
-        });
+        app_rate_hist.retain(|k, (v, _)| per_name_stats.contains_key(k) || v.max() > 0.0);
 
         let timeline_score = |name: &str| -> f64 {
             let avg_rate = app_rate_hist
@@ -1380,7 +1406,11 @@ fn run_hub_loop(
             (b.tx_rate_bps + b.rx_rate_bps)
                 .partial_cmp(&(a.tx_rate_bps + a.rx_rate_bps))
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| (b.bytes_sent + b.bytes_recv).cmp(&(a.bytes_sent + a.bytes_recv)))
+                .then_with(|| {
+                    b.bytes_sent
+                        .saturating_add(b.bytes_recv)
+                        .cmp(&a.bytes_sent.saturating_add(a.bytes_recv))
+                })
                 .then_with(|| b.active_connections.cmp(&a.active_connections))
                 .then_with(|| a.remote_ip.cmp(&b.remote_ip))
         });

@@ -418,8 +418,23 @@ fn format_diagnostic_report(
 /// Install a global panic hook writing structured crash reports (`crash-*.log` + `rustytrace.log`)
 /// with a forced backtrace and an optional native Windows error dialog.
 pub fn install_panic_hook(allow_dialog: bool) {
+    use std::cell::Cell;
+    thread_local! {
+        static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+    }
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        if IN_PANIC_HOOK.with(|c| c.replace(true)) {
+            return;
+        }
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                IN_PANIC_HOOK.with(|c| c.set(false));
+            }
+        }
+        let _guard = ResetGuard;
+
         let thread = std::thread::current();
         let thread_name = thread.name().unwrap_or("<unnamed>");
         let location = panic_info
@@ -434,7 +449,28 @@ pub fn install_panic_hook(allow_dialog: bool) {
             "<non-string panic payload>".to_string()
         };
         let bt = std::backtrace::Backtrace::force_capture();
-        let info = runtime_info();
+        // Use try_lock() everywhere inside the panic hook so panicking while holding
+        // DIAG_INFO or LOG_STATE never deadlocks the crashing thread.
+        let info = DIAG_INFO
+            .get()
+            .and_then(|lock| lock.try_lock().ok().map(|g| g.clone()))
+            .unwrap_or_else(|| RuntimeDiagInfo {
+                version: env!("CARGO_PKG_VERSION"),
+                os_arch: format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
+                pid: std::process::id(),
+                elevated: false,
+                debug_mode: false,
+                console_attached: false,
+                log_level: "info".to_string(),
+                env_filter_override: None,
+                logs_dir: logs_dir(),
+                log_file: log_file_path(),
+                active_renderer: "unknown".to_string(),
+                renderer_fallback_note: None,
+                last_crash_file: None,
+                exe_path: String::new(),
+                work_dir: String::new(),
+            });
         let report = format_panic_report(&info, thread_name, &location, &payload, &bt.to_string());
 
         let dir = logs_dir();
@@ -445,11 +481,8 @@ pub fn install_panic_hook(allow_dialog: bool) {
         ));
         let wrote_crash = fs::write(&crash_path, &report).is_ok();
 
-        push_raw_bytes(
-            format!("[PANIC] {payload} at {location} (thread {thread_name})\n").as_bytes(),
-        );
         if let Some(lock) = LOG_STATE.get() {
-            if let Ok(mut g) = lock.lock() {
+            if let Ok(mut g) = lock.try_lock() {
                 if let Some(ref mut f) = g.file {
                     let _ = f.write_all(report.as_bytes());
                     let _ = f.flush();
@@ -458,7 +491,7 @@ pub fn install_panic_hook(allow_dialog: bool) {
         }
         if wrote_crash {
             if let Some(lock) = DIAG_INFO.get() {
-                if let Ok(mut g) = lock.lock() {
+                if let Ok(mut g) = lock.try_lock() {
                     g.last_crash_file = Some(crash_path.clone());
                 }
             }

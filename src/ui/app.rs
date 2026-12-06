@@ -329,6 +329,7 @@ impl RustyTraceApp {
             if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
                 self.saved_window_size = rect.size().max(Vec2::new(1100.0, 720.0));
             }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(320.0, 130.0)));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(360.0, 146.0)));
             if self.config.mini_mode_always_on_top {
@@ -2300,7 +2301,11 @@ impl RustyTraceApp {
             tour.stage = 0;
             tour.stage_since = Instant::now();
             if tour.index >= tour.steps.len() {
-                self.capture_tour = None;
+                // Restore original themes so capture-tour timeouts never overwrite user config.
+                self.config.theme = tour.orig_theme;
+                self.palette = ThemePalette::from_kind(tour.orig_theme);
+                apply_palette(ctx, &self.palette);
+                self.tricorder_state.config.set_theme_mode(tour.orig_tc_theme);
                 self.force_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

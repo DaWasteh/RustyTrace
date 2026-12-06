@@ -28,8 +28,7 @@ pub struct DiskAnalyzer {
     state: Arc<Mutex<DiskScanProgress>>,
     cancel: Arc<Mutex<Arc<AtomicBool>>>,
     generation: Arc<AtomicU64>,
-    files_counter: Arc<AtomicU64>,
-    bytes_counter: Arc<AtomicU64>,
+    active_counters: Arc<Mutex<(Arc<AtomicU64>, Arc<AtomicU64>)>>,
 }
 
 impl DiskAnalyzer {
@@ -38,8 +37,10 @@ impl DiskAnalyzer {
             state: Arc::new(Mutex::new(DiskScanProgress::default())),
             cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             generation: Arc::new(AtomicU64::new(0)),
-            files_counter: Arc::new(AtomicU64::new(0)),
-            bytes_counter: Arc::new(AtomicU64::new(0)),
+            active_counters: Arc::new(Mutex::new((
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+            ))),
         }
     }
 
@@ -64,10 +65,12 @@ impl DiskAnalyzer {
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let gen_ref = Arc::clone(&self.generation);
         let state = Arc::clone(&self.state);
-        let files_c = Arc::clone(&self.files_counter);
-        let bytes_c = Arc::clone(&self.bytes_counter);
-        files_c.store(0, Ordering::Relaxed);
-        bytes_c.store(0, Ordering::Relaxed);
+        // Allocate fresh counters per scan so an unwinding cancelled scan never corrupts a new scan.
+        let files_c = Arc::new(AtomicU64::new(0));
+        let bytes_c = Arc::new(AtomicU64::new(0));
+        if let Ok(mut ac) = self.active_counters.lock() {
+            *ac = (Arc::clone(&files_c), Arc::clone(&bytes_c));
+        }
 
         if let Ok(mut guard) = state.lock() {
             *guard = DiskScanProgress {
@@ -81,9 +84,35 @@ impl DiskAnalyzer {
             };
         }
 
-        let _ = std::thread::Builder::new()
+        let state_err = Arc::clone(&self.state);
+        let gen_err = Arc::clone(&self.generation);
+        if let Err(e) = std::thread::Builder::new()
             .name("rt-disk-scan".to_string())
             .spawn(move || {
+                struct RunningReset {
+                    state: Arc<Mutex<DiskScanProgress>>,
+                    gen_ref: Arc<AtomicU64>,
+                    my_gen: u64,
+                    done: bool,
+                }
+                impl Drop for RunningReset {
+                    fn drop(&mut self) {
+                        if !self.done && self.gen_ref.load(Ordering::SeqCst) == self.my_gen {
+                            if let Ok(mut g) = self.state.lock() {
+                                g.running = false;
+                                if g.error.is_none() {
+                                    g.error = Some("Disk scan aborted unexpectedly".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut guard = RunningReset {
+                    state: Arc::clone(&state),
+                    gen_ref: Arc::clone(&gen_ref),
+                    my_gen,
+                    done: false,
+                };
                 let start = std::time::Instant::now();
                 if !root.exists() {
                     if gen_ref.load(Ordering::SeqCst) == my_gen {
@@ -92,6 +121,7 @@ impl DiskAnalyzer {
                             g.error = Some(format!("Path does not exist: {}", root.display()));
                         }
                     }
+                    guard.done = true;
                     return;
                 }
                 let node = scan_dir(&root, 0, 2, &cancel, &files_c, &bytes_c);
@@ -109,14 +139,25 @@ impl DiskAnalyzer {
                         g.result = Some(node);
                     }
                 }
-            });
+                guard.done = true;
+            })
+        {
+            if gen_err.load(Ordering::SeqCst) == my_gen {
+                if let Ok(mut g) = state_err.lock() {
+                    g.running = false;
+                    g.error = Some(format!("Failed to spawn scan thread: {e}"));
+                }
+            }
+        }
     }
 
     pub fn snapshot(&self) -> DiskScanProgress {
         let mut s = self.state.lock().map(|g| g.clone()).unwrap_or_default();
         if s.running {
-            s.files_scanned = self.files_counter.load(Ordering::Relaxed);
-            s.bytes_scanned = self.bytes_counter.load(Ordering::Relaxed);
+            if let Ok(ac) = self.active_counters.lock() {
+                s.files_scanned = ac.0.load(Ordering::Relaxed);
+                s.bytes_scanned = ac.1.load(Ordering::Relaxed);
+            }
         }
         s
     }
@@ -175,9 +216,17 @@ fn scan_dir(
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        // Skip symlinks / Windows reparse points to avoid infinite recursion
+        // Skip symlinks and Windows reparse points (junctions, mount points, cloud placeholders).
         if meta.file_type().is_symlink() {
             continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
         }
         let ep = entry.path();
         if meta.is_dir() {

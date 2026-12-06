@@ -9,7 +9,7 @@ use crate::core::firewall::{
 use crate::core::rule_engine::{AccessRule, IpTarget};
 use crate::platform::FirewallDriver;
 use crate::types::{RuleAction, RuleDirection};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::process::Command;
 
@@ -17,7 +17,7 @@ const PF_ANCHOR: &str = "com.rustytrace";
 
 pub struct MacOsPfFirewall {
     elevated: bool,
-    pf_lines: HashMap<u32, Vec<String>>,
+    pf_lines: BTreeMap<u32, Vec<String>>,
     status_detail: String,
 }
 
@@ -26,7 +26,7 @@ impl MacOsPfFirewall {
         let elevated = crate::winmanifest::is_elevated();
         Self {
             elevated,
-            pf_lines: HashMap::new(),
+            pf_lines: BTreeMap::new(),
             status_detail: if elevated {
                 "macOS pf anchor ready (host-wide IP/port scope)".to_string()
             } else {
@@ -114,17 +114,18 @@ impl FirewallDriver for MacOsPfFirewall {
             RuleAction::Block => "block drop",
             RuleAction::Allow => "pass",
         };
+        let port_clause = match (rule.remote_port, rule.remote_port_end) {
+            (Some(s), Some(e)) if e > s => format!(" port {s}:{e}"),
+            (Some(p), _) => format!(" port {p}"),
+            _ => String::new(),
+        };
         let proto = match rule.protocol {
             crate::types::RuleProtocol::Tcp => "proto tcp ",
             crate::types::RuleProtocol::Udp => "proto udp ",
             crate::types::RuleProtocol::Icmp => "proto icmp ",
             crate::types::RuleProtocol::IcmpV6 => "proto icmp6 ",
+            crate::types::RuleProtocol::Any if !port_clause.is_empty() => "proto { tcp, udp } ",
             crate::types::RuleProtocol::Any => "",
-        };
-        let port_clause = match (rule.remote_port, rule.remote_port_end) {
-            (Some(s), Some(e)) if e > s => format!(" port {s}:{e}"),
-            (Some(p), _) => format!(" port {p}"),
-            _ => String::new(),
         };
 
         let mut lines = Vec::new();
@@ -140,8 +141,18 @@ impl FirewallDriver for MacOsPfFirewall {
             }
         }
         let count = lines.len();
-        self.pf_lines.insert(rule.rule_id, lines);
-        self.reload_anchor()?;
+        let prev = self.pf_lines.insert(rule.rule_id, lines);
+        if let Err(err) = self.reload_anchor() {
+            match prev {
+                Some(old) => {
+                    self.pf_lines.insert(rule.rule_id, old);
+                }
+                None => {
+                    self.pf_lines.remove(&rule.rule_id);
+                }
+            }
+            return Err(err);
+        }
 
         Ok(InstalledRuleHandle {
             state: Some(RuleEnforcementState::Active {
@@ -175,10 +186,15 @@ impl FirewallDriver for MacOsPfFirewall {
 
     fn kill_matching_connections(&self, rule: &AccessRule) -> usize {
         if let Some(t) = rule.parsed_ip_target() {
-            let _ = Command::new("pfctl")
-                .args(["-k", "0.0.0.0/0", "-k", &t.to_canonical()])
-                .output();
-            1
+            let any_src = match t {
+                IpTarget::V4 { .. } => "0.0.0.0/0",
+                IpTarget::V6 { .. } => "::/0",
+            };
+            let ok = Command::new("pfctl")
+                .args(["-k", any_src, "-k", &t.to_canonical()])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            usize::from(ok)
         } else {
             0
         }

@@ -66,6 +66,9 @@ fn extract_debug_flags(raw: &[String]) -> DebugBootFlags {
                 }
                 raw_debug_flags.push(raw[i].clone());
             }
+            "--elevated" => {
+                // Strip internal elevation marker so forwarded CLI subcommands still dispatch normally.
+            }
             _ => clean_args.push(raw[i].clone()),
         }
         i += 1;
@@ -169,18 +172,20 @@ fn main() -> error::Result<()> {
                 return Ok(());
             }
             "--elevate" => {
-                // Only elevate if not already elevated (fixes old infinite UAC loop bug!).
+                // Only elevate if not already elevated (prevents repeated UAC prompts).
                 if !rustytrace::winmanifest::is_elevated() {
                     let forward: Vec<&str> = std::iter::once("--elevated")
                         .chain(boot.raw_debug_flags.iter().map(String::as_str))
                         .chain(args.iter().skip(2).map(String::as_str))
                         .collect();
-                    rustytrace::elevation::elevate(&forward).map_err(error::AppError::IoError)?;
+                    if let Err(e) = rustytrace::elevation::elevate(&forward) {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            return Ok(());
+                        }
+                        return Err(error::AppError::IoError(e));
+                    }
                     return Ok(());
                 }
-                return dispatch_gui_flags(&args[2..]);
-            }
-            "--elevated" => {
                 return dispatch_gui_flags(&args[2..]);
             }
             "--view" | "--theme" | "--capture-tour" | "--renderer" | "--start-normal"

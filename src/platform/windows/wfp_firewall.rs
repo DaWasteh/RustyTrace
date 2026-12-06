@@ -417,6 +417,18 @@ impl FirewallDriver for WindowsWfpFirewall {
             return Ok(self.status_detail.clone());
         }
 
+        // Close any previously opened engine handles on re-initialization so handles never leak.
+        if let Some(raw) = self.persistent_engine.take() {
+            unsafe {
+                let _ = FwpmEngineClose0(HANDLE(raw as *mut _));
+            }
+        }
+        if let Some(raw) = self.dynamic_engine.take() {
+            unsafe {
+                let _ = FwpmEngineClose0(HANDLE(raw as *mut _));
+            }
+        }
+
         let p_engine = Self::open_session(false, "RustyTrace Persistent Session")?;
         if let Err(e) = Self::ensure_provider_and_sublayer(p_engine) {
             unsafe {
@@ -426,7 +438,16 @@ impl FirewallDriver for WindowsWfpFirewall {
             return Err(e);
         }
 
-        let d_engine = Self::open_session(true, "RustyTrace Dynamic Temp Session")?;
+        let d_engine = match Self::open_session(true, "RustyTrace Dynamic Temp Session") {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    let _ = FwpmEngineClose0(p_engine);
+                }
+                self.status_detail = e.clone();
+                return Err(e);
+            }
+        };
         self.persistent_engine = Some(p_engine.0 as isize);
         self.dynamic_engine = Some(d_engine.0 as isize);
         self.status_detail =

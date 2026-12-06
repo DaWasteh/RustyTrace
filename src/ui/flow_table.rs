@@ -197,9 +197,13 @@ impl FlowTableWidget {
         } else if seconds < 60.0 {
             format!("{:.1} s", seconds)
         } else if seconds < 3600.0 {
-            format!("{:.0}m {:.0}s", seconds / 60.0, seconds % 60.0)
+            format!("{:.0}m {:.0}s", (seconds / 60.0).floor(), (seconds % 60.0).floor())
         } else {
-            format!("{:.0}h {:.0}m", seconds / 3600.0, (seconds % 3600.0) / 60.0)
+            format!(
+                "{:.0}h {:.0}m",
+                (seconds / 3600.0).floor(),
+                ((seconds % 3600.0) / 60.0).floor()
+            )
         }
     }
 

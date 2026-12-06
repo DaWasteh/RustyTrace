@@ -4013,9 +4013,9 @@ fn paint_responsive_core_grid(
     if max_cols > 0 {
         grid_cols = grid_cols.min(max_cols);
     }
-    let rows_per_group = groups.iter().map(Vec::len).max().unwrap_or(1);
-    let band_count = groups.len().div_ceil(grid_cols);
-    let total_rows = band_count * rows_per_group;
+    let rows_per_group = groups.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let band_count = groups.len().div_ceil(grid_cols).max(1);
+    let total_rows = (band_count * rows_per_group).max(1);
 
     let h_gap = if grid_cols > 1 {
         5.0f32.min(((full_w - grid_cols as f32) / (grid_cols - 1) as f32).max(0.0))
@@ -4029,9 +4029,13 @@ fn paint_responsive_core_grid(
     };
     let cell_w = ((full_w - h_gap * (grid_cols.saturating_sub(1)) as f32) / grid_cols as f32).max(8.0);
     let cell_h =
-        ((allocated_h - v_gap * (total_rows.saturating_sub(1)) as f32) / total_rows as f32).max(14.0);
+        ((allocated_h - v_gap * (total_rows.saturating_sub(1)) as f32) / total_rows as f32).max(10.0);
+    let needed_h =
+        (total_rows as f32 * cell_h + v_gap * total_rows.saturating_sub(1) as f32).max(allocated_h);
 
     let (grid_rect, _) = ui.allocate_exact_size(Vec2::new(full_w, allocated_h), Sense::hover());
+    let _ = needed_h;
+    let clip_painter = ui.painter_at(grid_rect);
 
     for (gi, group) in groups.iter().enumerate() {
         let gc = gi % grid_cols;
@@ -4040,11 +4044,19 @@ fn paint_responsive_core_grid(
             let x = grid_rect.min.x + gc as f32 * (cell_w + h_gap);
             let y = grid_rect.min.y + (gr_base + ri) as f32 * (cell_h + v_gap);
             let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
-            let resp = ui.interact(r, ui.id().with(("tc_cpu_cell", cell.logical_idx)), Sense::hover());
+            if r.min.y >= grid_rect.max.y {
+                continue;
+            }
+            let draw_r = r.intersect(grid_rect);
+            let resp = ui.interact(
+                draw_r,
+                ui.id().with(("tc_cpu_cell", cell.logical_idx)),
+                Sense::hover(),
+            );
             let hist = histories.get(&cell.logical_idx);
             let pct = hist.map_or(0.0, SparkHistory::latest);
             paint_core_cell(
-                ui.painter_at(r),
+                clip_painter.with_clip_rect(draw_r),
                 r,
                 cell,
                 hist,

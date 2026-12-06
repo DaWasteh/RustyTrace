@@ -965,10 +965,18 @@ pub fn open_file_location(path: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{path}"))
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        use std::os::windows::process::CommandExt;
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+        let explorer = std::path::PathBuf::from(windir).join("explorer.exe");
+        let safe = path.replace('"', "");
+        std::process::Command::new(if explorer.is_file() {
+            explorer
+        } else {
+            std::path::PathBuf::from("explorer.exe")
+        })
+        .raw_arg(format!("/select,\"{safe}\""))
+        .spawn()
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
     #[cfg(target_os = "linux")]

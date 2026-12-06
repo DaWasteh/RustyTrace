@@ -372,8 +372,7 @@ pub fn is_os_autostart_enabled() -> bool {
         {
             return false;
         }
-        let mut buf = [0u8; 1024];
-        let mut len = buf.len() as u32;
+        let mut len = 0u32;
         let mut kind = REG_VALUE_TYPE::default();
         let ok = unsafe {
             RegQueryValueExW(
@@ -381,7 +380,7 @@ pub fn is_os_autostart_enabled() -> bool {
                 PCWSTR(val_name.as_ptr()),
                 None,
                 Some(&mut kind),
-                Some(buf.as_mut_ptr()),
+                None,
                 Some(&mut len),
             )
         }

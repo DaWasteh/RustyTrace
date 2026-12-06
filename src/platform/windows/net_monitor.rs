@@ -254,20 +254,28 @@ unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
     state.events_captured.fetch_add(1, Ordering::Relaxed);
     let now = current_timestamp_ms();
     if let Ok(mut map) = state.flows.try_lock() {
-        if map.len() > 16_384 {
-            // Prune entries idle > 30s
-            map.retain(|_, v| now.saturating_sub(v.last_seen_ms) < 30_000);
+        const SOFT_CAP: usize = 16_384;
+        const HARD_CAP: usize = 32_768;
+        static LAST_PRUNE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if map.len() > SOFT_CAP {
+            let last = LAST_PRUNE_MS.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= 5_000 {
+                LAST_PRUNE_MS.store(now, Ordering::Relaxed);
+                map.retain(|_, v| now.saturating_sub(v.last_seen_ms) < 30_000);
+            }
         }
-        let entry = map
-            .entry(EtwFlowKey {
-                pid,
-                proto,
-                local_ip,
-                local_port,
-                remote_ip,
-                remote_port,
-            })
-            .or_default();
+        let key = EtwFlowKey {
+            pid,
+            proto,
+            local_ip,
+            local_port,
+            remote_ip,
+            remote_port,
+        };
+        if map.len() >= HARD_CAP && !map.contains_key(&key) {
+            return;
+        }
+        let entry = map.entry(key).or_default();
         if is_send {
             entry.bytes_sent = entry.bytes_sent.saturating_add(size);
         } else {
@@ -321,7 +329,7 @@ fn start_etw_background_thread() -> bool {
     }
 
     state.active.store(true, Ordering::SeqCst);
-    let _ = std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("rt-etw-net".to_string())
         .spawn(move || {
             let mut lname = to_wide_null(ETW_SESSION_NAME);
@@ -334,6 +342,7 @@ fn start_etw_background_thread() -> bool {
             let trace_handle = unsafe { OpenTraceW(&mut log_file) };
             if trace_handle.Value == u64::MAX {
                 tracing::warn!("[ETW] OpenTraceW returned INVALID_PROCESSTRACE_HANDLE");
+                stop_etw_session_by_name();
                 shared_etw_state().active.store(false, Ordering::SeqCst);
                 return;
             }
@@ -345,6 +354,12 @@ fn start_etw_background_thread() -> bool {
             }
             shared_etw_state().active.store(false, Ordering::SeqCst);
         });
+    if let Err(e) = spawn_res {
+        tracing::warn!("[ETW] Failed to spawn consumer thread: {e}");
+        stop_etw_session_by_name();
+        state.active.store(false, Ordering::SeqCst);
+        return false;
+    }
     true
 }
 
@@ -820,10 +835,17 @@ impl NetMonitorDriver for WindowsNetMonitor {
                 (_, 4) => "TCP4",
                 (_, _) => "TCP6",
             };
-            let key = format!(
-                "{}|{}|{}:{}|{}:{}",
-                tag, ekey.pid, ekey.local_ip, ekey.local_port, ekey.remote_ip, ekey.remote_port
-            );
+            let key = if ip_ver == 6 {
+                format!(
+                    "{}|{}|[{}]:{}|[{}]:{}",
+                    tag, ekey.pid, ekey.local_ip, ekey.local_port, ekey.remote_ip, ekey.remote_port
+                )
+            } else {
+                format!(
+                    "{}|{}|{}:{}|{}:{}",
+                    tag, ekey.pid, ekey.local_ip, ekey.local_port, ekey.remote_ip, ekey.remote_port
+                )
+            };
             let state = if ekey.proto == ProtocolType::Udp {
                 if age_ms < 8_000 {
                     SocketState::UdpActive

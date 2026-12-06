@@ -191,13 +191,13 @@ impl FlightRecorder {
             if self.frames.len() >= self.capacity {
                 self.frames.pop_front();
             }
-            self.next_seq = self.next_seq.max(f.seq + 1);
+            self.next_seq = self.next_seq.max(f.seq.saturating_add(1));
             self.frames.push_back(f);
         }
     }
 
     pub fn export_to_file(frames: &[FlightFrame], path: &Path, hostname: &str) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let payload = FlightRecordingFile {

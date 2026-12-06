@@ -607,10 +607,10 @@ fn render_memory_detail(
         ui.add_space(12.0);
         ui.label(egui::RichText::new("Top Memory Consumers").strong().size(12.5));
         ui.add_space(4.0);
-        let mut by_mem = snap.processes.clone();
+        let mut by_mem: Vec<&crate::telemetry::RichProcess> = snap.processes.iter().collect();
         by_mem.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
         let top_m = by_mem.first().map(|x| x.memory_bytes).unwrap_or(1).max(1) as f32;
-        for pr in by_mem.iter().take(10) {
+        for pr in by_mem.into_iter().take(10) {
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [180.0, 18.0],

@@ -39,10 +39,16 @@ impl TLSHandshakeAnalyzer {
         if payload.len() < 5 {
             return None;
         }
-        match payload[1] {
+        // TLS record version is (payload[1]=major 0x03, payload[2]=minor).
+        if payload[1] != 0x03 {
+            return None;
+        }
+        match payload[2] {
+            0x00 => Some("SSL 3.0".to_string()),
             0x01 => Some("TLS 1.0".to_string()),
             0x02 => Some("TLS 1.1".to_string()),
             0x03 => Some("TLS 1.2+".to_string()),
+            0x04 => Some("TLS 1.3".to_string()),
             _ => None,
         }
     }

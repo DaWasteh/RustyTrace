@@ -502,7 +502,7 @@ impl LogSeriesSnapshot {
                     w_sum: 0.0,
                     avg_sum: 0.0,
                     min: f32::INFINITY,
-                    max: 0.0,
+                    max: f32::NEG_INFINITY,
                     bucket_hits: 0,
                     max_bucket_count: 0,
                     age_old: 0.0,

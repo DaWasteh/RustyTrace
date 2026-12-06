@@ -164,22 +164,35 @@ impl BenchmarkRunner {
         let state = Arc::clone(&self.state);
         let hpath = self.history_path.clone();
 
-        let _ = std::thread::Builder::new()
+        let state_err = Arc::clone(&self.state);
+        if let Err(e) = std::thread::Builder::new()
             .name("rt-bench-mem".to_string())
             .spawn(move || {
                 let start_all = Instant::now();
                 // 256 MB per buffer (512 MB total working set) exceeds modern L3 / 3D V-Cache
                 let bytes: usize = 256 * 1024 * 1024;
                 let count = bytes / 8;
-                let mut src = vec![0u64; count];
-                let mut dst = vec![0u64; count];
+                let mut src: Vec<u64> = Vec::new();
+                let mut dst: Vec<u64> = Vec::new();
+                if src.try_reserve_exact(count).is_err() || dst.try_reserve_exact(count).is_err() {
+                    if let Ok(mut g) = state.lock() {
+                        g.running = false;
+                        g.progress = 0.0;
+                        g.last_error =
+                            Some("Insufficient free RAM for 512 MB memory benchmark".to_string());
+                        g.current_label = "Aborted".to_string();
+                    }
+                    return;
+                }
+                src.resize(count, 0);
+                dst.resize(count, 0);
 
                 // Sequential write
                 let tw = Instant::now();
                 for (i, slot) in src.iter_mut().enumerate() {
                     *slot = (i as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
                 }
-                let write_gbps = (bytes as f64 / tw.elapsed().as_secs_f64()) / 1e9;
+                let write_gbps = (bytes as f64 / tw.elapsed().as_secs_f64().max(1e-9)) / 1e9;
                 std::hint::black_box(&src);
 
                 if let Ok(mut g) = state.lock() {
@@ -192,7 +205,7 @@ impl BenchmarkRunner {
                     dst.copy_from_slice(&src);
                     std::hint::black_box(&dst);
                 }
-                let copy_gbps = ((bytes as f64 * 3.0) / tc.elapsed().as_secs_f64()) / 1e9;
+                let copy_gbps = ((bytes as f64 * 3.0) / tc.elapsed().as_secs_f64().max(1e-9)) / 1e9;
 
                 // Sequential read
                 let tr = Instant::now();
@@ -209,7 +222,7 @@ impl BenchmarkRunner {
                         .wrapping_add(chunk[7]);
                 }
                 std::hint::black_box(sum);
-                let read_gbps = (bytes as f64 / tr.elapsed().as_secs_f64()) / 1e9;
+                let read_gbps = (bytes as f64 / tr.elapsed().as_secs_f64().max(1e-9)) / 1e9;
 
                 let res = BenchmarkResult {
                     timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -229,7 +242,14 @@ impl BenchmarkRunner {
                     g.history.truncate(40);
                     Self::save_history(&hpath, &g.history);
                 }
-            });
+            })
+        {
+            if let Ok(mut g) = state_err.lock() {
+                g.running = false;
+                g.last_error = Some(format!("Failed to spawn benchmark thread: {e}"));
+                g.current_label = "Aborted".to_string();
+            }
+        }
     }
 
     pub fn run_disk_benchmark(&self, dir: PathBuf) {

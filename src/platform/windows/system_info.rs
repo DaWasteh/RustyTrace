@@ -1191,7 +1191,54 @@ pub fn list_startup_apps() -> Vec<StartupEntry> {
                 )
             };
             if rc.is_err() {
+                if rc == ERROR_MORE_DATA {
+                    // Retry with dynamic buffer on oversized startup value instead of truncating the loop.
+                    let mut big_name = vec![0u16; (name_len as usize + 2).max(512)];
+                    let mut big_name_len = big_name.len() as u32;
+                    let mut big_data = vec![0u8; (data_len as usize + 4).max(4096)];
+                    let mut big_data_len = big_data.len() as u32;
+                    let rc2 = unsafe {
+                        RegEnumValueW(
+                            hkey,
+                            index,
+                            Some(PWSTR(big_name.as_mut_ptr())),
+                            &mut big_name_len,
+                            None,
+                            Some(&mut val_type),
+                            Some(big_data.as_mut_ptr()),
+                            Some(&mut big_data_len),
+                        )
+                    };
+                    if rc2.is_err() || (val_type != 1 && val_type != 2) {
+                        index += 1;
+                        continue;
+                    }
+                    let nm = String::from_utf16_lossy(&big_name[..big_name_len as usize]);
+                    let wlen = (big_data_len as usize) / 2;
+                    let wslice: Vec<u16> = big_data[..wlen * 2]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|&c| c != 0)
+                        .collect();
+                    let command = String::from_utf16_lossy(&wslice);
+                    let enabled = is_startup_approved(root, approved_key, &nm);
+                    entries.push(StartupEntry {
+                        id: format!("{scope}|{run_key}|{nm}"),
+                        name: nm,
+                        command,
+                        location: format!("{scope} ({run_key})"),
+                        scope: scope.to_string(),
+                        enabled,
+                        can_toggle: true,
+                    });
+                    index += 1;
+                    continue;
+                }
                 break;
+            }
+            if val_type != 1 && val_type != 2 {
+                index += 1;
+                continue;
             }
             index += 1;
             let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
@@ -1227,9 +1274,10 @@ pub fn list_startup_apps() -> Vec<StartupEntry> {
             .join("Startup");
         collect_startup_folder(&folder, "User Startup Folder", &mut entries);
     }
-    let common_folder = std::path::PathBuf::from(
-        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp",
-    );
+    let pd_root = std::env::var_os("ProgramData")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    let common_folder = pd_root.join(r"Microsoft\Windows\Start Menu\Programs\StartUp");
     collect_startup_folder(&common_folder, "All Users Startup Folder", &mut entries);
 
     entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));

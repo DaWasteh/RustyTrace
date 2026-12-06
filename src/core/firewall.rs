@@ -168,9 +168,10 @@ impl FirewallManager {
             sockets_killed: 0,
         };
 
-        // Load persisted rules & reconcile against OS firewall (purge orphaned persistent filters first if elevated)
+        // Load persisted rules & reconcile against OS firewall (purge orphaned persistent
+        // filters on startup even when rules.toml is empty or all temporary rules expired).
         let loaded = mgr.engine.load_rules();
-        if !loaded.is_empty() {
+        if !loaded.is_empty() || mgr.backend.summary().available {
             mgr.resync_all(false);
         }
         mgr
@@ -333,11 +334,22 @@ impl FirewallManager {
         }
     }
 
-    /// Extend a temporary rule by `extra_seconds`.
+    /// Extend a temporary rule by `extra_seconds` (if previously permanent, replace its persistent filter).
     pub fn extend_rule(&mut self, rule_id: u32, extra_seconds: u64) {
+        let was_permanent = self
+            .engine
+            .get_rules()
+            .into_iter()
+            .find(|r| r.rule_id == rule_id)
+            .is_some_and(|r| !r.temporary);
         if let Some(updated) = self.engine.extend_rule_ttl(rule_id, extra_seconds) {
             let _ = self.engine.save_rules();
-            if !self.handles.contains_key(&rule_id) {
+            if was_permanent {
+                if let Some(old) = self.handles.remove(&rule_id) {
+                    let _ = self.backend.remove_rule(rule_id, &old);
+                }
+                let _ = self.apply_single(&updated);
+            } else if !self.handles.contains_key(&rule_id) {
                 let _ = self.apply_single(&updated);
             }
             self.log(
@@ -542,7 +554,9 @@ impl FirewallManager {
         let extra_ips = if let Some(ref dom) = rule.remote_domain {
             if !dom.trim().is_empty() {
                 let ips = crate::dns_cache::resolve_domain_ips(dom);
-                let strs: Vec<String> = ips.iter().map(|i| i.to_string()).collect();
+                let mut strs: Vec<String> = ips.iter().map(|i| i.to_string()).collect();
+                strs.sort();
+                strs.dedup();
                 self.domain_ips.insert(rule.rule_id, strs);
                 if ips.is_empty() && !rule.has_remote_ip() {
                     let st = RuleEnforcementState::PendingDns {

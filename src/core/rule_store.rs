@@ -55,6 +55,12 @@ impl RuleStore {
                 }
                 Err(e) => {
                     tracing::error!("[RuleStore] Failed to parse rules file: {}", e);
+                    let bak = self.path.with_extension("toml.corrupt.bak");
+                    if let Err(be) = fs::copy(&self.path, &bak) {
+                        tracing::warn!("[RuleStore] Could not back up corrupt rules file: {be}");
+                    } else {
+                        tracing::warn!("[RuleStore] Backed up corrupt rules file to {:?}", bak);
+                    }
                     Vec::new()
                 }
             },
@@ -67,7 +73,7 @@ impl RuleStore {
 
     /// Save rules to disk (write to temp file then rename for crash safety).
     pub fn save(&self, rules: &[AccessRule]) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
 

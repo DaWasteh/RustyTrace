@@ -70,12 +70,19 @@ impl AppHistoryTracker {
             last_save_ms: now,
         };
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(file) = serde_json::from_str::<AppHistoryFile>(&raw) {
-                tracker.since_ms = if file.since_ms > 0 { file.since_ms } else { now };
-                for entry in file.entries {
-                    let set: HashSet<String> = entry.remote_ips.iter().cloned().collect();
-                    tracker.remote_ip_sets.insert(entry.app_key.clone(), set);
-                    tracker.entries.insert(entry.app_key.clone(), entry);
+            match serde_json::from_str::<AppHistoryFile>(&raw) {
+                Ok(file) => {
+                    tracker.since_ms = if file.since_ms > 0 { file.since_ms } else { now };
+                    for entry in file.entries {
+                        let set: HashSet<String> = entry.remote_ips.iter().cloned().collect();
+                        tracker.remote_ip_sets.insert(entry.app_key.clone(), set);
+                        tracker.entries.insert(entry.app_key.clone(), entry);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("[AppHistory] Failed to parse {:?}: {e}", path);
+                    let bak = path.with_extension("json.corrupt.bak");
+                    let _ = std::fs::copy(&path, &bak);
                 }
             }
         }
@@ -128,14 +135,18 @@ impl AppHistoryTracker {
                 active_seconds: 0.0,
             });
 
-        entry.cpu_seconds += cpu_delta_secs.max(0.0);
+        if cpu_delta_secs.is_finite() && cpu_delta_secs > 0.0 {
+            entry.cpu_seconds += cpu_delta_secs;
+        }
         entry.peak_memory_bytes = entry.peak_memory_bytes.max(memory_bytes);
         entry.disk_read_bytes = entry.disk_read_bytes.saturating_add(disk_read_delta);
         entry.disk_write_bytes = entry.disk_write_bytes.saturating_add(disk_write_delta);
         entry.net_sent_bytes = entry.net_sent_bytes.saturating_add(net_sent_delta);
         entry.net_recv_bytes = entry.net_recv_bytes.saturating_add(net_recv_delta);
         entry.connections_seen = entry.connections_seen.saturating_add(new_connections);
-        entry.active_seconds += dt_secs.max(0.0);
+        if dt_secs.is_finite() && dt_secs > 0.0 {
+            entry.active_seconds += dt_secs;
+        }
         entry.last_seen_ms = now;
         if entry.exe_path.is_empty() && !exe_path.is_empty() {
             entry.exe_path = exe_path.to_string();
@@ -149,6 +160,21 @@ impl AppHistoryTracker {
                 }
             }
         }
+        // Cap total tracked applications to prevent unbounded memory/JSON growth (e.g. temp build tools).
+        const MAX_HISTORY_APPS: usize = 2048;
+        if self.entries.len() > MAX_HISTORY_APPS {
+            let drop_count = self.entries.len() - MAX_HISTORY_APPS;
+            let mut by_age: Vec<(String, u64)> = self
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_seen_ms))
+                .collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            for (old_k, _) in by_age.into_iter().take(drop_count) {
+                self.entries.remove(&old_k);
+                self.remote_ip_sets.remove(&old_k);
+            }
+        }
         self.dirty = true;
     }
 
@@ -156,8 +182,8 @@ impl AppHistoryTracker {
     pub fn snapshot(&self) -> (u64, Vec<AppHistoryEntry>) {
         let mut list: Vec<AppHistoryEntry> = self.entries.values().cloned().collect();
         list.sort_by(|a, b| {
-            let na = a.net_sent_bytes + a.net_recv_bytes;
-            let nb = b.net_sent_bytes + b.net_recv_bytes;
+            let na = a.net_sent_bytes.saturating_add(a.net_recv_bytes);
+            let nb = b.net_sent_bytes.saturating_add(b.net_recv_bytes);
             nb.cmp(&na).then_with(|| {
                 b.cpu_seconds
                     .partial_cmp(&a.cpu_seconds)
@@ -185,7 +211,7 @@ impl AppHistoryTracker {
     }
 
     pub fn save(&mut self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let file = AppHistoryFile {

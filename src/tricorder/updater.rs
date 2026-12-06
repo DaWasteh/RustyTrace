@@ -69,14 +69,28 @@ impl UpdateChecker {
             *g = UpdateStatus::Checking;
         }
         let slot = Arc::clone(&self.status);
-        let _ = std::thread::Builder::new()
+        let slot_err = Arc::clone(&self.status);
+        if let Err(e) = std::thread::Builder::new()
             .name("rt-update-check".to_string())
             .spawn(move || {
                 let res = check_git_checkout();
                 if let Ok(mut g) = slot.lock() {
                     *g = res;
                 }
-            });
+            })
+        {
+            if let Ok(mut g) = slot_err.lock() {
+                *g = UpdateStatus::Result {
+                    ok: false,
+                    can_pull: false,
+                    branch: String::new(),
+                    local_sha: String::new(),
+                    remote_sha: String::new(),
+                    behind_count: 0,
+                    message: format!("Failed to start update check thread: {e}"),
+                };
+            }
+        }
     }
 
     pub fn start_pull(&self) {
@@ -87,14 +101,28 @@ impl UpdateChecker {
             *g = UpdateStatus::Pulling;
         }
         let slot = Arc::clone(&self.status);
-        let _ = std::thread::Builder::new()
+        let slot_err = Arc::clone(&self.status);
+        if let Err(e) = std::thread::Builder::new()
             .name("rt-update-pull".to_string())
             .spawn(move || {
                 let res = pull_git_checkout();
                 if let Ok(mut g) = slot.lock() {
                     *g = res;
                 }
-            });
+            })
+        {
+            if let Ok(mut g) = slot_err.lock() {
+                *g = UpdateStatus::Result {
+                    ok: false,
+                    can_pull: false,
+                    branch: String::new(),
+                    local_sha: String::new(),
+                    remote_sha: String::new(),
+                    behind_count: 0,
+                    message: format!("Failed to start git pull thread: {e}"),
+                };
+            }
+        }
     }
 }
 
@@ -167,15 +195,37 @@ fn is_rustytrace_repo(dir: &Path) -> bool {
 
 fn run_git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(repo);
+    cmd.args(args)
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to run git: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("git command timed out after 20s".to_string());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return Err(format!("Failed while waiting for git: {e}")),
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to read git output: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {

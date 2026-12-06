@@ -315,7 +315,11 @@ fn bin_series_max(data: &[f32], bins: usize) -> Vec<f32> {
         return Vec::new();
     }
     if data.len() <= bins {
-        return data.to_vec();
+        return data
+            .iter()
+            .copied()
+            .map(|v| if v.is_finite() { v } else { 0.0 })
+            .collect();
     }
     let mut out = Vec::with_capacity(bins);
     let n = data.len();
