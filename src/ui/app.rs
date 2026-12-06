@@ -260,6 +260,18 @@ impl RustyTraceApp {
                     ("10_tricorder_dark", NavView::Tricorder, ThemeKind::ObsidianDark, false),
                     ("11_tricorder_edit", NavView::Tricorder, ThemeKind::ObsidianDark, true),
                     ("12_tricorder_light", NavView::Tricorder, ThemeKind::DaylightLight, false),
+                    ("13_conn_inspector", NavView::Connections, ThemeKind::ObsidianDark, false),
+                    ("14_conn_dns_cache", NavView::Connections, ThemeKind::ObsidianDark, false),
+                    ("15_conn_domain_matcher", NavView::Connections, ThemeKind::ObsidianDark, false),
+                    ("16_rules_whatif", NavView::Rules, ThemeKind::ObsidianDark, false),
+                    ("17_rules_import_blocklist", NavView::Rules, ThemeKind::ObsidianDark, false),
+                    ("18_rules_import_presets_light", NavView::Rules, ThemeKind::DaylightLight, false),
+                    ("19_proc_inspector", NavView::Processes, ThemeKind::ObsidianDark, false),
+                    ("20_perf_memory_bar", NavView::Performance, ThemeKind::ObsidianDark, false),
+                    ("21_perf_gpu_vram", NavView::Performance, ThemeKind::ObsidianDark, false),
+                    ("22_perf_single_disk", NavView::Performance, ThemeKind::ObsidianDark, false),
+                    ("23_flight_marker", NavView::FlightRecorder, ThemeKind::ObsidianDark, false),
+                    ("24_mini_mode", NavView::Dashboard, ThemeKind::ObsidianDark, false),
                 ],
                 index: 0,
                 stage: 0,
@@ -2363,7 +2375,7 @@ impl RustyTraceApp {
             }
         }
 
-        let Some((_, view, theme_kind, open_modal)) = tour.steps.get(tour.index).copied() else {
+        let Some((step_name, view, theme_kind, open_modal)) = tour.steps.get(tour.index).copied() else {
             return;
         };
         if self.active_view != view {
@@ -2375,6 +2387,9 @@ impl RustyTraceApp {
             apply_palette(ctx, &self.palette);
             self.last_applied_theme = Some(theme_kind);
         }
+        self.mini_mode = step_name == "24_mini_mode";
+        self.rules_state.import_open = false;
+        self.rules_state.show_tester = false;
         if view == NavView::Tricorder {
             self.tricorder_state.edit_mode = open_modal;
             self.rule_modal.open = false;
@@ -2387,13 +2402,97 @@ impl RustyTraceApp {
             self.tricorder_state.edit_mode = false;
             self.rule_modal.open = open_modal;
         }
+        match step_name {
+            "03_connections" => {
+                self.conn_state.sub_tab = crate::ui::connections_view::ConnSubTab::Connections;
+                self.conn_state.selected_key = None;
+            }
+            "13_conn_inspector" => {
+                self.conn_state.sub_tab = crate::ui::connections_view::ConnSubTab::Connections;
+                if self.conn_state.selected_key.is_none() {
+                    let snap = self.hub.snapshot();
+                    if let Some(c) = snap
+                        .connections
+                        .iter()
+                        .find(|c| c.active && !c.state.is_listening() && c.remote_port != 0 && !c.is_local)
+                        .or_else(|| snap.connections.iter().find(|c| c.active && c.remote_port != 0))
+                    {
+                        self.conn_state.selected_key = Some(c.key.clone());
+                        self.hub.traceroute.start(&c.remote_ip);
+                    }
+                }
+            }
+            "14_conn_dns_cache" => {
+                self.conn_state.sub_tab = crate::ui::connections_view::ConnSubTab::DnsCache;
+                self.conn_state.selected_key = None;
+            }
+            "15_conn_domain_matcher" => {
+                self.conn_state.sub_tab = crate::ui::connections_view::ConnSubTab::DomainTrie;
+                self.conn_state.trie_error = Some("Unclosed regex delimiter (use /pattern/ or /pattern/i)".to_string());
+                self.conn_state.trie_result = Some("MATCH (SuffixTrie): 'doubleclick.net'".to_string());
+            }
+            "16_rules_whatif" => {
+                self.rules_state.show_tester = true;
+            }
+            "17_rules_import_blocklist" => {
+                self.rules_state.import_open = true;
+                self.rules_state.import_tab = crate::ui::rules_view::RuleImportTab::Blocklist;
+                if self.rules_state.import_text.is_empty() {
+                    self.rules_state.import_text = "0.0.0.0 ads.example.invalid\n||tracker.example.invalid^\n@@||safe.tracker.example.invalid^\n198.51.100.0/24".to_string();
+                }
+            }
+            "18_rules_import_presets_light" => {
+                self.rules_state.import_open = true;
+                self.rules_state.import_tab = crate::ui::rules_view::RuleImportTab::Presets;
+            }
+            "19_proc_inspector" => {
+                if self.proc_state.selected.is_none() {
+                    let snap = self.hub.snapshot();
+                    if let Some(pr) = snap
+                        .processes
+                        .iter()
+                        .find(|p| p.active_connections > 0 && p.parent_pid.is_some())
+                        .or_else(|| snap.processes.first())
+                    {
+                        self.proc_state.selected = Some(pr.identity);
+                    }
+                }
+            }
+            "20_perf_memory_bar" => {
+                self.perf_state.selected = crate::ui::performance_view::PerfTarget::Memory;
+            }
+            "21_perf_gpu_vram" => {
+                let snap = self.hub.snapshot();
+                let gi = if snap.gpus.len() > 1 { 1 } else { 0 };
+                self.perf_state.selected = crate::ui::performance_view::PerfTarget::Gpu(gi);
+            }
+            "22_perf_single_disk" => {
+                let snap = self.hub.snapshot();
+                if let Some(d) = snap.physical_disks.first() {
+                    self.perf_state.selected =
+                        crate::ui::performance_view::PerfTarget::Disk(d.instance.clone());
+                } else {
+                    self.perf_state.selected = crate::ui::performance_view::PerfTarget::DiskIo;
+                }
+            }
+            "23_flight_marker" => {
+                let snap = self.hub.snapshot();
+                if !snap.flight_frames.iter().any(|f| f.marker_note.is_some()) {
+                    self.hub
+                        .send(HubCommand::DropFlightMarker("E2E Bookmark".to_string()));
+                }
+            }
+            _ => {}
+        }
 
         let wait_needed = if tour.index == 0 {
             Duration::from_millis(3200)
+        } else if step_name == "13_conn_inspector" {
+            Duration::from_millis(2800)
         } else if view == NavView::Tricorder && !open_modal {
             Duration::from_millis(1200)
         } else {
-            Duration::from_millis(350)
+            Duration::from_millis(450)
         };
         if tour.stage == 0 && (tour.index > 0 || tick >= 3) && tour.stage_since.elapsed() >= wait_needed {
             tour.stage = 1;

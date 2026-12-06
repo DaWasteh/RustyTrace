@@ -891,7 +891,7 @@ impl TricorderViewState {
                     "Global System & Graphics",
                     tc.title_green,
                     self.edit_mode
-                        .then_some("Edit-Mode: Ziehen zum Verschieben · Rechtsklick für Farbe"),
+                        .then_some("Edit Mode: Drag to reorder · Right-click for color"),
                 ) {
                     self.config.global_collapsed = !self.config.global_collapsed;
                     let _ = self.config.save_default();
