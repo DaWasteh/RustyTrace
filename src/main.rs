@@ -190,7 +190,10 @@ fn main() -> error::Result<()> {
             }
             "--view" | "--theme" | "--capture-tour" | "--renderer" | "--start-normal"
             | "--start-maximized" | "--maximized" | "--start-minimized" | "--minimized"
-            | "--start-tray" => {
+            | "--start-tray" | "--delay" | "--run-startup-queue" => {
+                return dispatch_gui_flags(&args[1..]);
+            }
+            other if other.starts_with("--delay=") => {
                 return dispatch_gui_flags(&args[1..]);
             }
             other => {
@@ -205,7 +208,7 @@ fn main() -> error::Result<()> {
         }
     }
 
-    run_gui(None, None, None, None, None)
+    run_gui(None, None, None, None, None, false)
 }
 
 fn dispatch_gui_flags(rest: &[String]) -> error::Result<()> {
@@ -214,6 +217,8 @@ fn dispatch_gui_flags(rest: &[String]) -> error::Result<()> {
     let mut tour = None;
     let mut trace_path: Option<PathBuf> = None;
     let startup_mode = rustytrace::tricorder::autostart::parse_startup_mode_arg(rest);
+    let startup_delay = rustytrace::tricorder::autostart::parse_startup_delay_arg(rest);
+    let run_startup_queue = rustytrace::tricorder::autostart::has_run_startup_queue_arg(rest);
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -241,8 +246,14 @@ fn dispatch_gui_flags(rest: &[String]) -> error::Result<()> {
                     i += 1;
                 }
             }
+            "--delay" => {
+                if rest.get(i + 1).is_some() {
+                    i += 1;
+                }
+            }
             "--start-normal" | "--start-maximized" | "--maximized" | "--start-minimized"
-            | "--minimized" | "--start-tray" => {}
+            | "--minimized" | "--start-tray" | "--run-startup-queue" => {}
+            other if other.starts_with("--delay=") => {}
             other => {
                 let p = PathBuf::from(other);
                 if p.exists() || trace_file::TraceFile::is_rtrace_file(&p) {
@@ -252,6 +263,10 @@ fn dispatch_gui_flags(rest: &[String]) -> error::Result<()> {
         }
         i += 1;
     }
+    if startup_delay > 0 {
+        info!("Delaying startup by {startup_delay}s (--delay)");
+        std::thread::sleep(Duration::from_secs(startup_delay as u64));
+    }
     if let Some(p) = trace_path {
         let trace = trace_file::TraceFile::load(&p).map_err(|e| {
             error!("Failed to load trace file '{}': {}", p.display(), e);
@@ -260,9 +275,9 @@ fn dispatch_gui_flags(rest: &[String]) -> error::Result<()> {
                 format!("Invalid trace file: {e}"),
             ))
         })?;
-        return run_gui(Some(trace), view, theme, tour, startup_mode);
+        return run_gui(Some(trace), view, theme, tour, startup_mode, run_startup_queue);
     }
-    run_gui(None, view, theme, tour, startup_mode)
+    run_gui(None, view, theme, tour, startup_mode, run_startup_queue)
 }
 
 fn parse_nav_view(s: &str) -> Option<ui::app::NavView> {
@@ -309,6 +324,8 @@ fn print_usage() {
     println!("  rustytrace --start-maximized  Start maximized (--maximized)");
     println!("  rustytrace --start-minimized  Start minimized or in system tray (--minimized)");
     println!("  rustytrace --start-tray       Start hidden directly in the system tray");
+    println!("  rustytrace --delay <secs>     Wait N seconds (0..=600) before opening the GUI");
+    println!("  rustytrace --run-startup-queue Run the configured delayed autostart app sequence");
     println!("  rustytrace --elevate          Relaunch with Administrator / root privileges");
     println!("  rustytrace --debug            Enable debug logging + live debug console window");
     println!("  rustytrace --console          Attach or open a live console window for logs");
@@ -734,7 +751,7 @@ fn open_trace_file(path: &PathBuf) -> error::Result<()> {
         path.display(),
         trace.metadata.flow_count
     );
-    run_gui(Some(trace), None, None, None, None)
+    run_gui(Some(trace), None, None, None, None, false)
 }
 
 /// Verify a saved window rect intersects at least one active display so disconnecting a
@@ -777,6 +794,7 @@ fn run_gui(
     theme_override: Option<rustytrace::ThemeKind>,
     capture_tour: Option<PathBuf>,
     startup_mode: Option<rustytrace::tricorder::autostart::StartupMode>,
+    run_startup_queue: bool,
 ) -> error::Result<()> {
     let title = if trace_file.is_some() {
         "RustyTrace — Trace Viewer"
@@ -904,6 +922,7 @@ fn run_gui(
                     theme_override,
                     tour,
                     startup_mode,
+                    run_startup_queue,
                 )))
             }),
         ) {

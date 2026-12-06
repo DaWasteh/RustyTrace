@@ -1444,11 +1444,12 @@ pub fn list_startup_apps() -> Vec<StartupEntry> {
                         .collect();
                     let command = String::from_utf16_lossy(&wslice);
                     let enabled = is_startup_approved(root, approved_key, &nm);
+                    let root_tag = if root == HKEY_CURRENT_USER { "HKCU" } else { "HKLM" };
                     entries.push(StartupEntry {
-                        id: format!("{scope}|{run_key}|{nm}"),
+                        id: format!("{root_tag}|{approved_key}|{nm}"),
                         name: nm,
                         command,
-                        location: format!("{scope} ({run_key})"),
+                        location: format!("{root_tag}\\{run_key}"),
                         scope: scope.to_string(),
                         enabled,
                         can_toggle: true,
@@ -2065,4 +2066,88 @@ pub fn launch_new_task(command_line: &str, elevated: bool) -> Result<(), String>
             file_part, hinst.0 as isize
         ))
     }
+}
+
+/// Launch an executable, shortcut (`.lnk`), script, or command line with optional arguments,
+/// working directory, and UAC elevation, returning the spawned PID when available.
+pub fn launch_process_with_options(
+    command: &str,
+    extra_args: &str,
+    working_dir: &str,
+    elevated: bool,
+) -> Result<Option<u32>, String> {
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use windows::Win32::System::Threading::GetProcessId;
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let (exe_part, inline_args) = crate::platform::split_command_and_args(command);
+    if exe_part.is_empty() {
+        return Err("Empty command line".to_string());
+    }
+    let combined_args = match (inline_args.is_empty(), extra_args.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => inline_args,
+        (true, false) => extra_args.trim().to_string(),
+        (false, false) => format!("{inline_args} {}", extra_args.trim()),
+    };
+    let cwd = working_dir.trim();
+    let exe_lower = exe_part.to_ascii_lowercase();
+    let is_direct_binary =
+        !elevated && (exe_lower.ends_with(".exe") || exe_lower.ends_with(".com"));
+
+    // For direct non-elevated executables that exist (or are plain names on PATH), prefer
+    // `std::process::Command` with `raw_arg` so we reliably capture the child PID for affinity.
+    if is_direct_binary && (Path::new(&exe_part).is_file() || !exe_part.contains(['\\', '/'])) {
+        let mut cmd = std::process::Command::new(&exe_part);
+        if !combined_args.is_empty() {
+            cmd.raw_arg(&combined_args);
+        }
+        if !cwd.is_empty() && Path::new(cwd).is_dir() {
+            cmd.current_dir(cwd);
+        } else if let Some(parent) = Path::new(&exe_part).parent() {
+            if parent.is_dir() {
+                cmd.current_dir(parent);
+            }
+        }
+        if let Ok(child) = cmd.spawn() {
+            return Ok(Some(child.id()));
+        }
+    }
+
+    // Fallback to ShellExecuteExW for `.lnk` shortcuts, scripts, URLs, or UAC elevation (`runas`).
+    let verb = to_wide_null(if elevated { "runas" } else { "open" });
+    let file = to_wide_null(&exe_part);
+    let params = to_wide_null(&combined_args);
+    let dir_w = to_wide_null(cwd);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: if combined_args.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(params.as_ptr())
+        },
+        lpDirectory: if cwd.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(dir_w.as_ptr())
+        },
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut sei) }.map_err(|e| format!("Could not launch '{exe_part}': {e}"))?;
+    let pid = if !sei.hProcess.is_invalid() && !sei.hProcess.0.is_null() {
+        let id = unsafe { GetProcessId(sei.hProcess) };
+        unsafe {
+            let _ = CloseHandle(sei.hProcess);
+        }
+        (id != 0).then_some(id)
+    } else {
+        None
+    };
+    Ok(pid)
 }

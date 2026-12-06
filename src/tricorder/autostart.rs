@@ -12,6 +12,8 @@ pub const WINDOWS_RUN_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersi
 pub const WINDOWS_RUN_VALUE_NAME: &str = "RustyTrace";
 pub const LINUX_AUTOSTART_FILENAME: &str = "rustytrace.desktop";
 pub const MACOS_LAUNCH_AGENT_LABEL: &str = "com.rustytrace.app";
+/// Maximum startup delay (seconds) accepted by `--delay` and login autostart entries.
+pub const MAX_AUTOSTART_DELAY_SECS: u32 = 600;
 
 const DESKTOP_EXEC_SPECIAL: &str = " \t\n\"'\\><~|&;$*?#()`";
 
@@ -41,6 +43,34 @@ pub fn parse_startup_mode_arg(args: &[String]) -> Option<StartupMode> {
     mode
 }
 
+/// Parse `--delay <seconds>` (clamped to `0..=MAX_AUTOSTART_DELAY_SECS`, last flag wins).
+pub fn parse_startup_delay_arg(args: &[String]) -> u32 {
+    let mut delay = 0u32;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--delay" {
+            if let Some(raw) = args.get(i + 1) {
+                if let Ok(v) = raw.trim().parse::<u32>() {
+                    delay = v.min(MAX_AUTOSTART_DELAY_SECS);
+                }
+                i += 1;
+            }
+        } else if let Some(rest) = a.strip_prefix("--delay=") {
+            if let Ok(v) = rest.trim().parse::<u32>() {
+                delay = v.min(MAX_AUTOSTART_DELAY_SECS);
+            }
+        }
+        i += 1;
+    }
+    delay
+}
+
+/// Return `true` when `--run-startup-queue` is present in `args`.
+pub fn has_run_startup_queue_arg(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--run-startup-queue")
+}
+
 pub fn autostart_platform_label() -> &'static str {
     if cfg!(windows) {
         "Windows"
@@ -59,8 +89,25 @@ pub fn autostart_command(
     mode: AutostartMode,
     open_tricorder: bool,
 ) -> Vec<String> {
+    autostart_command_ex(executable, mode, open_tricorder, 0, false)
+}
+
+/// Build the argv list written into the per-user login autostart entry, including optional
+/// login startup delay (`--delay <secs>`) and delayed app sequence trigger (`--run-startup-queue`).
+pub fn autostart_command_ex(
+    executable: &Path,
+    mode: AutostartMode,
+    open_tricorder: bool,
+    delay_secs: u32,
+    run_startup_queue: bool,
+) -> Vec<String> {
     let exe_str = executable.to_string_lossy().into_owned();
     let mut cmd = vec![exe_str];
+    let clamped_delay = delay_secs.min(MAX_AUTOSTART_DELAY_SECS);
+    if clamped_delay > 0 {
+        cmd.push("--delay".to_string());
+        cmd.push(clamped_delay.to_string());
+    }
     if open_tricorder {
         cmd.push("--view".to_string());
         cmd.push("tricorder".to_string());
@@ -69,6 +116,9 @@ pub fn autostart_command(
         AutostartMode::Normal => {}
         AutostartMode::Maximized => cmd.push("--start-maximized".to_string()),
         AutostartMode::Minimized => cmd.push("--start-minimized".to_string()),
+    }
+    if run_startup_queue {
+        cmd.push("--run-startup-queue".to_string());
     }
     cmd
 }
@@ -231,6 +281,18 @@ pub fn set_os_autostart(
     mode: AutostartMode,
     open_tricorder: bool,
 ) -> Result<(), String> {
+    set_os_autostart_ex(enabled, mode, open_tricorder, 0, false)
+}
+
+/// Register or remove RustyTrace's per-user login autostart entry with optional delay and
+/// delayed startup-queue execution flag (`--run-startup-queue`).
+pub fn set_os_autostart_ex(
+    enabled: bool,
+    mode: AutostartMode,
+    open_tricorder: bool,
+    delay_secs: u32,
+    run_startup_queue: bool,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -247,7 +309,13 @@ pub fn set_os_autostart(
         let val_name = to_wide(WINDOWS_RUN_VALUE_NAME);
         if enabled {
             let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-            let cmd = format_windows_cmdline(&autostart_command(&exe, mode, open_tricorder));
+            let cmd = format_windows_cmdline(&autostart_command_ex(
+                &exe,
+                mode,
+                open_tricorder,
+                delay_secs,
+                run_startup_queue,
+            ));
             let cmd_w = to_wide(&cmd);
             let bytes = unsafe {
                 std::slice::from_raw_parts(cmd_w.as_ptr() as *const u8, cmd_w.len() * 2)
@@ -308,7 +376,13 @@ pub fn set_os_autostart(
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             install_linux_app_icon();
-            let content = build_linux_autostart_desktop(&autostart_command(&exe, mode, open_tricorder));
+            let content = build_linux_autostart_desktop(&autostart_command_ex(
+                &exe,
+                mode,
+                open_tricorder,
+                delay_secs,
+                run_startup_queue,
+            ));
             let tmp = target.with_extension("tmp");
             std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
@@ -325,8 +399,13 @@ pub fn set_os_autostart(
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let content =
-                build_macos_launch_agent_plist(&autostart_command(&exe, mode, open_tricorder));
+            let content = build_macos_launch_agent_plist(&autostart_command_ex(
+                &exe,
+                mode,
+                open_tricorder,
+                delay_secs,
+                run_startup_queue,
+            ));
             let tmp = target.with_extension("tmp");
             std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
@@ -337,7 +416,7 @@ pub fn set_os_autostart(
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (enabled, mode, open_tricorder);
+        let _ = (enabled, mode, open_tricorder, delay_secs, run_startup_queue);
         Err("Autostart is not supported on this platform.".to_string())
     }
 }

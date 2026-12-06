@@ -147,6 +147,7 @@ pub struct RustyTraceApp {
     tray: SystemTrayController,
     startup_mode: Option<StartupMode>,
     startup_mode_applied: bool,
+    pending_startup_queue: bool,
     pre_tray_maximized: bool,
     force_quit: bool,
     last_titlebar_dark: Option<bool>,
@@ -187,7 +188,7 @@ struct CaptureTourState {
 
 impl RustyTraceApp {
     pub fn new(cc: &eframe::CreationContext<'_>, trace_file: Option<TraceFile>) -> Self {
-        Self::new_with_startup(cc, trace_file, None, None, None, None)
+        Self::new_with_startup(cc, trace_file, None, None, None, None, false)
     }
 
     pub fn new_with_options(
@@ -204,6 +205,7 @@ impl RustyTraceApp {
             theme_override,
             capture_tour_dir,
             None,
+            false,
         )
     }
 
@@ -214,6 +216,7 @@ impl RustyTraceApp {
         theme_override: Option<ThemeKind>,
         capture_tour_dir: Option<std::path::PathBuf>,
         startup_mode: Option<StartupMode>,
+        run_startup_queue: bool,
     ) -> Self {
         let mut config = AppConfig::load().unwrap_or_default();
         let orig_theme = config.theme;
@@ -272,6 +275,14 @@ impl RustyTraceApp {
                     ("22_perf_single_disk", NavView::Performance, ThemeKind::ObsidianDark, false),
                     ("23_flight_marker", NavView::FlightRecorder, ThemeKind::ObsidianDark, false),
                     ("24_mini_mode", NavView::Dashboard, ThemeKind::ObsidianDark, false),
+                    ("25_proc_affinity_modal", NavView::Processes, ThemeKind::ObsidianDark, false),
+                    ("26_proc_affinity_modal_light", NavView::Processes, ThemeKind::DaylightLight, false),
+                    ("27_startup_sequence_dark", NavView::StartupApps, ThemeKind::ObsidianDark, false),
+                    ("28_startup_add_modal_dark", NavView::StartupApps, ThemeKind::ObsidianDark, false),
+                    ("29_startup_add_modal_light", NavView::StartupApps, ThemeKind::DaylightLight, false),
+                    ("30_startup_os_entries_light", NavView::StartupApps, ThemeKind::DaylightLight, false),
+                    ("31_tricorder_options_dark", NavView::Tricorder, ThemeKind::ObsidianDark, false),
+                    ("32_tricorder_options_light", NavView::Tricorder, ThemeKind::DaylightLight, false),
                 ],
                 index: 0,
                 stage: 0,
@@ -310,6 +321,7 @@ impl RustyTraceApp {
             tray,
             startup_mode,
             startup_mode_applied: false,
+            pending_startup_queue: run_startup_queue && capture_tour.is_none(),
             pre_tray_maximized: false,
             force_quit: false,
             last_titlebar_dark: None,
@@ -535,6 +547,32 @@ impl RustyTraceApp {
 
     fn handle_tray_and_lifecycle(&mut self, ctx: &egui::Context) {
         self.tray.capture_main_window();
+
+        if self.pending_startup_queue {
+            let snap_now = self.hub.snapshot();
+            if snap_now.tick >= 1 {
+                self.pending_startup_queue = false;
+                let qcfg = crate::core::startup_queue::StartupQueueConfig::load_default();
+                if qcfg.auto_run_on_login && qcfg.enabled_count() > 0 {
+                    match self
+                        .hub
+                        .startup_queue
+                        .start_sequence(qcfg, snap_now.cpu_topology.clone())
+                    {
+                        Ok(n) => {
+                            self.local_toast = Some((
+                                Instant::now(),
+                                true,
+                                format!("Delayed autostart sequence started ({n} app(s))"),
+                            ));
+                        }
+                        Err(e) => {
+                            self.local_toast = Some((Instant::now(), false, e));
+                        }
+                    }
+                }
+            }
+        }
 
         if !self.startup_mode_applied && self.frame_counter >= 2 {
             self.startup_mode_applied = true;
@@ -2214,11 +2252,13 @@ impl eframe::App for RustyTraceApp {
                 }
                 NavView::StartupApps => {
                     crate::ui::system_views::render_startup_apps(
+                        ctx,
                         ui,
                         &p,
                         &snap,
                         &self.hub,
                         &mut self.sys_state,
+                        &mut self.tricorder_state.config,
                     );
                 }
                 NavView::StorageSmart => {
@@ -2392,6 +2432,24 @@ impl RustyTraceApp {
         self.mini_mode = step_name == "24_mini_mode";
         self.rules_state.import_open = false;
         self.rules_state.show_tester = false;
+        if !matches!(
+            step_name,
+            "25_proc_affinity_modal" | "26_proc_affinity_modal_light"
+        ) {
+            self.proc_state.affinity_modal = None;
+        }
+        if !matches!(
+            step_name,
+            "28_startup_add_modal_dark" | "29_startup_add_modal_light"
+        ) {
+            self.sys_state.startup_editor = None;
+        }
+        if !matches!(
+            step_name,
+            "31_tricorder_options_dark" | "32_tricorder_options_light"
+        ) {
+            self.tricorder_state.close_options_modal();
+        }
         if view == NavView::Tricorder {
             self.tricorder_state.edit_mode = open_modal;
             self.rule_modal.open = false;
@@ -2483,6 +2541,48 @@ impl RustyTraceApp {
                     self.hub
                         .send(HubCommand::DropFlightMarker("E2E Bookmark".to_string()));
                 }
+            }
+            "25_proc_affinity_modal" | "26_proc_affinity_modal_light" => {
+                if self.proc_state.affinity_modal.is_none() {
+                    let snap = self.hub.snapshot();
+                    let target = snap
+                        .processes
+                        .iter()
+                        .find(|p| p.is_self)
+                        .or_else(|| snap.processes.first());
+                    if let Some(pr) = target {
+                        self.proc_state.selected = Some(pr.identity);
+                        crate::ui::processes_view::open_affinity_modal(
+                            pr.pid,
+                            &pr.name,
+                            &snap,
+                            &mut self.proc_state,
+                        );
+                    }
+                }
+            }
+            "27_startup_sequence_dark" => {
+                self.sys_state.startup_tab =
+                    crate::ui::system_views::StartupSubTab::DelayedSequence;
+            }
+            "28_startup_add_modal_dark" | "29_startup_add_modal_light" => {
+                self.sys_state.startup_tab =
+                    crate::ui::system_views::StartupSubTab::DelayedSequence;
+                if self.sys_state.startup_editor.is_none() {
+                    let mut ed =
+                        crate::ui::system_views::StartupItemEditor::new_empty(10);
+                    ed.name = "OBS Studio".to_string();
+                    ed.command = r"C:\Program Files\obs-studio\bin\64bit\obs64.exe".to_string();
+                    ed.args = "--minimize-to-tray".to_string();
+                    ed.affinity = crate::core::affinity_rules::AffinityPreset::PhysicalOnly;
+                    self.sys_state.startup_editor = Some(ed);
+                }
+            }
+            "30_startup_os_entries_light" => {
+                self.sys_state.startup_tab = crate::ui::system_views::StartupSubTab::OsEntries;
+            }
+            "31_tricorder_options_dark" | "32_tricorder_options_light" => {
+                self.tricorder_state.open_options_modal();
             }
             _ => {}
         }

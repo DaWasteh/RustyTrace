@@ -1,17 +1,24 @@
 //! System management and hardware views:
 //! - App History (cumulative per-app CPU/RAM/Disk/Network/IPs)
 //! - Services (Windows SCM / Linux systemd / macOS launchctl)
-//! - Startup Apps (Registry Run + StartupApproved / XDG autostart / LaunchAgents)
+//! - Startup Apps (Ordered Delayed Autostart Sequence + OS Registry Run / StartupApproved / XDG / LaunchAgents)
 //! - Storage & SMART + Async Directory Treemap Analyzer
 //! - Users & Installed Applications
 //! - Hardware Info & Integrated Benchmarks
+use crate::core::affinity_rules::AffinityPreset;
+use crate::core::startup_queue::{
+    format_delay_secs, DelayMode, StartupItemRunStatus, StartupQueueConfig, StartupQueueItem,
+    MAX_INITIAL_DELAY_SECS, MAX_ITEM_DELAY_SECS,
+};
 use crate::platform::ServiceAction;
 use crate::telemetry::{HubCommand, TelemetryHub, TelemetrySnapshot};
+use crate::tricorder::autostart::{is_os_autostart_enabled, set_os_autostart_ex};
+use crate::tricorder::config::TricorderConfig;
 use crate::ui::charts::{
     badge_pill, draw_disk_treemap, format_bytes, format_cpu_time, format_time_hms, format_uptime,
     section_heading, segmented_bar,
 };
-use crate::ui::theme::{mono, with_alpha, ThemePalette};
+use crate::ui::theme::{best_text_on, mono, with_alpha, ThemePalette};
 use eframe::egui::{self, Stroke, Vec2};
 use std::path::PathBuf;
 
@@ -50,6 +57,70 @@ pub enum AppsSortCol {
     Installed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartupSubTab {
+    #[default]
+    DelayedSequence,
+    OsEntries,
+}
+
+/// Modal editor draft for adding or editing a delayed startup sequence item.
+#[derive(Debug, Clone)]
+pub struct StartupItemEditor {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub command: String,
+    pub args: String,
+    pub working_dir: String,
+    pub delay_secs: u32,
+    pub enabled: bool,
+    pub run_elevated: bool,
+    pub affinity: AffinityPreset,
+    pub custom_mask_hex: String,
+    pub source_startup_id: Option<String>,
+    pub error_msg: Option<String>,
+}
+
+impl StartupItemEditor {
+    pub fn new_empty(default_delay_secs: u32) -> Self {
+        Self {
+            editing_id: None,
+            name: String::new(),
+            command: String::new(),
+            args: String::new(),
+            working_dir: String::new(),
+            delay_secs: default_delay_secs.min(MAX_ITEM_DELAY_SECS),
+            enabled: true,
+            run_elevated: false,
+            affinity: AffinityPreset::All,
+            custom_mask_hex: "0xFF".to_string(),
+            source_startup_id: None,
+            error_msg: None,
+        }
+    }
+
+    pub fn from_item(item: &StartupQueueItem) -> Self {
+        let hex = match item.affinity {
+            AffinityPreset::Custom { mask } => format!("0x{mask:X}"),
+            _ => "0xFF".to_string(),
+        };
+        Self {
+            editing_id: Some(item.id.clone()),
+            name: item.name.clone(),
+            command: item.command.clone(),
+            args: item.args.clone(),
+            working_dir: item.working_dir.clone(),
+            delay_secs: item.delay_secs,
+            enabled: item.enabled,
+            run_elevated: item.run_elevated,
+            affinity: item.affinity,
+            custom_mask_hex: hex,
+            source_startup_id: item.source_startup_id.clone(),
+            error_msg: None,
+        }
+    }
+}
+
 pub struct SystemViewsState {
     pub history_search: String,
     pub focus_history_search: bool,
@@ -60,8 +131,13 @@ pub struct SystemViewsState {
     pub svc_running_only: bool,
     pub svc_sort: SvcSortCol,
     pub svc_asc: bool,
+    pub startup_tab: StartupSubTab,
     pub startup_search: String,
     pub focus_startup_search: bool,
+    pub startup_queue: StartupQueueConfig,
+    pub startup_queue_loaded: bool,
+    pub startup_editor: Option<StartupItemEditor>,
+    pub startup_os_autostart: Option<bool>,
     pub apps_tab_users: bool,
     pub apps_search: String,
     pub focus_apps_search: bool,
@@ -93,8 +169,13 @@ impl Default for SystemViewsState {
             svc_running_only: false,
             svc_sort: SvcSortCol::DisplayName,
             svc_asc: true,
+            startup_tab: StartupSubTab::DelayedSequence,
             startup_search: String::new(),
             focus_startup_search: false,
+            startup_queue: StartupQueueConfig::default(),
+            startup_queue_loaded: false,
+            startup_editor: None,
+            startup_os_autostart: None,
             apps_tab_users: false,
             apps_search: String::new(),
             focus_apps_search: false,
@@ -510,51 +591,801 @@ pub fn render_services(
     goto_pid
 }
 
-// ── 3. Startup Apps ─────────────────────────────────────────────────────────
+// ── 3. Startup Apps & Ordered Delayed Autostart Sequence ────────────────────
+
+fn save_startup_queue(state: &mut SystemViewsState, tc_cfg: &TricorderConfig, sync_os_hook: bool) {
+    if let Err(e) = state.startup_queue.save_default() {
+        state.status_msg = Some((false, format!("Could not save startup sequence: {e}")));
+        return;
+    }
+    if sync_os_hook && state.startup_os_autostart.unwrap_or(false) {
+        let run_flag =
+            state.startup_queue.auto_run_on_login && !state.startup_queue.items.is_empty();
+        if let Err(e) = set_os_autostart_ex(
+            true,
+            tc_cfg.autostart_mode,
+            tc_cfg.autostart_open_tricorder,
+            tc_cfg.autostart_delay_secs,
+            run_flag,
+        ) {
+            state.status_msg = Some((
+                false,
+                format!("Saved sequence, but could not refresh OS login hook: {e}"),
+            ));
+        }
+    }
+}
+
+fn parse_hex_or_dec_mask(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("Enter a non-zero CPU affinity bitmask (e.g. 0x55 or 0xFF).".to_string());
+    }
+    let val = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex.trim(), 16)
+            .map_err(|_| format!("Invalid hexadecimal affinity mask '{s}'"))?
+    } else if s.chars().any(|c| matches!(c, 'a'..='f' | 'A'..='F')) {
+        u64::from_str_radix(s, 16)
+            .map_err(|_| format!("Invalid hexadecimal affinity mask '{s}'"))?
+    } else {
+        s.parse::<u64>()
+            .map_err(|_| format!("Invalid CPU affinity mask '{s}' (use 0x... hex)"))?
+    };
+    if val == 0 {
+        return Err("Affinity mask must select at least one CPU core.".to_string());
+    }
+    Ok(val)
+}
 
 pub fn render_startup_apps(
+    ctx: &egui::Context,
     ui: &mut egui::Ui,
     p: &ThemePalette,
     snap: &TelemetrySnapshot,
     hub: &TelemetryHub,
     state: &mut SystemViewsState,
+    tc_cfg: &mut TricorderConfig,
 ) {
     if !snap.startup_loaded && !state.startup_requested {
         state.startup_requested = true;
         hub.send(HubCommand::RefreshStartup);
     }
+    if !state.startup_queue_loaded {
+        state.startup_queue = StartupQueueConfig::load_default();
+        state.startup_queue_loaded = true;
+    }
+    if state.focus_startup_search && state.startup_tab == StartupSubTab::DelayedSequence {
+        state.startup_tab = StartupSubTab::OsEntries;
+    }
+    if state.startup_os_autostart.is_none()
+        || (tc_cfg.autostart && state.startup_os_autostart == Some(false))
+    {
+        state.startup_os_autostart = Some(tc_cfg.autostart || is_os_autostart_enabled());
+    }
 
+    let run_snap = hub.startup_queue.snapshot();
+    let seq_count = state.startup_queue.items.len();
+    let os_count = snap.startup_apps.len();
     let mut do_export = false;
+    let mut queue_dirty = false;
+    let mut sync_os_hook = false;
+
     p.card_frame_compact().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            section_heading(
-                ui,
-                p,
-                "Startup Applications",
-                Some(&format!("{} entries", snap.startup_apps.len())),
+            section_heading(ui, p, "Startup Applications", None);
+            ui.selectable_value(
+                &mut state.startup_tab,
+                StartupSubTab::DelayedSequence,
+                format!("Delayed Sequence ({seq_count})"),
             );
-            let sr = ui.add(
-                egui::TextEdit::singleline(&mut state.startup_search)
-                    .hint_text("Search name or command...")
-                    .desired_width(240.0),
+            ui.selectable_value(
+                &mut state.startup_tab,
+                StartupSubTab::OsEntries,
+                format!("OS Startup Entries ({os_count})"),
             );
-            if state.focus_startup_search {
-                sr.request_focus();
-                state.focus_startup_search = false;
-            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Refresh").clicked() {
-                    hub.send(HubCommand::RefreshStartup);
-                }
-                if ui.button("Export CSV").clicked() {
-                    do_export = true;
+                match state.startup_tab {
+                    StartupSubTab::DelayedSequence => {
+                        if run_snap.running {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Stop")
+                                            .strong()
+                                            .color(best_text_on(p.red)),
+                                    )
+                                    .fill(p.red),
+                                )
+                                .on_hover_text("Cancel remaining delayed launches")
+                                .clicked()
+                            {
+                                hub.startup_queue.cancel();
+                            }
+                            if ui
+                                .button("Skip Wait")
+                                .on_hover_text("Launch the currently waiting app immediately")
+                                .clicked()
+                            {
+                                hub.startup_queue.skip_current_wait();
+                            }
+                        } else {
+                            let enabled_n = state.startup_queue.enabled_count();
+                            let run_btn = ui.add_enabled(
+                                enabled_n > 0,
+                                egui::Button::new(
+                                    egui::RichText::new("Run Sequence")
+                                        .strong()
+                                        .color(if enabled_n > 0 {
+                                            best_text_on(p.accent)
+                                        } else {
+                                            p.text_dim
+                                        }),
+                                )
+                                .fill(if enabled_n > 0 { p.accent } else { p.card_alt }),
+                            );
+                            if run_btn
+                                .on_hover_text("Run all enabled apps in order with their configured delays")
+                                .clicked()
+                            {
+                                match hub.startup_queue.start_sequence(
+                                    state.startup_queue.clone(),
+                                    snap.cpu_topology.clone(),
+                                ) {
+                                    Ok(n) => {
+                                        state.status_msg = Some((
+                                            true,
+                                            format!("Started delayed sequence ({n} app(s))"),
+                                        ));
+                                    }
+                                    Err(e) => state.status_msg = Some((false, e)),
+                                }
+                            }
+                        }
+                        if ui
+                            .button("+ Add App")
+                            .on_hover_text("Add an application to the ordered delayed startup sequence")
+                            .clicked()
+                        {
+                            let def_delay = if state.startup_queue.items.is_empty() { 0 } else { 5 };
+                            state.startup_editor = Some(StartupItemEditor::new_empty(def_delay));
+                        }
+                        if !run_snap.running
+                            && (run_snap.finished || !run_snap.statuses.is_empty())
+                            && ui.small_button("Clear Status").clicked()
+                        {
+                            hub.startup_queue.clear_status();
+                        }
+                    }
+                    StartupSubTab::OsEntries => {
+                        if ui.button("Refresh").clicked() {
+                            state.startup_os_autostart = Some(is_os_autostart_enabled());
+                            hub.send(HubCommand::RefreshStartup);
+                        }
+                        if ui.button("Export CSV").clicked() {
+                            do_export = true;
+                        }
+                    }
                 }
             });
         });
+
+        ui.add_space(4.0);
+        match state.startup_tab {
+            StartupSubTab::DelayedSequence => {
+                let enabled_n = state.startup_queue.enabled_count();
+                let total_s = state.startup_queue.total_duration_secs();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Timing:").size(10.5).color(p.text_muted));
+                    ui.add_enabled_ui(!run_snap.running, |ui| {
+                        if ui
+                            .selectable_value(
+                                &mut state.startup_queue.delay_mode,
+                                DelayMode::Sequential,
+                                DelayMode::Sequential.label(),
+                            )
+                            .on_hover_text(DelayMode::Sequential.short_hint())
+                            .changed()
+                        {
+                            queue_dirty = true;
+                        }
+                        if ui
+                            .selectable_value(
+                                &mut state.startup_queue.delay_mode,
+                                DelayMode::Absolute,
+                                DelayMode::Absolute.label(),
+                            )
+                            .on_hover_text(DelayMode::Absolute.short_hint())
+                            .changed()
+                        {
+                            queue_dirty = true;
+                        }
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Initial wait:")
+                                .size(10.5)
+                                .color(p.text_muted),
+                        );
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut state.startup_queue.initial_delay_secs)
+                                    .range(0..=MAX_INITIAL_DELAY_SECS)
+                                    .speed(0.5)
+                                    .suffix(" s"),
+                            )
+                            .on_hover_text("Grace delay before step #1 begins counting down")
+                            .changed()
+                        {
+                            queue_dirty = true;
+                        }
+                    });
+                    ui.separator();
+                    badge_pill(
+                        ui,
+                        &format!("{enabled_n} active · {}", format_delay_secs(total_s)),
+                        if enabled_n > 0 { p.cyan } else { p.text_dim },
+                    );
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut state.startup_queue.auto_run_on_login, "Auto-run at login")
+                        .on_hover_text(
+                            "Automatically execute this sequence when RustyTrace launches at OS login (--run-startup-queue)",
+                        )
+                        .changed()
+                    {
+                        queue_dirty = true;
+                        sync_os_hook = true;
+                    }
+
+                    let os_on = state.startup_os_autostart.unwrap_or(false);
+                    if os_on {
+                        badge_pill(ui, "LOGIN HOOK ON", p.green);
+                        if tc_cfg.autostart_delay_secs > 0 {
+                            badge_pill(
+                                ui,
+                                &format!("App +{}s", tc_cfg.autostart_delay_secs),
+                                p.text_dim,
+                            );
+                        }
+                    } else {
+                        badge_pill(ui, "LOGIN HOOK OFF", p.amber);
+                        if ui
+                            .small_button("Enable Login Autostart")
+                            .on_hover_text(
+                                "Register RustyTrace per-user login autostart with --run-startup-queue so this sequence runs automatically after login",
+                            )
+                            .clicked()
+                        {
+                            let run_flag = state.startup_queue.auto_run_on_login;
+                            match set_os_autostart_ex(
+                                true,
+                                tc_cfg.autostart_mode,
+                                tc_cfg.autostart_open_tricorder,
+                                tc_cfg.autostart_delay_secs,
+                                run_flag,
+                            ) {
+                                Ok(()) => {
+                                    tc_cfg.autostart = true;
+                                    let _ = tc_cfg.save_default();
+                                    state.startup_os_autostart = Some(true);
+                                    state.status_msg = Some((
+                                        true,
+                                        "Enabled RustyTrace login autostart with delayed sequence hook."
+                                            .to_string(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    state.status_msg = Some((
+                                        false,
+                                        format!("Could not register login autostart: {e}"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            StartupSubTab::OsEntries => {
+                ui.horizontal_wrapped(|ui| {
+                    let sr = ui.add(
+                        egui::TextEdit::singleline(&mut state.startup_search)
+                            .hint_text("Search name, command, or scope...")
+                            .desired_width(260.0),
+                    );
+                    if state.focus_startup_search {
+                        sr.request_focus();
+                        state.focus_startup_search = false;
+                    }
+                    if !state.startup_search.is_empty() && ui.small_button("×").clicked() {
+                        state.startup_search.clear();
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Tip: click 'Delay +' on any entry to move it into your ordered Delayed Sequence.",
+                        )
+                        .size(10.0)
+                        .color(p.text_dim),
+                    );
+                });
+            }
+        }
         draw_status_banner(ui, p, state);
     });
 
+    if queue_dirty {
+        save_startup_queue(state, tc_cfg, sync_os_hook);
+    }
+
     ui.add_space(6.0);
+    match state.startup_tab {
+        StartupSubTab::DelayedSequence => {
+            render_delayed_sequence_body(ui, p, snap, hub, state, tc_cfg, &run_snap);
+        }
+        StartupSubTab::OsEntries => {
+            render_os_startup_entries_body(ui, p, snap, hub, state, tc_cfg, do_export);
+        }
+    }
+
+    draw_startup_item_editor_modal(ctx, p, snap, state, tc_cfg);
+}
+
+fn render_delayed_sequence_body(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    hub: &TelemetryHub,
+    state: &mut SystemViewsState,
+    tc_cfg: &TricorderConfig,
+    run_snap: &crate::core::startup_queue::StartupQueueRunSnapshot,
+) {
+    // Live execution / result progress banner
+    if run_snap.running || run_snap.finished {
+        let banner_col = if run_snap.running {
+            p.accent
+        } else if run_snap.cancelled {
+            p.amber
+        } else if run_snap.failed_count > 0 {
+            p.red
+        } else {
+            p.green
+        };
+        let frac = if run_snap.finished {
+            if run_snap.total_steps > 0 {
+                run_snap.completed_steps as f32 / run_snap.total_steps as f32
+            } else {
+                1.0
+            }
+        } else if run_snap.total_planned_secs > 0 {
+            (run_snap.elapsed_secs / run_snap.total_planned_secs as f32).clamp(0.02, 0.99)
+        } else if run_snap.total_steps > 0 {
+            (run_snap.completed_steps as f32 / run_snap.total_steps as f32).clamp(0.05, 0.99)
+        } else {
+            0.0
+        };
+        p.card_frame_compact().show(ui, |ui| {
+            segmented_bar(
+                ui,
+                p,
+                22.0,
+                frac,
+                banner_col,
+                &run_snap.active_label,
+                &format!(
+                    "{}/{}  ·  {:.1}s",
+                    run_snap.completed_steps, run_snap.total_steps, run_snap.elapsed_secs
+                ),
+            );
+        });
+        ui.add_space(6.0);
+    }
+
+    let plan = state.startup_queue.execution_plan();
+
+    // Compact execution timeline strip
+    if !plan.is_empty() {
+        p.card_frame_compact().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("ORDER")
+                        .font(mono(9.0))
+                        .strong()
+                        .color(p.text_dim),
+                );
+                if state.startup_queue.initial_delay_secs > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "wait {} ->",
+                            format_delay_secs(state.startup_queue.initial_delay_secs)
+                        ))
+                        .font(mono(9.0))
+                        .color(p.text_muted),
+                    );
+                }
+                let mut prev_off = state.startup_queue.initial_delay_secs;
+                for (order_pos, &(item_idx, offset_s)) in plan.iter().enumerate() {
+                    let item = &state.startup_queue.items[item_idx];
+                    let delta = offset_s.saturating_sub(prev_off);
+                    prev_off = offset_s;
+                    if order_pos > 0 {
+                        let arrow = if delta > 0 {
+                            format!("+{} ->", format_delay_secs(delta))
+                        } else {
+                            "->".to_string()
+                        };
+                        ui.label(egui::RichText::new(arrow).font(mono(9.0)).color(p.text_dim));
+                    }
+                    let chip_col = match run_snap.statuses.get(&item.id) {
+                        Some(StartupItemRunStatus::Waiting { .. }) => p.cyan,
+                        Some(StartupItemRunStatus::Launching) => p.accent,
+                        Some(StartupItemRunStatus::Launched { .. }) => p.green,
+                        Some(StartupItemRunStatus::Failed { .. }) => p.red,
+                        Some(StartupItemRunStatus::Cancelled) => p.amber,
+                        _ => p.border,
+                    };
+                    egui::Frame::none()
+                        .fill(if chip_col == p.border {
+                            p.card_alt
+                        } else {
+                            with_alpha(chip_col, if p.is_light { 36 } else { 48 })
+                        })
+                        .stroke(Stroke::new(1.0_f32, chip_col))
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "#{} {} · T+{}",
+                                    order_pos + 1,
+                                    item.name,
+                                    format_delay_secs(offset_s)
+                                ))
+                                .font(mono(9.5))
+                                .color(p.text),
+                            );
+                        });
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    let mut move_up_idx: Option<usize> = None;
+    let mut move_dn_idx: Option<usize> = None;
+    let mut delete_idx: Option<usize> = None;
+    let mut edit_item: Option<StartupQueueItem> = None;
+    let mut test_item: Option<StartupQueueItem> = None;
+    let mut dirty = false;
+    let total_items = state.startup_queue.items.len();
+    let mode = state.startup_queue.delay_mode;
+    let offsets: std::collections::HashMap<String, u32> = state
+        .startup_queue
+        .schedule_offsets()
+        .into_iter()
+        .collect();
+
+    egui::Frame::none()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .rounding(6.0)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("startup_seq_scroll")
+                .max_height(ui.available_height().max(220.0))
+                .show(ui, |ui| {
+                    if state.startup_queue.items.is_empty() {
+                        ui.add_space(36.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("No apps in the delayed startup sequence yet.")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Add apps here or adopt entries from OS Startup Entries to launch them one-by-one with custom delays and optional CPU / No-SMT affinity.",
+                                )
+                                .size(11.0)
+                                .color(p.text_muted),
+                            );
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                // Center pair of action buttons cleanly
+                                let total_w = 324.0_f32;
+                                let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+                                ui.add_space(pad);
+                                if ui.button("+ Add Application...").clicked() {
+                                    state.startup_editor = Some(StartupItemEditor::new_empty(0));
+                                }
+                                if ui.button("Browse OS Startup Entries >").clicked() {
+                                    state.startup_tab = StartupSubTab::OsEntries;
+                                }
+                            });
+                        });
+                        ui.add_space(36.0);
+                        return;
+                    }
+
+                    for (i, item) in state.startup_queue.items.iter_mut().enumerate() {
+                        let is_active = run_snap.active_item_id.as_deref() == Some(item.id.as_str());
+                        let row_fill = if is_active {
+                            p.row_selected
+                        } else {
+                            p.row_bg(false, false, i % 2 == 1)
+                        };
+                        let planned_off = offsets.get(&item.id).copied();
+                        let st = run_snap.statuses.get(&item.id).cloned();
+
+                        egui::Frame::none()
+                            .fill(row_fill)
+                            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    // Step number & reorder controls
+                                    ui.add_sized(
+                                        [28.0, 20.0],
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("#{}", i + 1))
+                                                .font(mono(10.5))
+                                                .strong()
+                                                .color(if item.enabled {
+                                                    p.accent
+                                                } else {
+                                                    p.text_dim
+                                                }),
+                                        ),
+                                    );
+                                    ui.add_enabled_ui(!run_snap.running, |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                i > 0,
+                                                egui::Button::new(
+                                                    egui::RichText::new("▲").font(mono(9.0)),
+                                                )
+                                                .min_size(Vec2::new(20.0, 18.0)),
+                                            )
+                                            .on_hover_text("Move earlier in startup order")
+                                            .clicked()
+                                        {
+                                            move_up_idx = Some(i);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                i + 1 < total_items,
+                                                egui::Button::new(
+                                                    egui::RichText::new("▼").font(mono(9.0)),
+                                                )
+                                                .min_size(Vec2::new(20.0, 18.0)),
+                                            )
+                                            .on_hover_text("Move later in startup order")
+                                            .clicked()
+                                        {
+                                            move_dn_idx = Some(i);
+                                        }
+                                        if ui
+                                            .checkbox(&mut item.enabled, "")
+                                            .on_hover_text("Enable or skip this step in the sequence")
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                    });
+
+                                    // Reserve fixed space on the right for delay, offset & action buttons
+                                    let right_reserve = 305.0_f32;
+                                    let info_w = (ui.available_width() - right_reserve).max(120.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(info_w, 34.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&item.name)
+                                                            .strong()
+                                                            .size(12.0)
+                                                            .color(if item.enabled {
+                                                                p.text
+                                                            } else {
+                                                                p.text_muted
+                                                            }),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                if item.run_elevated {
+                                                    badge_pill(ui, "ADMIN", p.amber);
+                                                }
+                                                if !item.affinity.is_default() {
+                                                    badge_pill(
+                                                        ui,
+                                                        &item.affinity.short_label(&snap.cpu_topology),
+                                                        p.cyan,
+                                                    );
+                                                }
+                                                if item.source_startup_id.is_some() {
+                                                    badge_pill(ui, "OS", p.purple);
+                                                }
+                                                if let Some(ref s) = st {
+                                                    draw_item_run_status_badge(ui, p, s);
+                                                }
+                                            });
+                                            let full_cmd = item.full_command_display();
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&full_cmd)
+                                                        .font(mono(9.5))
+                                                        .color(p.text_dim),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(full_cmd);
+                                        },
+                                    );
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !run_snap.running,
+                                                    egui::Button::new("×").small(),
+                                                )
+                                                .on_hover_text("Remove from delayed sequence")
+                                                .clicked()
+                                            {
+                                                delete_idx = Some(i);
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !run_snap.running,
+                                                    egui::Button::new("Edit").small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                edit_item = Some(item.clone());
+                                            }
+                                            if ui
+                                                .small_button("Test")
+                                                .on_hover_text("Launch this app immediately")
+                                                .clicked()
+                                            {
+                                                test_item = Some(item.clone());
+                                            }
+                                            if let Some(off) = planned_off {
+                                                badge_pill(
+                                                    ui,
+                                                    &format!("T+{}", format_delay_secs(off)),
+                                                    p.text_dim,
+                                                );
+                                            } else {
+                                                badge_pill(ui, "SKIP", p.text_dim);
+                                            }
+                                            let prefix = match mode {
+                                                DelayMode::Sequential => "+",
+                                                DelayMode::Absolute => "@",
+                                            };
+                                            ui.add_enabled_ui(!run_snap.running, |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut item.delay_secs)
+                                                            .range(0..=MAX_ITEM_DELAY_SECS)
+                                                            .speed(0.5)
+                                                            .prefix(prefix)
+                                                            .suffix(" s"),
+                                                    )
+                                                    .on_hover_text(match mode {
+                                                        DelayMode::Sequential => {
+                                                            "Seconds to wait after previous app before launching"
+                                                        }
+                                                        DelayMode::Absolute => {
+                                                            "Seconds after sequence start (+ initial wait)"
+                                                        }
+                                                    })
+                                                    .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            });
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                });
+        });
+
+    if let Some(idx) = move_up_idx {
+        if state.startup_queue.move_up(idx) {
+            dirty = true;
+        }
+    }
+    if let Some(idx) = move_dn_idx {
+        if state.startup_queue.move_down(idx) {
+            dirty = true;
+        }
+    }
+    if let Some(idx) = delete_idx {
+        if idx < state.startup_queue.items.len() {
+            let removed = state.startup_queue.items.remove(idx);
+            dirty = true;
+            state.status_msg = Some((
+                true,
+                format!("Removed '{}' from delayed startup sequence", removed.name),
+            ));
+        }
+    }
+    if let Some(item) = edit_item {
+        state.startup_editor = Some(StartupItemEditor::from_item(&item));
+    }
+    if let Some(item) = test_item {
+        state.status_msg = Some((true, format!("Launching '{}'...", item.name)));
+        hub.startup_queue
+            .launch_single_now(item, snap.cpu_topology.clone());
+    }
+    if dirty {
+        save_startup_queue(state, tc_cfg, delete_idx.is_some());
+    }
+}
+
+fn draw_item_run_status_badge(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    status: &StartupItemRunStatus,
+) {
+    match status {
+        StartupItemRunStatus::Idle => {}
+        StartupItemRunStatus::Waiting { remaining_secs, .. } => {
+            badge_pill(ui, &format!("WAIT {remaining_secs:.1}s"), p.cyan);
+        }
+        StartupItemRunStatus::Launching => {
+            badge_pill(ui, "LAUNCHING", p.accent);
+        }
+        StartupItemRunStatus::Launched {
+            pid,
+            elapsed_secs,
+            affinity_note,
+        } => {
+            let txt = match pid {
+                Some(id) => format!("OK · PID {id}"),
+                None => "LAUNCHED".to_string(),
+            };
+            let tip = match affinity_note {
+                Some(note) => format!("Launched at +{elapsed_secs:.1}s · affinity: {note}"),
+                None => format!("Launched at +{elapsed_secs:.1}s"),
+            };
+            ui.horizontal(|ui| {
+                badge_pill(ui, &txt, p.green);
+            })
+            .response
+            .on_hover_text(tip);
+        }
+        StartupItemRunStatus::Skipped => {
+            badge_pill(ui, "SKIPPED", p.text_dim);
+        }
+        StartupItemRunStatus::Failed { error } => {
+            ui.horizontal(|ui| {
+                badge_pill(ui, "FAILED", p.red);
+            })
+            .response
+            .on_hover_text(error);
+        }
+        StartupItemRunStatus::Cancelled => {
+            badge_pill(ui, "CANCELLED", p.amber);
+        }
+    }
+}
+
+fn render_os_startup_entries_body(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    hub: &TelemetryHub,
+    state: &mut SystemViewsState,
+    tc_cfg: &TricorderConfig,
+    do_export: bool,
+) {
     let q = state.startup_search.trim().to_lowercase();
     let rows: Vec<_> = snap
         .startup_apps
@@ -568,10 +1399,15 @@ pub fn render_startup_apps(
         .collect();
     if do_export {
         state.status_msg = match export_startup_csv(&rows) {
-            Ok(path) => Some((true, format!("Exported {} startup item(s) to {path}", rows.len()))),
+            Ok(path) => Some((
+                true,
+                format!("Exported {} startup item(s) to {path}", rows.len()),
+            )),
             Err(e) => Some((false, format!("Export failed: {e}"))),
         };
     }
+
+    let mut adopt_req: Option<(crate::platform::StartupEntry, bool)> = None;
 
     egui::Frame::none()
         .fill(p.card)
@@ -579,19 +1415,20 @@ pub fn render_startup_apps(
         .rounding(6.0)
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
+                .id_salt("startup_os_scroll")
                 .max_height(ui.available_height().max(220.0))
                 .show(ui, |ui| {
                     if rows.is_empty() {
                         ui.add_space(20.0);
                         ui.centered_and_justified(|ui| {
                             ui.label(
-                                egui::RichText::new("No startup items found.")
-                                    .color(p.text_muted),
+                                egui::RichText::new("No startup items found.").color(p.text_muted),
                             );
                         });
                         return;
                     }
                     for (i, e) in rows.iter().enumerate() {
+                        let already_in_seq = state.startup_queue.contains_source_id(&e.id);
                         egui::Frame::none()
                             .fill(p.row_bg(false, false, i % 2 == 1))
                             .inner_margin(egui::Margin::symmetric(10.0, 6.0))
@@ -602,24 +1439,47 @@ pub fn render_startup_apps(
                                         if e.enabled { "ENABLED" } else { "DISABLED" },
                                         if e.enabled { p.green } else { p.text_dim },
                                     );
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(&e.name)
-                                                .strong()
-                                                .size(12.0)
-                                                .color(if e.enabled { p.text } else { p.text_muted }),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(&e.command)
-                                                .font(mono(9.5))
-                                                .color(p.text_dim),
-                                        );
-                                    });
+                                    let right_reserve = 300.0_f32;
+                                    let text_w = (ui.available_width() - right_reserve).max(120.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(text_w, 34.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&e.name)
+                                                            .strong()
+                                                            .size(12.0)
+                                                            .color(if e.enabled {
+                                                                p.text
+                                                            } else {
+                                                                p.text_muted
+                                                            }),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                if already_in_seq {
+                                                    badge_pill(ui, "IN SEQUENCE", p.cyan);
+                                                }
+                                            });
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&e.command)
+                                                        .font(mono(9.5))
+                                                        .color(p.text_dim),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&e.command);
+                                        },
+                                    );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if e.can_toggle {
-                                                let lbl = if e.enabled { "Disable" } else { "Enable" };
+                                                let lbl =
+                                                    if e.enabled { "Disable" } else { "Enable" };
                                                 if ui.small_button(lbl).clicked() {
                                                     hub.send(HubCommand::ToggleStartup {
                                                         entry: (*e).clone(),
@@ -627,6 +1487,30 @@ pub fn render_startup_apps(
                                                     });
                                                 }
                                             }
+                                            ui.menu_button(
+                                                egui::RichText::new("Delay +").size(11.0),
+                                                |ui| {
+                                                    if e.can_toggle
+                                                        && e.enabled
+                                                        && ui
+                                                            .button("Adopt & Disable OS Entry")
+                                                            .on_hover_text(
+                                                                "Add to Delayed Sequence and disable the original OS entry non-destructively so it does not start twice",
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        adopt_req = Some(((*e).clone(), true));
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui
+                                                        .button("Copy to Sequence (Keep OS Entry)")
+                                                        .clicked()
+                                                    {
+                                                        adopt_req = Some(((*e).clone(), false));
+                                                        ui.close_menu();
+                                                    }
+                                                },
+                                            );
                                             badge_pill(ui, &e.scope, p.accent);
                                         },
                                     );
@@ -635,6 +1519,352 @@ pub fn render_startup_apps(
                     }
                 });
         });
+
+    if let Some((entry, disable_os)) = adopt_req {
+        let default_delay = if state.startup_queue.items.is_empty() {
+            0
+        } else {
+            5
+        };
+        let item = StartupQueueItem::from_startup_entry(&entry, default_delay);
+        let item_name = item.name.clone();
+        state.startup_queue.items.push(item);
+        save_startup_queue(state, tc_cfg, true);
+        if disable_os {
+            hub.send(HubCommand::ToggleStartup {
+                entry,
+                enable: false,
+            });
+            state.status_msg = Some((
+                true,
+                format!(
+                    "Adopted '{item_name}' into Delayed Sequence (+{default_delay}s) and disabled OS entry"
+                ),
+            ));
+        } else {
+            state.status_msg = Some((
+                true,
+                format!("Copied '{item_name}' to Delayed Sequence (+{default_delay}s)"),
+            ));
+        }
+        state.startup_tab = StartupSubTab::DelayedSequence;
+    }
+}
+
+fn draw_startup_item_editor_modal(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    snap: &TelemetrySnapshot,
+    state: &mut SystemViewsState,
+    tc_cfg: &TricorderConfig,
+) {
+    let Some(mut ed) = state.startup_editor.take() else {
+        return;
+    };
+    let mut keep_open = true;
+    let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut saved_item: Option<StartupQueueItem> = None;
+    let title = if ed.editing_id.is_some() {
+        "Edit Delayed Startup App"
+    } else {
+        "Add App to Delayed Startup Sequence"
+    };
+    let topo = &snap.cpu_topology;
+
+    egui::Window::new(title)
+        .open(&mut keep_open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .min_width(470.0)
+        .max_width(560.0)
+        .show(ctx, |ui| {
+            // Quick pick from currently running executables
+            let mut running_apps: Vec<(String, String)> = Vec::new();
+            let mut seen_exe = std::collections::HashSet::new();
+            for pr in &snap.processes {
+                if !pr.exe_path.is_empty() && seen_exe.insert(pr.exe_path.to_ascii_lowercase()) {
+                    running_apps.push((pr.name.clone(), pr.exe_path.clone()));
+                }
+            }
+            running_apps.sort_by_key(|a| a.0.to_lowercase());
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Quick fill:")
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+                if ui.small_button("Browse...").clicked() {
+                    if let Some(picked) = crate::platform::pick_executable_file() {
+                        if ed.name.trim().is_empty() {
+                            ed.name = std::path::Path::new(&picked)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("App")
+                                .to_string();
+                        }
+                        ed.command = picked;
+                        ed.error_msg = None;
+                    }
+                }
+                ui.menu_button(
+                    egui::RichText::new("Running Process ▼").font(mono(10.0)),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                if running_apps.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("No process paths available.")
+                                            .color(p.text_muted),
+                                    );
+                                }
+                                for (pname, pexe) in &running_apps {
+                                    if ui.button(pname).on_hover_text(pexe).clicked() {
+                                        ed.name = std::path::Path::new(pname)
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or(pname)
+                                            .to_string();
+                                        ed.command = pexe.clone();
+                                        ed.error_msg = None;
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                    },
+                );
+            });
+
+            ui.add_space(6.0);
+            egui::Grid::new("startup_item_editor_grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Display name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ed.name)
+                            .hint_text("e.g. Discord, OBS Studio")
+                            .desired_width(320.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Executable:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ed.command)
+                            .hint_text(r"C:\Path\To\App.exe or shortcut.lnk")
+                            .desired_width(320.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Arguments:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ed.args)
+                            .hint_text("Optional flags, e.g. --minimized")
+                            .desired_width(320.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Working dir:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ed.working_dir)
+                            .hint_text("Optional (defaults to executable folder)")
+                            .desired_width(320.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Delay:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut ed.delay_secs)
+                                .range(0..=MAX_ITEM_DELAY_SECS)
+                                .speed(1.0)
+                                .suffix(" s"),
+                        );
+                        for &preset_s in &[0u32, 5, 10, 15, 30, 60] {
+                            let active = ed.delay_secs == preset_s;
+                            if ui
+                                .selectable_label(active, format!("{preset_s}s"))
+                                .clicked()
+                            {
+                                ed.delay_secs = preset_s;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("CPU Affinity:");
+                    ui.vertical(|ui| {
+                        let is_custom = matches!(ed.affinity, AffinityPreset::Custom { .. });
+                        egui::ComboBox::from_id_salt("startup_item_aff_cb")
+                            .selected_text(ed.affinity.full_label(topo))
+                            .width(290.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut ed.affinity,
+                                    AffinityPreset::All,
+                                    AffinityPreset::All.full_label(topo),
+                                );
+                                ui.selectable_value(
+                                    &mut ed.affinity,
+                                    AffinityPreset::PhysicalOnly,
+                                    AffinityPreset::PhysicalOnly.full_label(topo),
+                                );
+                                if topo.is_hybrid && topo.p_cores > 0 && topo.e_cores > 0 {
+                                    ui.selectable_value(
+                                        &mut ed.affinity,
+                                        AffinityPreset::PCoresOnly,
+                                        AffinityPreset::PCoresOnly.full_label(topo),
+                                    );
+                                    if topo.has_smt_in_group0() {
+                                        ui.selectable_value(
+                                            &mut ed.affinity,
+                                            AffinityPreset::PCoresPhysicalOnly,
+                                            AffinityPreset::PCoresPhysicalOnly.full_label(topo),
+                                        );
+                                    }
+                                    ui.selectable_value(
+                                        &mut ed.affinity,
+                                        AffinityPreset::ECoresOnly,
+                                        AffinityPreset::ECoresOnly.full_label(topo),
+                                    );
+                                }
+                                let custom_val = parse_hex_or_dec_mask(&ed.custom_mask_hex)
+                                    .unwrap_or_else(|_| topo.physical_primary_mask());
+                                if ui
+                                    .selectable_label(is_custom, "Custom Hex Bitmask...")
+                                    .clicked()
+                                {
+                                    ed.affinity = AffinityPreset::Custom { mask: custom_val };
+                                    ed.custom_mask_hex = format!("0x{custom_val:X}");
+                                }
+                            });
+                        if matches!(ed.affinity, AffinityPreset::Custom { .. }) {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Mask:").size(10.0).color(p.text_muted),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut ed.custom_mask_hex)
+                                            .font(mono(10.5))
+                                            .desired_width(130.0),
+                                    )
+                                    .changed()
+                                {
+                                    if let Ok(m) = parse_hex_or_dec_mask(&ed.custom_mask_hex) {
+                                        ed.affinity = AffinityPreset::Custom { mask: m };
+                                        ed.error_msg = None;
+                                    }
+                                }
+                                if let Ok(m) = parse_hex_or_dec_mask(&ed.custom_mask_hex) {
+                                    let clamped = m & topo.all_logical_mask();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} core(s)",
+                                            clamped.count_ones()
+                                        ))
+                                        .font(mono(9.5))
+                                        .color(p.text_dim),
+                                    );
+                                }
+                            });
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut ed.enabled, "Enabled in sequence");
+                #[cfg(windows)]
+                ui.checkbox(&mut ed.run_elevated, "Run as Administrator (UAC)");
+            });
+
+            if let Some(ref err) = ed.error_msg {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(err).size(10.5).color(p.red));
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    if ed.command.trim().is_empty() {
+                        ed.error_msg =
+                            Some("Please enter or browse to an executable or command.".to_string());
+                    } else if matches!(ed.affinity, AffinityPreset::Custom { .. }) {
+                        match parse_hex_or_dec_mask(&ed.custom_mask_hex) {
+                            Ok(m) => {
+                                let mut it = StartupQueueItem {
+                                    id: ed
+                                        .editing_id
+                                        .clone()
+                                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                                    name: ed.name.clone(),
+                                    command: ed.command.clone(),
+                                    args: ed.args.clone(),
+                                    working_dir: ed.working_dir.clone(),
+                                    delay_secs: ed.delay_secs,
+                                    enabled: ed.enabled,
+                                    run_elevated: ed.run_elevated,
+                                    affinity: AffinityPreset::Custom { mask: m },
+                                    source_startup_id: ed.source_startup_id.clone(),
+                                };
+                                it.sanitize();
+                                saved_item = Some(it);
+                            }
+                            Err(e) => ed.error_msg = Some(e),
+                        }
+                    } else {
+                        let mut it = StartupQueueItem {
+                            id: ed
+                                .editing_id
+                                .clone()
+                                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                            name: ed.name.clone(),
+                            command: ed.command.clone(),
+                            args: ed.args.clone(),
+                            working_dir: ed.working_dir.clone(),
+                            delay_secs: ed.delay_secs,
+                            enabled: ed.enabled,
+                            run_elevated: ed.run_elevated,
+                            affinity: ed.affinity,
+                            source_startup_id: ed.source_startup_id.clone(),
+                        };
+                        it.sanitize();
+                        saved_item = Some(it);
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if let Some(item) = saved_item {
+        let nm = item.name.clone();
+        let is_new = ed.editing_id.is_none();
+        if let Some(ref eid) = ed.editing_id {
+            if let Some(slot) = state.startup_queue.items.iter_mut().find(|x| &x.id == eid) {
+                *slot = item;
+            }
+        } else {
+            state.startup_queue.items.push(item);
+        }
+        save_startup_queue(state, tc_cfg, is_new);
+        state.status_msg = Some((
+            true,
+            if is_new {
+                format!("Added '{nm}' to delayed startup sequence")
+            } else {
+                format!("Updated '{nm}' in delayed startup sequence")
+            },
+        ));
+    } else if keep_open && !cancel {
+        state.startup_editor = Some(ed);
+    }
 }
 
 // ── 4. Storage, SMART & Interactive Disk-Space Treemap ──────────────────────

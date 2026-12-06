@@ -144,6 +144,8 @@ pub struct TricorderConfig {
     pub autostart: bool,
     pub autostart_mode: AutostartMode,
     pub autostart_open_tricorder: bool,
+    /// Optional login launch delay in seconds (`0..=600`) passed via `--delay <secs>`.
+    pub autostart_delay_secs: u32,
     pub min_row_h: i32,
     pub max_row_h: i32,
     /// `None` means no saved layout yet (first run -> use factory default rows).
@@ -173,6 +175,7 @@ impl Default for TricorderConfig {
             autostart: false,
             autostart_mode: AutostartMode::Normal,
             autostart_open_tricorder: false,
+            autostart_delay_secs: 0,
             min_row_h: DEFAULT_MIN_ROW_H,
             max_row_h: DEFAULT_MAX_ROW_H,
             tile_order: None,
@@ -284,6 +287,16 @@ impl TricorderConfig {
             "autostart_open_tricorder".to_string(),
             Value::Bool(self.autostart_open_tricorder),
         );
+        if self.autostart_delay_secs > 0 {
+            obj.insert(
+                "autostart_delay_secs".to_string(),
+                Value::Number(
+                    self.autostart_delay_secs
+                        .min(crate::tricorder::autostart::MAX_AUTOSTART_DELAY_SECS)
+                        .into(),
+                ),
+            );
+        }
         obj.insert(
             "min_row_h".to_string(),
             Value::Number(self.min_row_h.clamp(MIN_ROW_H_FLOOR, MIN_ROW_H_CEIL).into()),
@@ -539,6 +552,11 @@ pub fn sanitize_config_with_bounds(
         .unwrap_or(AutostartMode::Normal);
     let autostart_open_tricorder =
         obj.get("autostart_open_tricorder").and_then(Value::as_bool) == Some(true);
+    let autostart_delay_secs = obj
+        .get("autostart_delay_secs")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
+        .map(|v| v.min(crate::tricorder::autostart::MAX_AUTOSTART_DELAY_SECS as u64) as u32)
+        .unwrap_or(0);
 
     let min_row_h = normalize_min_row_h(
         obj.get("min_row_h"),
@@ -601,6 +619,7 @@ pub fn sanitize_config_with_bounds(
         "autostart",
         "autostart_mode",
         "autostart_open_tricorder",
+        "autostart_delay_secs",
         "min_row_h",
         "tile_order",
         "hidden_tiles",
@@ -627,6 +646,7 @@ pub fn sanitize_config_with_bounds(
         autostart,
         autostart_mode,
         autostart_open_tricorder,
+        autostart_delay_secs,
         min_row_h,
         max_row_h,
         tile_order,

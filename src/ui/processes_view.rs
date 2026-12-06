@@ -1,6 +1,8 @@
 //! TMOG-style Precision Process Manager (Persistent Identity + Flat / Tree / Grouped + Inspector Drawer).
+use crate::core::affinity_rules::{normalize_process_key, AffinityPreset};
 use crate::platform::{CoreKind, ProcessPriority};
 use crate::telemetry::{HubCommand, ProcessIdentity, RichProcess, TelemetryHub, TelemetrySnapshot};
+use crate::tricorder::telemetry::format_cpu_hint;
 use crate::types::{GraphStyle, TimeAxisMode};
 use crate::ui::charts::{
     badge_pill, format_bytes, format_rate_compact, format_uptime, graph_style_picker,
@@ -50,6 +52,9 @@ pub struct AffinityModal {
     pub name: String,
     pub mask: u64,
     pub sys_mask: u64,
+    pub disable_smt: bool,
+    pub remember_rule: bool,
+    pub had_saved_rule: bool,
 }
 
 pub struct ProcessesViewState {
@@ -64,6 +69,7 @@ pub struct ProcessesViewState {
     pub sort_asc: bool,
     pub selected: Option<ProcessIdentity>,
     pub cached_priority: Option<(u32, Option<ProcessPriority>)>,
+    pub cached_affinity: Option<(u32, Option<(u64, u64)>)>,
     pub confirm_kill_pid: Option<u32>,
     pub confirm_tree_pid: Option<u32>,
     pub affinity_modal: Option<AffinityModal>,
@@ -84,12 +90,44 @@ impl Default for ProcessesViewState {
             sort_asc: false,
             selected: None,
             cached_priority: None,
+            cached_affinity: None,
             confirm_kill_pid: None,
             confirm_tree_pid: None,
             affinity_modal: None,
             status_msg: None,
         }
     }
+}
+
+/// Open the CPU Affinity & SMT modal initialized with the target process's live mask
+/// and any saved auto-apply affinity rule.
+pub fn open_affinity_modal(
+    pid: u32,
+    name: &str,
+    snap: &TelemetrySnapshot,
+    state: &mut ProcessesViewState,
+) {
+    let topo = &snap.cpu_topology;
+    let (pm, sm) = crate::platform::get_process_affinity(pid).unwrap_or_else(|| {
+        let all = topo.all_logical_mask();
+        (all, all)
+    });
+    let key = normalize_process_key(name);
+    let had_saved_rule = snap
+        .affinity_rules
+        .iter()
+        .any(|r| r.process_key == key && r.enabled);
+    let has_smt = (topo.smt_sibling_mask() & sm) != 0;
+    let disable_smt = has_smt && (pm & topo.smt_sibling_mask()) == 0;
+    state.affinity_modal = Some(AffinityModal {
+        pid,
+        name: name.to_string(),
+        mask: pm,
+        sys_mask: sm,
+        disable_smt,
+        remember_rule: had_saved_rule,
+        had_saved_rule,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -118,11 +156,26 @@ pub fn render(
     // Toolbar + TMOG Self-Monitoring pill
     let mut do_export_csv = false;
     p.card_frame_compact().show(ui, |ui| {
+        let hung_cnt = snap.processes.iter().filter(|pr| pr.is_hung).count();
+        let right_needed = 420.0 + if hung_cnt > 0 { 72.0 } else { 0.0 };
+        let self_label = format!(
+            "Self: {:.1}% CPU · {}",
+            snap.self_usage.cpu_pct,
+            format_bytes(snap.self_usage.memory_bytes)
+        );
+        let proc_cnt_label = format!("{} procs", snap.processes.len());
+        let mut drew_right_inline = false;
+
         ui.horizontal_wrapped(|ui| {
+            let search_w = if snap.affinity_rules.is_empty() {
+                230.0
+            } else {
+                180.0
+            };
             let sr = ui.add(
                 egui::TextEdit::singleline(&mut state.search)
                     .hint_text("Search name, PID, path, user, cmdline...")
-                    .desired_width(240.0),
+                    .desired_width(search_w),
             );
             if state.focus_search {
                 sr.request_focus();
@@ -142,42 +195,101 @@ pub fn render(
                 ui.checkbox(&mut state.show_handles, "Handles / FDs");
                 ui.checkbox(&mut state.split_disk_rw, "Split Disk Read / Write");
             });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("Run Task...")
-                    .on_hover_text("Run a new process or command (Ctrl+Shift+R)")
-                    .clicked()
-                {
-                    *open_run_dialog = true;
-                }
-                if ui
-                    .small_button("Export CSV")
-                    .on_hover_text("Export filtered process table to CSV")
-                    .clicked()
-                {
-                    do_export_csv = true;
-                }
-                badge_pill(
-                    ui,
-                    &format!(
-                        "Self: {:.1}% CPU · {}",
-                        snap.self_usage.cpu_pct,
-                        format_bytes(snap.self_usage.memory_bytes)
-                    ),
-                    p.cyan,
+            if !snap.affinity_rules.is_empty() {
+                ui.menu_button(
+                    egui::RichText::new(format!("Affinity ({}) ▼", snap.affinity_rules.len()))
+                        .font(mono(10.0))
+                        .color(p.accent),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("Auto-applied when process launches")
+                                .size(10.0)
+                                .color(p.text_muted),
+                        );
+                        ui.separator();
+                        for r in &snap.affinity_rules {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&r.display_name).font(mono(10.0)));
+                                badge_pill(ui, &r.preset.short_label(&snap.cpu_topology), p.accent);
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text(format!(
+                                        "Remove saved affinity rule for '{}'",
+                                        r.display_name
+                                    ))
+                                    .clicked()
+                                {
+                                    hub.send(HubCommand::DeleteAffinityRule {
+                                        process_name: r.display_name.clone(),
+                                    });
+                                }
+                            });
+                        }
+                    },
                 );
-                let hung_cnt = snap.processes.iter().filter(|pr| pr.is_hung).count();
-                if hung_cnt > 0 {
-                    badge_pill(ui, &format!("{hung_cnt} hung"), p.red);
-                }
+            }
+
+            let remaining_w = (ui.max_rect().right() - ui.next_widget_position().x).max(0.0);
+            if remaining_w >= right_needed {
+                drew_right_inline = true;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Run Task...")
+                        .on_hover_text("Run a new process or command (Ctrl+Shift+R)")
+                        .clicked()
+                    {
+                        *open_run_dialog = true;
+                    }
+                    if ui
+                        .small_button("Export CSV")
+                        .on_hover_text("Export filtered process table to CSV")
+                        .clicked()
+                    {
+                        do_export_csv = true;
+                    }
+                    badge_pill(ui, &self_label, p.cyan);
+                    if hung_cnt > 0 {
+                        badge_pill(ui, &format!("{hung_cnt} hung"), p.red);
+                    }
+                    ui.label(
+                        egui::RichText::new(&proc_cnt_label)
+                            .font(mono(10.5))
+                            .color(p.text_muted),
+                    );
+                });
+            }
+        });
+
+        if !drew_right_inline {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("{} processes", snap.processes.len()))
+                    egui::RichText::new(&proc_cnt_label)
                         .font(mono(10.5))
                         .color(p.text_muted),
                 );
+                if hung_cnt > 0 {
+                    badge_pill(ui, &format!("{hung_cnt} hung"), p.red);
+                }
+                badge_pill(ui, &self_label, p.cyan);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Run Task...")
+                        .on_hover_text("Run a new process or command (Ctrl+Shift+R)")
+                        .clicked()
+                    {
+                        *open_run_dialog = true;
+                    }
+                    if ui
+                        .small_button("Export CSV")
+                        .on_hover_text("Export filtered process table to CSV")
+                        .clicked()
+                    {
+                        do_export_csv = true;
+                    }
+                });
             });
-        });
+        }
         if let Some((ok, ref msg)) = state.status_msg.clone() {
             ui.horizontal(|ui| {
                 ui.label(
@@ -734,23 +846,50 @@ fn render_flat_or_tree(
                                         }
                                     }
                                 });
-                                if ui.button("CPU Affinity...").clicked() {
-                                    let (pm, sm) = crate::platform::get_process_affinity(pr.pid)
-                                        .unwrap_or_else(|| {
-                                            let n = snap.hardware.cpu_logical_cores.min(64);
-                                            let all = if n >= 64 {
-                                                u64::MAX
-                                            } else {
-                                                (1u64 << n) - 1
-                                            };
-                                            (all, all)
+                                if ui.button("CPU Affinity & SMT...").clicked() {
+                                    open_affinity_modal(pr.pid, &pr.name, snap, state);
+                                    ui.close_menu();
+                                }
+                                let topo = &snap.cpu_topology;
+                                let smt_lbl = topo.smt_label();
+                                let has_smt = topo.has_smt_in_group0();
+                                let phys_btn = ui.add_enabled(
+                                    has_smt,
+                                    egui::Button::new(format!(
+                                        "Physical Cores Only (No {smt_lbl})"
+                                    )),
+                                );
+                                if phys_btn
+                                    .on_disabled_hover_text(format!(
+                                        "All {} core(s) are already physical (no {smt_lbl} threads detected)",
+                                        topo.physical_cores
+                                    ))
+                                    .clicked()
+                                {
+                                    let sm = crate::platform::get_process_affinity(pr.pid)
+                                        .map(|(_, s)| s)
+                                        .unwrap_or_else(|| topo.all_logical_mask());
+                                    let phys = topo.physical_primary_mask() & sm;
+                                    if phys != 0 {
+                                        hub.send(HubCommand::ProcessSetAffinity {
+                                            pid: pr.pid,
+                                            mask: phys,
                                         });
-                                    state.affinity_modal = Some(AffinityModal {
-                                        pid: pr.pid,
-                                        name: pr.name.clone(),
-                                        mask: pm,
-                                        sys_mask: sm,
-                                    });
+                                        state.cached_affinity = Some((pr.pid, Some((phys, sm))));
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("Reset Affinity (All Cores)").clicked() {
+                                    let sm = crate::platform::get_process_affinity(pr.pid)
+                                        .map(|(_, s)| s)
+                                        .unwrap_or_else(|| topo.all_logical_mask());
+                                    if sm != 0 {
+                                        hub.send(HubCommand::ProcessSetAffinity {
+                                            pid: pr.pid,
+                                            mask: sm,
+                                        });
+                                        state.cached_affinity = Some((pr.pid, Some((sm, sm))));
+                                    }
                                     ui.close_menu();
                                 }
                                 #[cfg(windows)]
@@ -905,11 +1044,21 @@ fn render_inspector(
     time_axis: TimeAxisMode,
     actions: &mut ProcessesViewAction,
 ) {
-    // Lazy priority fetch when selection changes
+    // Lazy priority & affinity fetch when selection changes
     if state.cached_priority.map(|(pid, _)| pid) != Some(pr.pid) {
         state.cached_priority = Some((pr.pid, crate::platform::get_process_priority(pr.pid)));
     }
+    if state.cached_affinity.map(|(pid, _)| pid) != Some(pr.pid) {
+        state.cached_affinity = Some((pr.pid, crate::platform::get_process_affinity(pr.pid)));
+    }
     let cur_prio = state.cached_priority.and_then(|(_, pr_)| pr_);
+    let cur_aff = state.cached_affinity.and_then(|(_, af)| af);
+    let saved_aff_rule = {
+        let key = normalize_process_key(&pr.name);
+        snap.affinity_rules
+            .iter()
+            .find(|r| r.process_key == key && r.enabled)
+    };
 
     p.card_frame().show(ui, |ui| {
         ui.set_min_height((view_h - 24.0).max(200.0));
@@ -1266,26 +1415,46 @@ fn render_inspector(
                             }
                         });
                     if ui
-                        .small_button("Affinity...")
-                        .on_hover_text("Set CPU core affinity")
+                        .small_button("Affinity / SMT...")
+                        .on_hover_text("Select CPU cores, disable SMT/HT (physical cores only), or save an auto-apply rule")
                         .clicked()
                     {
-                        if let Some((pm, sm)) = crate::platform::get_process_affinity(pr.pid) {
-                            state.affinity_modal = Some(AffinityModal {
-                                pid: pr.pid,
-                                name: pr.name.clone(),
-                                mask: pm,
-                                sys_mask: sm,
-                            });
-                        } else {
-                            let n = snap.hardware.cpu_logical_cores.min(64);
-                            let all = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
-                            state.affinity_modal = Some(AffinityModal {
-                                pid: pr.pid,
-                                name: pr.name.clone(),
-                                mask: all,
-                                sys_mask: all,
-                            });
+                        open_affinity_modal(pr.pid, &pr.name, snap, state);
+                    }
+                    if snap.cpu_topology.has_smt_in_group0() {
+                        let smt_lbl = snap.cpu_topology.smt_label();
+                        let is_already_no_smt = cur_aff.is_some_and(|(pm, sm)| {
+                            let phys = snap.cpu_topology.physical_primary_mask() & sm;
+                            phys != 0 && (pm & sm) == phys
+                        });
+                        if ui
+                            .small_button(if is_already_no_smt {
+                                format!("Enable {smt_lbl}")
+                            } else {
+                                format!("No {smt_lbl}")
+                            })
+                            .on_hover_text(if is_already_no_smt {
+                                format!("Restore all logical cores including {smt_lbl} siblings")
+                            } else {
+                                format!("Restrict process to real physical cores only (disable {smt_lbl})")
+                            })
+                            .clicked()
+                        {
+                            let sm = cur_aff
+                                .map(|(_, s)| s)
+                                .unwrap_or_else(|| snap.cpu_topology.all_logical_mask());
+                            let target = if is_already_no_smt {
+                                sm
+                            } else {
+                                snap.cpu_topology.physical_primary_mask() & sm
+                            };
+                            if target != 0 {
+                                hub.send(HubCommand::ProcessSetAffinity {
+                                    pid: pr.pid,
+                                    mask: target,
+                                });
+                                state.cached_affinity = Some((pr.pid, Some((target, sm))));
+                            }
                         }
                     }
                     #[cfg(windows)]
@@ -1314,6 +1483,34 @@ fn render_inspector(
                         }
                     }
                 });
+
+                if cur_aff.is_some() || saved_aff_rule.is_some() {
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("Cores:").size(10.0).color(p.text_dim));
+                        if let Some((pm, sm)) = cur_aff {
+                            let desc = snap.cpu_topology.describe_affinity_mask(pm, sm);
+                            let col = if (pm & sm) == sm { p.text_dim } else { p.cyan };
+                            badge_pill(ui, &desc, col);
+                        }
+                        if let Some(rule) = saved_aff_rule {
+                            badge_pill(
+                                ui,
+                                &format!("AUTO: {}", rule.preset.short_label(&snap.cpu_topology)),
+                                p.accent,
+                            );
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Remove saved auto-apply affinity rule")
+                                .clicked()
+                            {
+                                hub.send(HubCommand::DeleteAffinityRule {
+                                    process_name: pr.name.clone(),
+                                });
+                            }
+                        }
+                    });
+                }
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -1537,8 +1734,14 @@ fn draw_affinity_modal(
         return;
     };
     let mut keep_open = true;
-    let mut cancel = false;
+    let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let mut apply = false;
+    let topo = &snap.cpu_topology;
+    let smt_lbl = topo.smt_label();
+    let sib_mask = topo.smt_sibling_mask();
+    let has_smt = (sib_mask & modal.sys_mask) != 0;
+    let groups = topo.physical_core_groups();
+    let total_logical = modal.sys_mask.count_ones().max(1);
     let max_cores = snap.hardware.cpu_logical_cores.clamp(1, 64);
 
     egui::Window::new(format!("CPU Affinity — {} (PID {})", modal.name, modal.pid))
@@ -1546,29 +1749,120 @@ fn draw_affinity_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .min_width(360.0)
+        .min_width(430.0)
+        .max_width(640.0)
         .show(ctx, |ui| {
+            // Hardware topology header
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format_cpu_hint(topo))
+                        .font(mono(10.0))
+                        .color(p.text_muted),
+                );
+                if snap.hardware.cpu_logical_cores > 64 {
+                    badge_pill(ui, "GROUP 0 (0-63)", p.amber);
+                }
+            });
+            ui.add_space(6.0);
+
+            // Quick presets bar
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("All Cores").clicked() {
                     modal.mask = modal.sys_mask;
+                    modal.disable_smt = false;
                 }
-                if snap.hardware.p_core_count > 0 && snap.hardware.e_core_count > 0 {
-                    if ui.small_button("P-Cores Only").clicked() {
+                let phys_btn = ui.add_enabled(
+                    has_smt,
+                    egui::Button::new(
+                        egui::RichText::new(format!("Physical Only (No {smt_lbl})")).size(11.0),
+                    )
+                    .small(),
+                );
+                if phys_btn
+                    .on_hover_text(format!(
+                        "Select only the primary hardware thread of every real physical core (disables {smt_lbl} sibling threads)"
+                    ))
+                    .on_disabled_hover_text(format!(
+                        "All {} core(s) on this CPU are already real physical cores (no {smt_lbl} threads active)",
+                        topo.physical_cores
+                    ))
+                    .clicked()
+                {
+                    let m = topo.physical_primary_mask() & modal.sys_mask;
+                    if m != 0 {
+                        modal.mask = m;
+                        modal.disable_smt = true;
+                    }
+                }
+                if topo.is_hybrid && topo.p_cores > 0 && topo.e_cores > 0 {
+                    if ui
+                        .small_button("P-Cores Only")
+                        .on_hover_text("Select all Performance core threads")
+                        .clicked()
+                    {
+                        let m = topo.p_core_all_mask() & modal.sys_mask;
+                        if m != 0 {
+                            modal.mask = m;
+                            modal.disable_smt = has_smt && (m & sib_mask) == 0;
+                        }
+                    }
+                    let p_phys = topo.p_core_physical_mask() & modal.sys_mask;
+                    let p_all = topo.p_core_all_mask() & modal.sys_mask;
+                    if has_smt
+                        && p_phys != 0
+                        && p_phys != p_all
+                        && ui
+                            .small_button(format!("P-Cores (No {smt_lbl})"))
+                            .on_hover_text(format!(
+                                "Select primary physical threads on Performance cores only (no {smt_lbl})"
+                            ))
+                            .clicked()
+                    {
+                        modal.mask = p_phys;
+                        modal.disable_smt = true;
+                    }
+                    if ui
+                        .small_button("E-Cores Only")
+                        .on_hover_text("Select all Efficiency cores")
+                        .clicked()
+                    {
+                        let m = topo.e_core_mask() & modal.sys_mask;
+                        if m != 0 {
+                            modal.mask = m;
+                            modal.disable_smt = false;
+                        }
+                    }
+                }
+                if groups.len() >= 4 {
+                    let half = groups.len() / 2;
+                    if ui
+                        .small_button("First Half")
+                        .on_hover_text("Select the first half of physical cores (useful for CCD/NUMA isolation)")
+                        .clicked()
+                    {
                         let mut m = 0u64;
-                        for c in 0..max_cores {
-                            if snap.core_kinds.get(c) == Some(&CoreKind::Performance) {
-                                m |= 1u64 << c;
+                        for (_, _, ids) in groups.iter().take(half) {
+                            for (pos, &id) in ids.iter().enumerate() {
+                                if !modal.disable_smt || pos == 0 {
+                                    m |= 1u64 << id;
+                                }
                             }
                         }
                         if (m & modal.sys_mask) != 0 {
                             modal.mask = m & modal.sys_mask;
                         }
                     }
-                    if ui.small_button("E-Cores Only").clicked() {
+                    if ui
+                        .small_button("Second Half")
+                        .on_hover_text("Select the second half of physical cores")
+                        .clicked()
+                    {
                         let mut m = 0u64;
-                        for c in 0..max_cores {
-                            if snap.core_kinds.get(c) == Some(&CoreKind::Efficiency) {
-                                m |= 1u64 << c;
+                        for (_, _, ids) in groups.iter().skip(half) {
+                            for (pos, &id) in ids.iter().enumerate() {
+                                if !modal.disable_smt || pos == 0 {
+                                    m |= 1u64 << id;
+                                }
                             }
                         }
                         if (m & modal.sys_mask) != 0 {
@@ -1577,53 +1871,157 @@ fn draw_affinity_modal(
                     }
                 }
             });
+
+            ui.add_space(4.0);
+            // SMT / HT physical-cores-only switch
+            ui.horizontal_wrapped(|ui| {
+                let cb_resp = ui.add_enabled(
+                    has_smt,
+                    egui::Checkbox::new(
+                        &mut modal.disable_smt,
+                        format!("Disable {smt_lbl} — real physical cores only"),
+                    ),
+                );
+                if cb_resp.changed() && modal.disable_smt {
+                    modal.mask = topo.strip_smt_siblings(modal.mask, modal.sys_mask);
+                }
+                if !has_smt {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "(no {smt_lbl} siblings — all {} cores are physical)",
+                            topo.physical_cores
+                        ))
+                        .size(10.0)
+                        .color(p.text_dim),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!("(locks secondary {smt_lbl} sibling threads)"))
+                            .size(10.0)
+                            .color(p.text_dim),
+                    );
+                }
+            });
+
             ui.add_space(6.0);
-            let cols = if max_cores <= 8 { 4 } else { 6 };
-            egui::Grid::new("proc_affinity_grid")
-                .num_columns(cols)
-                .spacing([8.0, 4.0])
+            egui::ScrollArea::vertical()
+                .id_salt("proc_affinity_scroll")
+                .max_height(310.0)
                 .show(ui, |ui| {
-                    for c in 0..max_cores {
-                        let bit = 1u64 << c;
-                        let allowed = (modal.sys_mask & bit) != 0;
-                        let mut checked = (modal.mask & bit) != 0;
-                        let kind = snap
-                            .core_kinds
-                            .get(c)
-                            .copied()
-                            .unwrap_or(CoreKind::Standard);
-                        let col = if !allowed {
-                            p.text_muted
+                    if topo.is_hybrid && topo.p_cores > 0 && topo.e_cores > 0 {
+                        let p_groups: Vec<_> = groups
+                            .iter()
+                            .filter(|(k, _, _)| *k == CoreKind::Performance)
+                            .collect();
+                        let e_groups: Vec<_> = groups
+                            .iter()
+                            .filter(|(k, _, _)| *k == CoreKind::Efficiency)
+                            .collect();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "PERFORMANCE CORES ({}P / {}T)",
+                                topo.p_cores, topo.p_threads
+                            ))
+                            .font(mono(9.5))
+                            .strong()
+                            .color(p.p_core),
+                        );
+                        ui.add_space(2.0);
+                        draw_affinity_core_groups(
+                            ui,
+                            p,
+                            "aff_grid_p",
+                            &p_groups,
+                            smt_lbl,
+                            &mut modal,
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "EFFICIENCY CORES ({}E / {}T)",
+                                topo.e_cores, topo.e_threads
+                            ))
+                            .font(mono(9.5))
+                            .strong()
+                            .color(p.e_core),
+                        );
+                        ui.add_space(2.0);
+                        draw_affinity_core_groups(
+                            ui,
+                            p,
+                            "aff_grid_e",
+                            &e_groups,
+                            smt_lbl,
+                            &mut modal,
+                        );
+                    } else {
+                        let refs: Vec<_> = groups.iter().collect();
+                        let section = if has_smt {
+                            format!(
+                                "PHYSICAL CORES ({}C / {}T · {} PAIRED)",
+                                topo.physical_cores, max_cores, smt_lbl
+                            )
                         } else {
-                            match kind {
-                                CoreKind::Performance => p.p_core,
-                                CoreKind::Efficiency => p.e_core,
-                                CoreKind::Standard => p.text,
-                            }
+                            format!("PHYSICAL CORES ({}C / {}T)", topo.physical_cores, max_cores)
                         };
-                        let lbl = egui::RichText::new(format!("{}{c}", kind.short_label()))
-                            .font(mono(10.0))
-                            .color(col);
-                        if ui.add_enabled(allowed, egui::Checkbox::new(&mut checked, lbl)).changed()
-                        {
-                            if checked {
-                                modal.mask |= bit;
-                            } else {
-                                modal.mask &= !bit;
-                            }
-                        }
-                        if (c + 1) % cols == 0 {
-                            ui.end_row();
-                        }
+                        ui.label(
+                            egui::RichText::new(section)
+                                .font(mono(9.5))
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(2.0);
+                        draw_affinity_core_groups(ui, p, "aff_grid_all", &refs, smt_lbl, &mut modal);
                     }
                 });
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(format!("Bitmask: 0x{:X}", modal.mask))
+
+            ui.add_space(8.0);
+            ui.separator();
+
+            // Persistence option
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(
+                    &mut modal.remember_rule,
+                    format!("Remember & auto-apply for \"{}\"", modal.name),
+                )
+                .on_hover_text(
+                    "Saves this core/SMT setting to affinity_rules.json and automatically applies it whenever this process starts",
+                );
+                if modal.had_saved_rule && !modal.remember_rule {
+                    badge_pill(ui, "WILL REMOVE RULE", p.amber);
+                }
+            });
+
+            ui.add_space(4.0);
+            let sel_logical = (modal.mask & modal.sys_mask).count_ones();
+            let sel_phys = topo.count_selected_physical_cores(modal.mask & modal.sys_mask);
+            let summary = topo.describe_affinity_mask(modal.mask, modal.sys_mask);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{summary}  ·  {sel_phys}/{} physical  ·  Mask: 0x{:X}",
+                        groups.len(),
+                        modal.mask
+                    ))
                     .font(mono(9.5))
                     .color(p.text_dim),
-            );
-            ui.separator();
+                );
+            });
+            if sel_logical == 0 {
+                ui.label(
+                    egui::RichText::new("Select at least one CPU core before applying.")
+                        .size(10.0)
+                        .color(p.red),
+                );
+            } else if modal.remember_rule && sel_logical == total_logical {
+                ui.label(
+                    egui::RichText::new("All cores selected — applying clears any restricted auto-apply rule.")
+                        .size(9.5)
+                        .color(p.text_dim),
+                );
+            }
+
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(modal.mask != 0, egui::Button::new("Apply"))
@@ -1642,7 +2040,122 @@ fn draw_affinity_modal(
             pid: modal.pid,
             mask: modal.mask,
         });
+        state.cached_affinity = Some((modal.pid, Some((modal.mask, modal.sys_mask))));
+        if modal.remember_rule {
+            let preset = AffinityPreset::from_mask(modal.mask, modal.sys_mask, topo);
+            hub.send(HubCommand::SaveAffinityRule {
+                display_name: modal.name.clone(),
+                preset,
+            });
+        } else if modal.had_saved_rule {
+            hub.send(HubCommand::DeleteAffinityRule {
+                process_name: modal.name.clone(),
+            });
+        }
     } else if keep_open && !cancel {
         state.affinity_modal = Some(modal);
     }
+}
+
+fn draw_affinity_core_groups(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    id_salt: &str,
+    groups: &[&(CoreKind, usize, Vec<usize>)],
+    smt_lbl: &str,
+    modal: &mut AffinityModal,
+) {
+    let any_paired = groups.iter().any(|(_, _, ids)| ids.len() >= 2);
+    let cols = if any_paired {
+        if groups.len() <= 4 {
+            2
+        } else {
+            4
+        }
+    } else if groups.len() <= 8 {
+        4
+    } else {
+        6
+    };
+
+    egui::Grid::new(id_salt)
+        .num_columns(cols)
+        .spacing(if any_paired { [6.0, 5.0] } else { [8.0, 4.0] })
+        .show(ui, |ui| {
+            for (idx, group) in groups.iter().enumerate() {
+                let (kind, ord, ref ids) = **group;
+                let kind_col = match kind {
+                    CoreKind::Performance => p.p_core,
+                    CoreKind::Efficiency => p.e_core,
+                    CoreKind::Standard => p.text,
+                };
+                if ids.len() >= 2 {
+                    egui::Frame::none()
+                        .fill(p.card_alt)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for (t_pos, &cpu_id) in ids.iter().enumerate() {
+                                    let bit = 1u64 << cpu_id;
+                                    let is_sib = t_pos > 0;
+                                    let allowed =
+                                        (modal.sys_mask & bit) != 0 && !(is_sib && modal.disable_smt);
+                                    let mut checked = (modal.mask & bit) != 0;
+                                    let text = if is_sib {
+                                        format!("CPU{cpu_id} {smt_lbl}")
+                                    } else {
+                                        format!("{}{ord} ({cpu_id})", kind.short_label())
+                                    };
+                                    let col = if !allowed {
+                                        p.text_dim
+                                    } else if is_sib {
+                                        p.text_muted
+                                    } else {
+                                        kind_col
+                                    };
+                                    let lbl = egui::RichText::new(text).font(mono(9.5)).color(col);
+                                    let resp = ui.add_enabled(
+                                        allowed,
+                                        egui::Checkbox::new(&mut checked, lbl),
+                                    );
+                                    if resp.changed() {
+                                        if checked {
+                                            modal.mask |= bit;
+                                            if is_sib {
+                                                modal.disable_smt = false;
+                                            }
+                                        } else {
+                                            modal.mask &= !bit;
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                } else if let Some(&cpu_id) = ids.first() {
+                    let bit = 1u64 << cpu_id;
+                    let allowed = (modal.sys_mask & bit) != 0;
+                    let mut checked = (modal.mask & bit) != 0;
+                    let col = if !allowed { p.text_muted } else { kind_col };
+                    let lbl = egui::RichText::new(format!("{}{cpu_id}", kind.short_label()))
+                        .font(mono(10.0))
+                        .color(col);
+                    if ui
+                        .add_enabled(allowed, egui::Checkbox::new(&mut checked, lbl))
+                        .changed()
+                    {
+                        if checked {
+                            modal.mask |= bit;
+                        } else {
+                            modal.mask &= !bit;
+                        }
+                    }
+                }
+                if (idx + 1) % cols == 0 {
+                    ui.end_row();
+                }
+            }
+        });
 }

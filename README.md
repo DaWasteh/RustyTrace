@@ -6,7 +6,7 @@
 
 > Cross-platform network monitor, per-app/per-IP kernel firewall, task manager, and 30 FPS hardware dashboard written in Rust with `egui`.
 
-![Version](https://img.shields.io/badge/version-1.1.1-4da3ff?style=flat-square)
+![Version](https://img.shields.io/badge/version-1.1.2-4da3ff?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
@@ -43,7 +43,7 @@ RustyTrace combines three native tools in one executable (`eframe` / `egui` — 
 - **Scale-to-Fit Grid & Focus Mode (`Esc`)** — fits active tile rows and CPU thread topology inside the viewport down to `640×360`. Focus Mode hides the sidebar, top bar, and status bar.
 - **Independent Theme Mode** — switch between `Dark`, `Light`, and `App Theme` directly in the Tricorder header with native Windows DWM titlebar synchronization. Custom RGB/HEX tile colors are saved as-is and automatically adjusted for contrast when rendered.
 - **Multi-Style Graphs & Time Windows** — 10 vector graph styles (default: `Tricorder Classic`) and 5 timestamp-accurate windows (`3s` @ 30 FPS, `30s`, `120s`, `5m`, and `Log (Session)` peak-preserving logarithmic timeline) with hover crosshairs showing `Avg` and `Peak` on compressed buckets.
-- **System Tray, Autostart & Update Check** — open **Options** for `minimize_to_tray`, `close_to_tray`, per-user login autostart (`Windows HKCU\...\Run`, Linux XDG `.desktop`, macOS `LaunchAgents`) with start mode (`Normal`, `Maximized`, `Minimized`) and optional `--view tricorder`, plus `~/.tricorder_layout.json` import/export. **Update** checks the configured Git remote (`git fetch` + optional `git pull --ff-only --autostash`).
+- **System Tray, Autostart & Update Check** — open **Options** for `minimize_to_tray`, `close_to_tray`, per-user login autostart (`Windows HKCU\...\Run`, Linux XDG `.desktop`, macOS `LaunchAgents`) with start mode (`Normal`, `Maximized`, `Minimized`), optional startup delay (`--delay <secs>`, `0–600 s`), and optional `--view tricorder`, plus `~/.tricorder_layout.json` import/export. **Update** checks the configured Git remote (`git fetch` + optional `git pull --ff-only --autostash`).
 
 #### Monitored Tiles
 
@@ -75,11 +75,11 @@ RustyTrace combines three native tools in one executable (`eframe` / `egui` — 
 
 ### System Monitor
 - **Logarithmic Time Axis (`[ Log | Lin ]`)** — cascading 15-tier power-of-2 `LogTimeSeries` (>24 days @ 1 Hz in ~25 KB per series) compresses older samples toward the left instead of dropping them. Brief spikes are preserved via exact max-pooling and drawn as a translucent `avg..max` band.
-- **Processes (`Ctrl+5`)** — persistent `(pid, start_time)` identity, Flat / Tree (ancestor-preserving search) / Grouped views, multi-term search, CPU & RAM heat bars, per-process Threads & Handles and optional split Disk R/W (`Columns ▾`), hung-window `NOT RESPONDING` badges (Windows), right-click context menu, CSV export, self-monitoring pill, Process Inspector drawer (Copy Details, clickable Parent PID, cross-view jumps to Connections / Traffic Graph / Services, sparklines, open sockets, End Task / End Tree with confirmation, Suspend/Resume, Priority incl. `Realtime`, CPU Affinity modal with P/E-core presets, Windows 11 EcoQoS Efficiency Mode, Open Folder), and **Run New Task (`Ctrl+Shift+R`)**.
+- **Processes (`Ctrl+5`)** — persistent `(pid, start_time)` identity, Flat / Tree (ancestor-preserving search) / Grouped views, multi-term search, CPU & RAM heat bars, per-process Threads & Handles and optional split Disk R/W (`Columns ▾`), hung-window `NOT RESPONDING` badges (Windows), right-click context menu (incl. quick `Physical Cores Only (No SMT/HT)`), CSV export, self-monitoring pill, Process Inspector drawer (Copy Details, clickable Parent PID, cross-view jumps to Connections / Traffic Graph / Services, sparklines, open sockets, End Task / End Tree with confirmation, Suspend/Resume, Priority incl. `Realtime`, **CPU Affinity & SMT** modal on Windows & Linux with grouped physical/sibling cores, `Physical Only (No SMT/HT)`, P/E-core & half-core presets, and persistent auto-apply rules in `affinity_rules.json`, Windows 11 EcoQoS Efficiency Mode, Open Folder), and **Run New Task (`Ctrl+Shift+R`)**.
 - **Performance (`Ctrl+6`)** — left sparkline strip for CPU (with `Kernel Times` red overlay, cache/socket/thread/handle boxes, and P/E-core grid with `PARKED` core indicators), Memory (stacked `In Use | Modified | Standby | Free` composition bar, committed/cached/pool stats, clickable Top Memory Consumers), per-GPU 4-quadrant engine + Dedicated & Shared VRAM charts, aggregate and per-physical-disk oscilloscopes (Windows PDH & Linux `/proc/diskstats`), network adapters, and power/thermals. Double-click any graph for Summary View (`Esc` to exit).
 - **Flight Recorder (`Ctrl+7`)** — rolling background ring buffer with automatic CPU/RAM/Network/Connection/Disk/GPU spike detection, manual bookmark markers (`Drop Marker`), logarithmic timeline scrubber, pause/rewind/step (`←`/`→`/`Space`)/jump-to-spike replay, historical process & destination snapshots, and `.rtflight.json` export & import.
 - **App History** — sortable persistent per-app CPU time, peak RAM, Disk R/W, Network Tx/Rx, connections seen, and unique remote IPs, with CSV export.
-- **Services (`Ctrl+8`) & Startup Apps** — sortable async OS service listing (`Start` / `Stop` / `Restart`, clickable PID → Process, right-click menu, CSV export) and non-destructive startup toggles (`StartupApproved` on Windows, XDG `.desktop` on Linux, `LaunchAgents` on macOS) with CSV export.
+- **Services (`Ctrl+8`) & Startup Apps** — sortable async OS service listing (`Start` / `Stop` / `Restart`, clickable PID → Process, right-click menu, CSV export), **Delayed Autostart Sequence** (`startup_queue.json`) for launching apps in custom order (`▲`/`▼`) with per-app time delays (`After Previous` chaining or `From Start` offsets), initial grace wait, visual timeline preview, live countdown with `Skip Wait` / `Stop`, optional per-app CPU affinity / No-SMT on spawn, and 1-click adoption from OS startup entries (`Delay +`), plus non-destructive OS startup toggles (`StartupApproved` on Windows, XDG `.desktop` on Linux, `LaunchAgents` on macOS) with CSV export.
 - **Storage & SMART (`Ctrl+9`)** — mounted volumes, SMART/NVMe health counters, and cancellable async disk-space treemap.
 - **Users & Installed Apps** — active OS sessions and sortable installed software/package inventory with CSV export.
 - **Info & Benchmarks** — hardware/BIOS/cache specs (`Copy Specs`) and built-in CPU (1T/MT), 256 MB/buffer (512 MB working set) Memory bandwidth, and direct unbuffered Disk sequential R/W benchmarks.
@@ -112,7 +112,7 @@ Only external third-party projects and feature ideas are listed here (exact attr
 |---|---|
 | **[NetWatch-Map](https://github.com/nextscript/NetWatch-Map)** | OS DNS cache parsing (`ipconfig /displaydns` with Windows OEM codepage decoding, Linux `resolvectl show-cache`), CNAME alias chain propagation, TTL & record-type extraction, streaming/video DNS priority ranking, DoH / DoT / Direct-IP tagging, offline IP-range provider inference, `LISTEN`-socket inbound/outbound direction classification, port-to-service resolution, duplicate connection collapsing (`×N`), NIC adapter filter, reverse-animated inbound graph pulses, Connection Detail Inspector drawer, offline DNS observation log, and on-demand async traceroute |
 | **`PyGuardDNS`** *(private repo)* | `O(k)` reverse-label `DomainSuffixTrie` (separate exact `=`, suffix, strict subdomain wildcard `*.`, allow & rewrite tries), conservative literal-bucket `RegexIndex` (`/regex/flags` with zero false negatives & fallback ratio warning), offline blocklist parser (`hosts`, Adblock `||domain^` / `@@||allow^`, plain domains, IP/CIDR), rule conflict & shadowing detection, per-rule session hit counters, priority reordering (`▲`/`▼`), What-If rule simulator, TOML/JSON backup export/import, and offline rule presets |
-| **Feature Suggestion** | Non-blocking in-app Git update check button |
+| **Feature Suggestions** | Non-blocking in-app Git update check button; ordered **Delayed Autostart Sequence** (custom launch order, per-app & login delays, OS startup adoption, `--delay` / `--run-startup-queue`); per-process **CPU Affinity & SMT** `Physical Cores Only (No SMT / HT)` real-core mode, sibling thread pairing & persistent auto-apply affinity rules |
 
 ---
 
@@ -122,6 +122,8 @@ Stored in the platform config directory (`%APPDATA%\rustytrace\` on Windows, `~/
 
 - `config.toml` — general settings (theme, refresh interval, FPS, zoom scale, graph styles, Flight Recorder window, DNS/firewall options).
 - `rules.toml` — saved permanent & temporary firewall rules (atomic writes).
+- `startup_queue.json` — ordered delayed autostart application sequence, timing mode, delays, and per-app launch affinity presets (atomic writes).
+- `affinity_rules.json` — persistent per-process CPU core affinity & No-SMT auto-apply rules (atomic writes).
 - `tricorder_layout.json` — Tricorder layout, hidden tiles, custom `#rrggbb` colors, row height, theme mode, tray/autostart preferences, and saved window placement. On first launch, seeds layout/colors read-only from `~/.tricorder_layout.json` if present. Temporarily disconnected GPUs or drives remain dormant until a reset.
 - `benchmarks.json` — saved hardware benchmark results.
 - `logs/rustytrace.log` — rotating diagnostic log (`2 MiB × 3` backups).
@@ -212,6 +214,8 @@ rustytrace --start-normal     Restore last saved window position and size
 rustytrace --start-maximized  Start maximized (--maximized)
 rustytrace --start-minimized  Start in system tray if enabled, else minimized (--minimized)
 rustytrace --start-tray       Start hidden directly in the system tray
+rustytrace --delay <secs>     Wait N seconds (0..=600) before opening the GUI
+rustytrace --run-startup-queue Execute enabled entries in the delayed autostart sequence
 rustytrace --elevate          Relaunch with Administrator / root privileges
 rustytrace --debug            Enable debug logging and open a live debug console window
 rustytrace --console          Attach or open a live console window for logs

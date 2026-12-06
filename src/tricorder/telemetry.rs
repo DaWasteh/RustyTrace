@@ -84,6 +84,249 @@ impl Default for CpuTopology {
     }
 }
 
+impl CpuTopology {
+    /// Vendor-accurate sibling thread label (`"SMT"` on AMD, `"HT"` on Intel/other).
+    pub fn smt_label(&self) -> &'static str {
+        if self.is_amd {
+            "SMT"
+        } else {
+            "HT"
+        }
+    }
+
+    /// Bitmask of all logical CPUs representable in a 64-bit group-0 affinity mask.
+    pub fn all_logical_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for grp in &self.p_logical {
+            for &id in grp {
+                if id < 64 {
+                    mask |= 1u64 << id;
+                }
+            }
+        }
+        for &id in &self.e_logical {
+            if id < 64 {
+                mask |= 1u64 << id;
+            }
+        }
+        if mask == 0 {
+            let n = self.logical_cores.clamp(1, 64);
+            if n >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << n) - 1
+            }
+        } else {
+            mask
+        }
+    }
+
+    /// Bitmask containing exactly one primary logical thread per **real physical core**
+    /// (excludes all HT/SMT sibling threads while preserving every physical P-core and E-core).
+    pub fn physical_primary_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for grp in &self.p_logical {
+            if let Some(&primary) = grp.first() {
+                if primary < 64 {
+                    mask |= 1u64 << primary;
+                }
+            }
+        }
+        for &id in &self.e_logical {
+            if id < 64 {
+                mask |= 1u64 << id;
+            }
+        }
+        if mask == 0 {
+            self.all_logical_mask()
+        } else {
+            mask
+        }
+    }
+
+    /// Bitmask of HT/SMT secondary sibling threads (`group[1..]`). Zero on non-SMT CPUs.
+    pub fn smt_sibling_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for grp in &self.p_logical {
+            for &sib in grp.iter().skip(1) {
+                if sib < 64 {
+                    mask |= 1u64 << sib;
+                }
+            }
+        }
+        mask
+    }
+
+    /// Return `true` when `cpu_idx` is a secondary HT/SMT sibling thread.
+    pub fn is_smt_sibling(&self, cpu_idx: usize) -> bool {
+        cpu_idx < 64 && (self.smt_sibling_mask() & (1u64 << cpu_idx)) != 0
+    }
+
+    /// Bitmask of all logical threads belonging to P-cores (or all cores if non-hybrid).
+    pub fn p_core_all_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for grp in &self.p_logical {
+            for &id in grp {
+                if id < 64 {
+                    mask |= 1u64 << id;
+                }
+            }
+        }
+        mask
+    }
+
+    /// Bitmask of primary physical threads belonging to P-cores (excludes HT siblings).
+    pub fn p_core_physical_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for grp in &self.p_logical {
+            if let Some(&primary) = grp.first() {
+                if primary < 64 {
+                    mask |= 1u64 << primary;
+                }
+            }
+        }
+        mask
+    }
+
+    /// Bitmask of all E-core logical CPUs (`0` on non-hybrid CPUs).
+    pub fn e_core_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for &id in &self.e_logical {
+            if id < 64 {
+                mask |= 1u64 << id;
+            }
+        }
+        mask
+    }
+
+    /// True if at least one core in group 0 (`cpu < 64`) exposes an HT/SMT sibling thread.
+    pub fn has_smt_in_group0(&self) -> bool {
+        self.smt_sibling_mask() != 0
+    }
+
+    /// Remove all HT/SMT sibling bits from `mask`.
+    ///
+    /// If a physical core only had a sibling bit selected (and not its primary bit), that core is
+    /// promoted to its primary logical CPU (when allowed by `sys_mask`) so stripping SMT preserves
+    /// the user's selected physical cores and avoids collapsing to `0`.
+    pub fn strip_smt_siblings(&self, mask: u64, sys_mask: u64) -> u64 {
+        let sibs = self.smt_sibling_mask();
+        let mut out = mask & !sibs & sys_mask;
+        for grp in &self.p_logical {
+            let Some(&primary) = grp.first() else {
+                continue;
+            };
+            if primary >= 64 {
+                continue;
+            }
+            let p_bit = 1u64 << primary;
+            let had_any = grp
+                .iter()
+                .any(|&id| id < 64 && (mask & (1u64 << id)) != 0);
+            if had_any && (out & p_bit) == 0 && (sys_mask & p_bit) != 0 {
+                out |= p_bit;
+            }
+        }
+        if out == 0 {
+            let phys = self.physical_primary_mask() & sys_mask;
+            if phys != 0 {
+                phys
+            } else {
+                mask & sys_mask
+            }
+        } else {
+            out
+        }
+    }
+
+    /// Count how many distinct physical cores (`cpu < 64`) have at least one bit set in `mask`.
+    pub fn count_selected_physical_cores(&self, mask: u64) -> usize {
+        let p_sel = self
+            .p_logical
+            .iter()
+            .filter(|grp| grp.iter().any(|&id| id < 64 && (mask & (1u64 << id)) != 0))
+            .count();
+        let e_sel = self
+            .e_logical
+            .iter()
+            .filter(|&&id| id < 64 && (mask & (1u64 << id)) != 0)
+            .count();
+        if self.p_logical.is_empty() && self.e_logical.is_empty() {
+            mask.count_ones() as usize
+        } else {
+            p_sel + e_sel
+        }
+    }
+
+    /// Return physical core groups `(kind, ordinal_in_kind, logical_ids_lt_64)` sorted cleanly.
+    pub fn physical_core_groups(&self) -> Vec<(crate::platform::CoreKind, usize, Vec<usize>)> {
+        use crate::platform::CoreKind;
+        let mut out = Vec::with_capacity(self.p_logical.len() + self.e_logical.len());
+        let p_kind = if self.is_hybrid {
+            CoreKind::Performance
+        } else {
+            CoreKind::Standard
+        };
+        for (ord, grp) in self.p_logical.iter().enumerate() {
+            let ids: Vec<usize> = grp.iter().copied().filter(|&id| id < 64).collect();
+            if !ids.is_empty() {
+                out.push((p_kind, ord, ids));
+            }
+        }
+        for (ord, &id) in self.e_logical.iter().enumerate() {
+            if id < 64 {
+                out.push((CoreKind::Efficiency, ord, vec![id]));
+            }
+        }
+        if out.is_empty() {
+            let n = self.logical_cores.clamp(1, 64);
+            for i in 0..n {
+                out.push((CoreKind::Standard, i, vec![i]));
+            }
+        }
+        out
+    }
+
+    /// Human-readable short description of an affinity mask relative to `sys_mask`.
+    pub fn describe_affinity_mask(&self, mask: u64, sys_mask: u64) -> String {
+        let eff_sys = if sys_mask != 0 {
+            sys_mask
+        } else {
+            self.all_logical_mask()
+        };
+        let eff = mask & eff_sys;
+        let sel = eff.count_ones();
+        let tot = eff_sys.count_ones();
+        let smt = self.smt_label();
+        if eff == eff_sys {
+            return format!("All ({sel}/{tot})");
+        }
+        let has_smt = (self.smt_sibling_mask() & eff_sys) != 0;
+        let phys_all = self.physical_primary_mask() & eff_sys;
+        if has_smt && eff == phys_all && phys_all != 0 {
+            return format!("Physical · No {smt} ({sel}/{tot})");
+        }
+        if self.is_hybrid {
+            let p_all = self.p_core_all_mask() & eff_sys;
+            let p_phys = self.p_core_physical_mask() & eff_sys;
+            let e_all = self.e_core_mask() & eff_sys;
+            if has_smt && eff == p_phys && p_phys != 0 && p_phys != p_all {
+                return format!("P-Cores · No {smt} ({sel}/{tot})");
+            }
+            if eff == p_all && p_all != 0 {
+                return format!("P-Cores ({sel}/{tot})");
+            }
+            if eff == e_all && e_all != 0 {
+                return format!("E-Cores ({sel}/{tot})");
+            }
+        }
+        if has_smt && (eff & self.smt_sibling_mask()) == 0 {
+            return format!("Custom · No {smt} ({sel}/{tot})");
+        }
+        format!("Custom ({sel}/{tot})")
+    }
+}
+
 /// Static detected discrete GPU descriptor (shared between tile builder & monitor loop).
 #[derive(Debug, Clone)]
 pub struct DetectedGpu {
@@ -499,8 +742,7 @@ pub fn build_cpu_topology(
     }
 }
 
-/// Detect the live Windows host's Tricorder CPU topology for the given brand string.
-#[cfg(windows)]
+/// Detect the live host's CPU thread topology (physical cores, HT/SMT sibling groups, P/E split).
 pub fn detect_host_cpu_topology(cpu_brand: &str) -> CpuTopology {
     backend::detect_cpu_topology(cpu_brand)
 }

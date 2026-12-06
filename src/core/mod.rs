@@ -1,4 +1,5 @@
 /// Core business logic modules
+pub mod affinity_rules;
 pub mod app_history;
 pub mod encryption_detector;
 pub mod event_bus;
@@ -9,10 +10,12 @@ pub mod flow_processor;
 pub mod process_info;
 pub mod rule_engine;
 pub mod rule_store;
+pub mod startup_queue;
 pub mod web_traffic_parser;
 
 // Re-export commonly used items
 pub use crate::types::WebProtocolType;
+pub use affinity_rules::{AffinityPreset, AffinityRuleStore, SavedAffinityRule};
 pub use app_history::{AppHistoryEntry, AppHistoryTracker};
 pub use encryption_detector::{calculate_shannon_entropy, detect_encryption_type};
 pub use event_bus::{clear_event_bus, get_event_bus, EventBus, EventType, IPCEvent};
@@ -31,6 +34,10 @@ pub use rule_engine::{
     RuleSet,
 };
 pub use rule_store::{get_rule_store, rules_path, RuleStore};
+pub use startup_queue::{
+    DelayMode, StartupItemRunStatus, StartupQueueConfig, StartupQueueItem, StartupQueueRunSnapshot,
+    StartupQueueRunner,
+};
 pub use web_traffic_parser::{
     clear_web_traffic_parser, get_web_traffic_parser, HTTPRequest, TLSClientHello, WebFlow,
     WebTrafficParser,

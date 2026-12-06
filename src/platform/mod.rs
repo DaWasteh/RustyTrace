@@ -997,7 +997,11 @@ pub fn get_process_affinity(pid: u32) -> Option<(u64, u64)> {
     {
         windows::system_info::get_process_affinity(pid)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::get_process_affinity(pid)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = pid;
         None
@@ -1013,11 +1017,155 @@ pub fn set_process_affinity(pid: u32, mask: u64) -> Result<(), String> {
     {
         windows::system_info::set_process_affinity(pid, mask)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::system_info::set_process_affinity(pid, mask)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (pid, mask);
-        Err("CPU affinity editing is currently implemented on Windows".to_string())
+        Err("CPU affinity editing is supported on Windows and Linux".to_string())
     }
+}
+
+/// Split a raw command line (`"C:\Program Files\App\app.exe" --flag` or `app.exe --flag`)
+/// into `(executable, remaining_args)`.
+///
+/// Handles unquoted paths with spaces on Windows when a `.exe` / `.lnk` / `.bat` / `.cmd` / `.com`
+/// file exists at the prefix before the space.
+pub fn split_command_and_args(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return (rest[..end].to_string(), rest[end + 1..].trim().to_string());
+        }
+        return (rest.to_string(), String::new());
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            return (rest[..end].to_string(), rest[end + 1..].trim().to_string());
+        }
+        return (rest.to_string(), String::new());
+    }
+    if std::path::Path::new(trimmed).exists() {
+        return (trimmed.to_string(), String::new());
+    }
+    // Check for unquoted paths containing spaces (common in legacy Windows Run keys).
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() {
+            let prefix = &trimmed[..idx];
+            let lower = prefix.to_ascii_lowercase();
+            if lower.ends_with(".exe")
+                || lower.ends_with(".lnk")
+                || lower.ends_with(".bat")
+                || lower.ends_with(".cmd")
+                || lower.ends_with(".com")
+            {
+                return (prefix.to_string(), trimmed[idx..].trim().to_string());
+            }
+        }
+    }
+    if let Some(sp) = trimmed.find(char::is_whitespace) {
+        (trimmed[..sp].to_string(), trimmed[sp..].trim().to_string())
+    } else {
+        (trimmed.to_string(), String::new())
+    }
+}
+
+/// Launch an executable/shortcut with optional arguments, working directory, and elevation,
+/// returning the spawned PID when available so CPU affinity can be applied immediately.
+pub fn launch_process_with_options(
+    command: &str,
+    extra_args: &str,
+    working_dir: &str,
+    elevated: bool,
+) -> Result<Option<u32>, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Please specify an executable or command".to_string());
+    }
+    #[cfg(windows)]
+    {
+        windows::system_info::launch_process_with_options(trimmed, extra_args, working_dir, elevated)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = elevated;
+        let (exe, inline_args) = split_command_and_args(trimmed);
+        let combined_args = match (inline_args.is_empty(), extra_args.trim().is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => inline_args,
+            (true, false) => extra_args.trim().to_string(),
+            (false, false) => format!("{inline_args} {}", extra_args.trim()),
+        };
+        let has_shell_meta = combined_args
+            .chars()
+            .any(|c| matches!(c, '|' | '&' | ';' | '<' | '>' | '$' | '`'));
+        let mut cmd = if !has_shell_meta && !exe.is_empty() {
+            let mut c = std::process::Command::new(&exe);
+            for tok in parse_simple_unix_args(&combined_args) {
+                c.arg(tok);
+            }
+            c
+        } else {
+            let full = if combined_args.is_empty() {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed} {combined_args}")
+            };
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &full]);
+            c
+        };
+        let cwd = working_dir.trim();
+        if !cwd.is_empty() && std::path::Path::new(cwd).is_dir() {
+            cmd.current_dir(cwd);
+        }
+        cmd.spawn()
+            .map(|child| Some(child.id()))
+            .map_err(|e| format!("Failed to start '{trimmed}': {e}"))
+    }
+}
+
+#[cfg(not(windows))]
+fn parse_simple_unix_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Toggle Efficiency Mode / EcoQoS for `pid` (Windows 11 `ProcessPowerThrottling`).

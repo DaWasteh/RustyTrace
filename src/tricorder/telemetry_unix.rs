@@ -689,11 +689,44 @@ fn linux_query_nvidia_smi() -> HashMap<usize, (f32, f32, f32, Option<f32>)> {
     out
 }
 
+pub(crate) fn detect_cpu_topology(cpu_brand: &str) -> CpuTopology {
+    #[cfg(target_os = "linux")]
+    {
+        linux_detect_topology(cpu_brand)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut sys = System::new();
+        sys.refresh_cpu_specifics(CpuRefreshKind::nothing());
+        let logical = sys.cpus().len().max(1);
+        let physical = sys.physical_core_count().unwrap_or(logical).max(1);
+        let is_amd = crate::tricorder::telemetry::is_amd_brand(cpu_brand);
+        let has_ht = logical == 2 * physical;
+        let p_logical = (0..physical)
+            .map(|i| if has_ht { vec![i * 2, i * 2 + 1] } else { vec![i] })
+            .collect();
+        CpuTopology {
+            is_hybrid: false,
+            is_amd,
+            has_ht,
+            num_sockets: 1,
+            physical_cores: physical,
+            logical_cores: logical,
+            p_cores: physical,
+            p_threads: logical,
+            e_cores: 0,
+            e_threads: 0,
+            p_logical,
+            e_logical: Vec::new(),
+        }
+    }
+}
+
 pub(crate) fn analyze_hardware() -> TricorderHardware {
     #[cfg(target_os = "linux")]
     {
         let cpu_brand = linux_read_cpu_brand();
-        let topology = linux_detect_topology(&cpu_brand);
+        let topology = detect_cpu_topology(&cpu_brand);
         let (dgpus, has_igpu, igpu_card_dir, igpu_pci_slot) = linux_detect_gpus();
         let drives = linux_enumerate_drives();
         TricorderHardware {
@@ -712,40 +745,16 @@ pub(crate) fn analyze_hardware() -> TricorderHardware {
     {
         let mut sys = System::new();
         sys.refresh_cpu_specifics(CpuRefreshKind::nothing());
-        let logical = sys.cpus().len().max(1);
-        let physical = sys.physical_core_count().unwrap_or(logical);
         let cpu_brand = sys
             .cpus()
             .first()
             .map(|c| c.brand().trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "CPU".to_string());
-        let is_amd = cpu_brand.contains("AMD");
-        let p_logical = (0..physical)
-            .map(|i| {
-                if logical == 2 * physical {
-                    vec![i * 2, i * 2 + 1]
-                } else {
-                    vec![i]
-                }
-            })
-            .collect();
+        let topology = detect_cpu_topology(&cpu_brand);
         TricorderHardware {
             cpu_brand,
-            topology: CpuTopology {
-                is_hybrid: false,
-                is_amd,
-                has_ht: logical == 2 * physical,
-                num_sockets: 1,
-                physical_cores: physical,
-                logical_cores: logical,
-                p_cores: physical,
-                p_threads: logical,
-                e_cores: 0,
-                e_threads: 0,
-                p_logical,
-                e_logical: Vec::new(),
-            },
+            topology,
             ram_type: "RAM".to_string(),
             dgpus: Vec::new(),
             has_igpu: false,

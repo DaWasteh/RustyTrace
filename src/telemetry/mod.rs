@@ -9,17 +9,20 @@ pub mod flight_recorder;
 pub mod history;
 
 use crate::config::AppConfig;
+use crate::core::affinity_rules::{AffinityPreset, AffinityRuleStore, SavedAffinityRule};
 use crate::core::app_history::{AppHistoryEntry, AppHistoryTracker};
 use crate::core::firewall::{
     FirewallBackendSummary, FirewallEvent, FirewallManager, RuleEnforcementState,
 };
 use crate::core::rule_engine::{AccessRule, FlowQuery, RuleEngine};
+use crate::core::startup_queue::StartupQueueRunner;
 use crate::dns_cache::{self, DnsCacheEntry};
 use crate::platform::{
     self, CoreKind, DriveSmartInfo, GpuMetric, HardwareInfo, InstalledApp, LiveConnection,
     PhysicalDiskPerf, PowerStatus, ProcessPriority, ServiceAction, ServiceEntry, StartupEntry,
     SystemPerfCounters, ThermalSensor, UserSession,
 };
+use crate::tricorder::telemetry::CpuTopology;
 use crate::types::{current_timestamp_ms, ProtocolType, RuleAction};
 use flight_recorder::{
     FlightDestinationEntry, FlightFrame, FlightProcessEntry, FlightRecorder,
@@ -202,6 +205,7 @@ pub struct TelemetrySnapshot {
 
     // Hardware & static properties
     pub hardware: HardwareInfo,
+    pub cpu_topology: CpuTopology,
     pub core_kinds: Vec<CoreKind>,
     pub parked_cores: Vec<bool>,
 
@@ -265,6 +269,7 @@ pub struct TelemetrySnapshot {
 
     // Processes
     pub processes: Vec<RichProcess>,
+    pub affinity_rules: Vec<SavedAffinityRule>,
     pub self_usage: SelfUsage,
 
     // Connections / Network Control
@@ -324,6 +329,7 @@ impl Default for TelemetrySnapshot {
             net_mode_label: "Initializing...".to_string(),
             etw_events: 0,
             hardware: HardwareInfo::default(),
+            cpu_topology: CpuTopology::default(),
             core_kinds: Vec::new(),
             parked_cores: Vec::new(),
             cpu_global_pct: 0.0,
@@ -373,6 +379,7 @@ impl Default for TelemetrySnapshot {
             power: PowerStatus::default(),
             thermals: Vec::new(),
             processes: Vec::new(),
+            affinity_rules: Vec::new(),
             self_usage: SelfUsage::default(),
             connections: Vec::new(),
             app_summaries: Vec::new(),
@@ -490,6 +497,13 @@ pub enum HubCommand {
         pid: u32,
         mask: u64,
     },
+    SaveAffinityRule {
+        display_name: String,
+        preset: AffinityPreset,
+    },
+    DeleteAffinityRule {
+        process_name: String,
+    },
     ProcessSetEfficiency {
         pid: u32,
         enabled: bool,
@@ -507,6 +521,7 @@ pub struct TelemetryHub {
     pub disk_analyzer: DiskAnalyzerHandle,
     pub benchmarks: benchmark::BenchmarkRunner,
     pub traceroute: crate::traceroute::TracerouteRunner,
+    pub startup_queue: StartupQueueRunner,
 }
 
 pub type DiskAnalyzerHandle = disk_analyzer::DiskAnalyzer;
@@ -538,6 +553,7 @@ impl TelemetryHub {
             disk_analyzer: disk_analyzer::DiskAnalyzer::new(),
             benchmarks: benchmark::BenchmarkRunner::new(),
             traceroute: crate::traceroute::TracerouteRunner::new(),
+            startup_queue: StartupQueueRunner::new(),
         }
     }
 
@@ -623,6 +639,7 @@ fn run_hub_loop(
 
     let logical_cores = sys.cpus().len().max(1);
     let physical_cores = sys.physical_core_count().unwrap_or(logical_cores);
+    let cpu_topology = crate::tricorder::telemetry::detect_host_cpu_topology(&cpu_brand);
     let (core_kinds, p_core_count, e_core_count) =
         platform::detect_core_topology_with_physical(logical_cores, physical_cores, &cpu_brand);
     let (motherboard, bios) = platform::read_board_bios();
@@ -720,6 +737,8 @@ fn run_hub_loop(
         Arc::new(RwLock::new((false, Vec::new())));
     let mut suspended_pids: HashSet<u32> = HashSet::new();
     let mut last_pid_parents: Vec<(u32, Option<u32>)> = Vec::new();
+    let mut affinity_store = AffinityRuleStore::load_default();
+    let mut applied_affinity_ids: HashSet<ProcessIdentity> = HashSet::new();
     let async_feedback: Arc<RwLock<Option<(u64, bool, String)>>> = Arc::new(RwLock::new(None));
 
     // Initial DNS refresh on warm-up
@@ -766,6 +785,8 @@ fn run_hub_loop(
                         &last_pid_parents,
                         &mut app_history,
                         &mut flight_recorder,
+                        &mut affinity_store,
+                        &mut applied_affinity_ids,
                     );
                     if let Some((ok, msg)) = fb {
                         last_feedback = Some((current_timestamp_ms(), ok, msg));
@@ -807,6 +828,7 @@ fn run_hub_loop(
                             patched.flight_frames = flight_recorder.snapshot_frames();
                             patched.refresh_interval_ms = cfg.refresh_interval_ms;
                             patched.user_sessions = user_sessions_cache.clone();
+                            patched.affinity_rules = affinity_store.all().to_vec();
                             for pr in &mut patched.processes {
                                 if suspended_pids.contains(&pr.pid) {
                                     pr.status = "Suspended".to_string();
@@ -1741,6 +1763,42 @@ fn run_hub_loop(
             });
         }
         proc_hist.retain(|id, _| live_identities.contains(id));
+        applied_affinity_ids.retain(|id| live_identities.contains(id));
+        if !affinity_store.all().is_empty() {
+            for pr in &processes {
+                if pr.pid == 0 || pr.pid == 4 || applied_affinity_ids.contains(&pr.identity) {
+                    continue;
+                }
+                if let Some(rule) = affinity_store.get(&pr.name) {
+                    if rule.enabled && !rule.preset.is_default() {
+                        let sys_mask = platform::get_process_affinity(pr.pid)
+                            .map(|(_, s)| s)
+                            .unwrap_or_else(|| cpu_topology.all_logical_mask());
+                        if let Some(mask) = rule.preset.resolve_mask(&cpu_topology, sys_mask) {
+                            match platform::set_process_affinity(pr.pid, mask) {
+                                Ok(()) => {
+                                    tracing::info!(
+                                        "[AffinityRule] Auto-applied {} (0x{:X}) to '{}' (PID {})",
+                                        rule.preset.short_label(&cpu_topology),
+                                        mask,
+                                        pr.name,
+                                        pr.pid
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        "[AffinityRule] Could not auto-apply affinity to '{}' (PID {}): {e}",
+                                        pr.name,
+                                        pr.pid
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    applied_affinity_ids.insert(pr.identity);
+                }
+            }
+        }
         let live_pid_set: HashSet<u32> = processes.iter().map(|pr| pr.pid).collect();
         suspended_pids.retain(|pid| live_pid_set.contains(pid));
         last_pid_parents = processes
@@ -1936,6 +1994,7 @@ fn run_hub_loop(
             net_mode_label: net_mon.mode_label(),
             etw_events: net_mon.etw_events_captured(),
             hardware: hw,
+            cpu_topology: cpu_topology.clone(),
             core_kinds: core_kinds.clone(),
             parked_cores: cached_parked_cores.clone(),
             cpu_global_pct: cpu_global,
@@ -1995,6 +2054,7 @@ fn run_hub_loop(
             power: platform::sample_power_status(),
             thermals,
             processes,
+            affinity_rules: affinity_store.all().to_vec(),
             self_usage,
             connections,
             app_summaries,
@@ -2094,6 +2154,8 @@ fn handle_command(
     last_pid_parents: &[(u32, Option<u32>)],
     app_history: &mut AppHistoryTracker,
     flight_recorder: &mut FlightRecorder,
+    affinity_store: &mut AffinityRuleStore,
+    applied_affinity_ids: &mut HashSet<ProcessIdentity>,
 ) -> Option<(bool, String)> {
     match cmd {
         HubCommand::UpsertRule {
@@ -2486,6 +2548,48 @@ fn handle_command(
         HubCommand::ProcessSetAffinity { pid, mask } => {
             match platform::set_process_affinity(pid, mask) {
                 Ok(()) => Some((true, format!("Set PID {pid} CPU affinity -> 0x{mask:X}"))),
+                Err(e) => Some((false, e)),
+            }
+        }
+        HubCommand::SaveAffinityRule {
+            display_name,
+            preset,
+        } => {
+            if preset.is_default() {
+                match affinity_store.remove(&display_name) {
+                    Ok(true) => Some((
+                        true,
+                        format!("Removed saved affinity rule for '{display_name}'"),
+                    )),
+                    Ok(false) => None,
+                    Err(e) => Some((false, e)),
+                }
+            } else {
+                match affinity_store.upsert(&display_name, preset) {
+                    Ok(rule) => {
+                        applied_affinity_ids.clear();
+                        Some((
+                            true,
+                            format!(
+                                "Saved auto-apply affinity rule for '{}'",
+                                rule.display_name
+                            ),
+                        ))
+                    }
+                    Err(e) => Some((false, e)),
+                }
+            }
+        }
+        HubCommand::DeleteAffinityRule { process_name } => {
+            match affinity_store.remove(&process_name) {
+                Ok(true) => Some((
+                    true,
+                    format!("Removed saved affinity rule for '{process_name}'"),
+                )),
+                Ok(false) => Some((
+                    true,
+                    format!("No saved affinity rule existed for '{process_name}'"),
+                )),
                 Err(e) => Some((false, e)),
             }
         }

@@ -519,3 +519,70 @@ pub fn get_process_priority(pid: u32) -> Option<ProcessPriority> {
         _ => ProcessPriority::Realtime,
     })
 }
+
+pub fn get_process_affinity(pid: u32) -> Option<(u64, u64)> {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::sched_getaffinity(
+            pid as libc::pid_t,
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &mut set,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mut proc_mask = 0u64;
+    for cpu in 0..64usize {
+        if unsafe { libc::CPU_ISSET(cpu, &set) } {
+            proc_mask |= 1u64 << cpu;
+        }
+    }
+    let mut sys_mask = 0u64;
+    if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
+        for cpu in crate::tricorder::telemetry::parse_sysfs_cpu_list(&raw) {
+            if cpu < 64 {
+                sys_mask |= 1u64 << cpu;
+            }
+        }
+    }
+    if sys_mask == 0 {
+        let n = std::thread::available_parallelism()
+            .map(|x| x.get())
+            .unwrap_or(1)
+            .clamp(1, 64);
+        sys_mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    }
+    Some((proc_mask & sys_mask, sys_mask))
+}
+
+pub fn set_process_affinity(pid: u32, mask: u64) -> Result<(), String> {
+    if pid == 0 {
+        return Err("Cannot alter affinity of kernel PID 0".to_string());
+    }
+    if mask == 0 {
+        return Err("Affinity mask must include at least one CPU core".to_string());
+    }
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::CPU_ZERO(&mut set) };
+    for cpu in 0..64usize {
+        if (mask & (1u64 << cpu)) != 0 {
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+        }
+    }
+    let rc = unsafe {
+        libc::sched_setaffinity(
+            pid as libc::pid_t,
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &set,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "sched_setaffinity({pid}) failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}

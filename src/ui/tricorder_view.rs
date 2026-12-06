@@ -16,7 +16,8 @@
 //!   import/export), and non-blocking in-app Update modal.
 
 use crate::tricorder::autostart::{
-    autostart_platform_label, is_os_autostart_enabled, set_os_autostart,
+    autostart_platform_label, is_os_autostart_enabled, set_os_autostart_ex,
+    MAX_AUTOSTART_DELAY_SECS,
 };
 use crate::tricorder::config::{
     clock_display_mode, fmt_mbps, fmt_ranges, format_hex_color, normalize_color_hex,
@@ -260,6 +261,7 @@ struct OptionsModalDraft {
     autostart: bool,
     autostart_mode: AutostartMode,
     autostart_open_tricorder: bool,
+    autostart_delay_secs: u32,
     graph_style: GraphStyle,
     time_window: TricorderTimeWindow,
     error_text: Option<String>,
@@ -274,6 +276,7 @@ impl Default for OptionsModalDraft {
             autostart: false,
             autostart_mode: AutostartMode::Normal,
             autostart_open_tricorder: false,
+            autostart_delay_secs: 0,
             graph_style: GraphStyle::TricorderClassic,
             time_window: TricorderTimeWindow::Live3s,
             error_text: None,
@@ -536,6 +539,10 @@ impl TricorderViewState {
         self.engine.set_fast_mode(is_active_tab && !hidden_in_tray);
     }
 
+    pub fn close_options_modal(&mut self) {
+        self.options_modal.open = false;
+    }
+
     pub fn open_options_modal(&mut self) {
         self.options_modal = OptionsModalDraft {
             open: true,
@@ -544,6 +551,7 @@ impl TricorderViewState {
             autostart: self.config.autostart || is_os_autostart_enabled(),
             autostart_mode: self.config.autostart_mode,
             autostart_open_tricorder: self.config.autostart_open_tricorder,
+            autostart_delay_secs: self.config.autostart_delay_secs,
             graph_style: self.config.graph_style,
             time_window: self.config.time_window,
             error_text: None,
@@ -2561,6 +2569,23 @@ impl TricorderViewState {
                                     }
                                 });
                         });
+                        ui.horizontal(|ui| {
+                            ui.label("Start delay:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.options_modal.autostart_delay_secs)
+                                    .range(0..=MAX_AUTOSTART_DELAY_SECS)
+                                    .speed(0.5)
+                                    .suffix(" s"),
+                            )
+                            .on_hover_text(
+                                "Wait N seconds after login before opening RustyTrace (--delay). Use Startup Apps -> Delayed Sequence to chain other apps in order.",
+                            );
+                            if self.options_modal.autostart_delay_secs > 0
+                                && ui.small_button("Reset").clicked()
+                            {
+                                self.options_modal.autostart_delay_secs = 0;
+                            }
+                        });
                         ui.checkbox(
                             &mut self.options_modal.autostart_open_tricorder,
                             "Open directly in System Tricorder (--view tricorder)",
@@ -2586,7 +2611,21 @@ impl TricorderViewState {
                         }
                     }
                 };
-                ui.label(egui::RichText::new(hint).font(prop(10.5)).color(tc.text_muted));
+                let delay_suffix = if self.options_modal.autostart
+                    && self.options_modal.autostart_delay_secs > 0
+                {
+                    format!(
+                        " Waits {} s after login before opening.",
+                        self.options_modal.autostart_delay_secs
+                    )
+                } else {
+                    String::new()
+                };
+                ui.label(
+                    egui::RichText::new(format!("{hint}{delay_suffix}"))
+                        .font(prop(10.5))
+                        .color(tc.text_muted),
+                );
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -2686,7 +2725,7 @@ impl TricorderViewState {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "CLI flags: --start-normal · --start-maximized · --start-minimized · --start-tray · --view tricorder",
+                        "CLI flags: --start-normal · --start-maximized · --start-minimized · --start-tray · --delay <secs> · --run-startup-queue · --view tricorder",
                     )
                     .font(mono(9.0))
                     .color(tc.text_dim),
@@ -2738,16 +2777,22 @@ impl TricorderViewState {
         }
 
         if save_clicked {
+            let queue_cfg = crate::core::startup_queue::StartupQueueConfig::load_default();
+            let run_queue_flag = queue_cfg.auto_run_on_login && !queue_cfg.items.is_empty();
             let need_os_sync = self.options_modal.autostart != self.config.autostart
                 || (self.options_modal.autostart
                     && (self.options_modal.autostart_mode != self.config.autostart_mode
                         || self.options_modal.autostart_open_tricorder
-                            != self.config.autostart_open_tricorder));
+                            != self.config.autostart_open_tricorder
+                        || self.options_modal.autostart_delay_secs
+                            != self.config.autostart_delay_secs));
             let sync_res = if need_os_sync {
-                set_os_autostart(
+                set_os_autostart_ex(
                     self.options_modal.autostart,
                     self.options_modal.autostart_mode,
                     self.options_modal.autostart_open_tricorder,
+                    self.options_modal.autostart_delay_secs,
+                    run_queue_flag,
                 )
             } else {
                 Ok(())
@@ -2760,6 +2805,10 @@ impl TricorderViewState {
                     self.config.autostart_mode = self.options_modal.autostart_mode;
                     self.config.autostart_open_tricorder =
                         self.options_modal.autostart_open_tricorder;
+                    self.config.autostart_delay_secs = self
+                        .options_modal
+                        .autostart_delay_secs
+                        .min(MAX_AUTOSTART_DELAY_SECS);
                     self.config.graph_style = self.options_modal.graph_style;
                     self.config.time_window = self.options_modal.time_window;
                     let _ = self.config.save_default();
