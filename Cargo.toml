@@ -2,10 +2,15 @@
 name = "rustytrace"
 version = "1.1.2"
 edition = "2021"
-description = "Cross-platform network monitor, per-app/per-IP kernel firewall, and system monitor"
-authors = ["RustyTrace"]
+description = "Cross-platform network monitor, per-app/per-IP kernel firewall, task manager, and 30 FPS hardware dashboard"
+authors = ["DaWasteh"]
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/DaWasteh/RustyTrace"
+homepage = "https://github.com/DaWasteh/RustyTrace"
+documentation = "https://github.com/DaWasteh/RustyTrace#readme"
+keywords = ["network-monitor", "firewall", "task-manager", "system-monitor", "egui"]
+categories = ["network-programming", "os", "gui", "command-line-utilities"]
 default-run = "rustytrace"
 
 [dependencies]

@@ -1,0 +1,383 @@
+name: Release
+
+# Builds native cross-platform release binaries for Windows x64, Linux x64,
+# macOS arm64 (Apple Silicon), and macOS x64 (Intel), smoke-tests the Linux
+# binary across major Linux distributions, generates SHA256SUMS.txt, and
+# publishes the GitHub Release.
+#
+# Trigger:
+#   - Push a tag `v<VERSION>` matching Cargo.toml `package.version` (publishes live)
+#   - Manual `workflow_dispatch` (defaults to draft release)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create as draft release (review & publish manually)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  verify:
+    name: Verify Release Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check Cargo.toml, manifest & tag alignment
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text("utf-8"))["package"]["version"])')"
+          expected_tag="v${version}"
+
+          python3 - "$version" <<'PY'
+          import pathlib, re, sys
+          ver = sys.argv[1]
+          manifest = pathlib.Path("winmanifest.app.manifest").read_text("utf-8")
+          m = re.search(r'version="([0-9]+\.[0-9]+\.[0-9]+)\.0"', manifest)
+          if not m or m.group(1) != ver:
+              raise SystemExit(f"winmanifest.app.manifest mismatch: expected {ver}.0, got {m.group(0) if m else 'none'}")
+          PY
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            actual_tag="${GITHUB_REF#refs/tags/}"
+            if [[ "${actual_tag}" != "${expected_tag}" ]]; then
+              echo "::error::Tag '${actual_tag}' does not match Cargo.toml version '${version}' (expected '${expected_tag}')."
+              exit 1
+            fi
+          fi
+
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${expected_tag}" >> "${GITHUB_OUTPUT}"
+          echo "Verified version=${version} tag=${expected_tag}"
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: RustyTrace-Windows-x64.zip
+            can_run: true
+          # Built on ubuntu-24.04 (glibc 2.39) for broad distro compatibility
+          - label: Linux x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: RustyTrace-Linux-x64.tar.gz
+            can_run: true
+          - label: macOS arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            artifact: RustyTrace-macOS-arm64.tar.gz
+            can_run: true
+          - label: macOS x64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            artifact: RustyTrace-macOS-x64.tar.gz
+            can_run: false
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux GUI dev packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libgl1-mesa-dev
+
+      - name: Set up Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo build
+        uses: swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin rustytrace --target ${{ matrix.target }}
+
+      - name: Smoke-test & verify Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = "target\${{ matrix.target }}\release\rustytrace.exe"
+          $info = (Get-Item $bin).VersionInfo
+          Write-Host "FileVersion=$($info.FileVersion) ProductVersion=$($info.ProductVersion) Size=$([math]::Round((Get-Item $bin).Length / 1MB, 2)) MB"
+          if ($info.ProductVersion -ne "${{ needs.verify.outputs.version }}") {
+            throw "Embedded ProductVersion '$($info.ProductVersion)' != '${{ needs.verify.outputs.version }}'"
+          }
+          & $bin --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "--help failed ($LASTEXITCODE)" }
+          $json = & $bin --snapshot | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "--snapshot failed ($LASTEXITCODE)" }
+          $parsed = $json | ConvertFrom-Json
+          if (-not $parsed) { throw "--snapshot returned empty JSON" }
+
+      - name: Smoke-test & inspect Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/rustytrace"
+          chmod +x "${bin}"
+          file "${bin}"
+          ls -lh "${bin}"
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            ldd "${bin}" || true
+          fi
+          if [[ "${{ matrix.can_run }}" == "true" ]]; then
+            "${bin}" --help >/dev/null
+            "${bin}" --snapshot | python3 -c "import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and len(d) > 0"
+          else
+            file "${bin}" | grep -q "x86_64"
+          fi
+
+      - name: Stage Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ needs.verify.outputs.version }}"
+          $stage = "stage\RustyTrace"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\rustytrace.exe" "$stage\RustyTrace.exe"
+          Copy-Item "LICENSE" "$stage\LICENSE"
+          @"
+          RustyTrace v$ver (Windows x64)
+          ==============================
+
+          1. Extract this archive to any folder.
+          2. Double-click RustyTrace.exe to launch (no terminal window).
+          3. For kernel WFP firewall enforcement and ETW per-socket bandwidth/RTT,
+             click "Elevate (Admin)" inside the top toolbar, right-click -> Run as
+             administrator, or run: RustyTrace.exe --elevate
+          4. Useful CLI flags:
+               RustyTrace.exe --view tricorder
+               RustyTrace.exe --snapshot
+               RustyTrace.exe --install-assoc
+               RustyTrace.exe --cleanup-firewall
+               RustyTrace.exe --help
+
+          Config & logs are stored in: %APPDATA%\rustytrace\
+          Source & docs: https://github.com/DaWasteh/RustyTrace
+          License: MIT (see LICENSE)
+          "@ | Set-Content -Encoding UTF8 "$stage\README.txt"
+          Compress-Archive -Path "$stage\*" -DestinationPath "${{ matrix.artifact }}" -Force
+
+      - name: Stage Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.verify.outputs.version }}"
+          stage="stage/RustyTrace"
+          mkdir -p "${stage}"
+          cp "target/${{ matrix.target }}/release/rustytrace" "${stage}/rustytrace"
+          chmod +x "${stage}/rustytrace"
+          cp "assets/rustytrace.png" "${stage}/rustytrace.png"
+          cp "LICENSE" "${stage}/LICENSE"
+          cat > "${stage}/rustytrace.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=RustyTrace
+          Comment=Network monitor, kernel firewall, task manager & 30 FPS hardware dashboard
+          Exec=rustytrace
+          Icon=rustytrace
+          Terminal=false
+          Categories=System;Monitor;Network;
+          EOF
+          cat > "${stage}/README.txt" <<EOF
+          RustyTrace v${ver} (Linux x64)
+          ==============================
+
+          1. Extract this archive to any folder.
+          2. Run ./rustytrace
+          3. For nftables + cgroup v2 per-app kernel blocking, run elevated:
+               sudo -E ./rustytrace
+          4. Runtime notes:
+             - OpenGL / X11 or Wayland runtime libraries are required for the GUI.
+             - Optional tools: nftables (firewall), iproute2 / ss (socket kill & tcp_info),
+               smartmontools (SMART health).
+
+          Config & logs are stored in: ~/.config/rustytrace/
+          Source & docs: https://github.com/DaWasteh/RustyTrace
+          License: MIT (see LICENSE)
+          EOF
+          tar -C stage -czf "${{ matrix.artifact }}" RustyTrace
+
+      - name: Stage macOS archive
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.verify.outputs.version }}"
+          stage="stage/RustyTrace"
+          mkdir -p "${stage}"
+          cp "target/${{ matrix.target }}/release/rustytrace" "${stage}/rustytrace"
+          chmod +x "${stage}/rustytrace"
+          cp "LICENSE" "${stage}/LICENSE"
+          cat > "${stage}/README.txt" <<EOF
+          RustyTrace v${ver} (${{ matrix.label }})
+          ========================================
+
+          1. Extract this archive to any folder.
+          2. Run: ./rustytrace
+          3. For pfctl firewall enforcement:
+               sudo ./rustytrace
+          4. Gatekeeper note:
+             This community build is not notarized with an Apple Developer ID.
+             On first launch, allow it via right-click -> Open (or System Settings ->
+             Privacy & Security).
+
+          Config & logs are stored in: ~/Library/Application Support/rustytrace/
+          Source & docs: https://github.com/DaWasteh/RustyTrace
+          License: MIT (see LICENSE)
+          EOF
+          tar -C stage -czf "${{ matrix.artifact }}" RustyTrace
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 14
+
+  verify-linux-distros:
+    name: Verify Linux Binary (${{ matrix.name }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            image: ubuntu:24.04
+          - name: Debian stable
+            image: debian:stable-slim
+          - name: Fedora
+            image: fedora:latest
+          - name: Arch Linux
+            image: archlinux:latest
+    steps:
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: RustyTrace-Linux-x64.tar.gz
+          path: artifacts
+
+      - name: Unpack Linux archive on runner
+        run: |
+          mkdir -p unpacked
+          tar -xzf artifacts/RustyTrace-Linux-x64.tar.gz -C unpacked
+
+      - name: Smoke-test Linux binary inside ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/unpacked:/rt:ro" \
+            "${{ matrix.image }}" \
+            sh -eu -c '
+              /rt/RustyTrace/rustytrace --help >/dev/null
+              out="$(/rt/RustyTrace/rustytrace --snapshot)"
+              case "$out" in
+                "{"*"}") echo "OK: valid JSON snapshot (${#out} bytes)" ;;
+                *) echo "Unexpected snapshot output: $out" >&2; exit 1 ;;
+              esac
+            '
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build, verify-linux-distros]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate & verify SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          for f in \
+            RustyTrace-Windows-x64.zip \
+            RustyTrace-Linux-x64.tar.gz \
+            RustyTrace-macOS-arm64.tar.gz \
+            RustyTrace-macOS-x64.tar.gz; do
+            test -s "$f" || { echo "Missing or empty asset: $f" >&2; exit 1; }
+          done
+          sha256sum \
+            RustyTrace-Windows-x64.zip \
+            RustyTrace-Linux-x64.tar.gz \
+            RustyTrace-macOS-arm64.tar.gz \
+            RustyTrace-macOS-x64.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: RustyTrace ${{ needs.verify.outputs.tag }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == true }}
+          prerelease: ${{ contains(needs.verify.outputs.version, '-') }}
+          make_latest: ${{ !contains(needs.verify.outputs.version, '-') }}
+          generate_release_notes: true
+          files: |
+            release-assets/RustyTrace-Windows-x64.zip
+            release-assets/RustyTrace-Linux-x64.tar.gz
+            release-assets/RustyTrace-macOS-arm64.tar.gz
+            release-assets/RustyTrace-macOS-x64.tar.gz
+            release-assets/SHA256SUMS.txt
+          body: |
+            ## RustyTrace ${{ needs.verify.outputs.tag }}
+
+            Native prebuilt binaries for **Windows**, **Linux**, and **macOS** (Apple Silicon & Intel).
+
+            | Platform | Archive | Launch |
+            | --- | --- | --- |
+            | **Windows 10/11 (x64)** | `RustyTrace-Windows-x64.zip` | Extract & double-click `RustyTrace.exe` (click **Elevate (Admin)** or pass `--elevate` for WFP firewall) |
+            | **Linux (x64)** *(verified on Ubuntu 24.04, Debian stable, Fedora, Arch)* | `RustyTrace-Linux-x64.tar.gz` | `tar -xzf RustyTrace-Linux-x64.tar.gz && ./RustyTrace/rustytrace` (`sudo -E` for `nftables`) |
+            | **macOS Apple Silicon (arm64)** | `RustyTrace-macOS-arm64.tar.gz` | Extract & run `./RustyTrace/rustytrace` (`sudo` for `pfctl`) |
+            | **macOS Intel (x64)** | `RustyTrace-macOS-x64.tar.gz` | Extract & run `./RustyTrace/rustytrace` (`sudo` for `pfctl`) |
+            | **Checksums** | `SHA256SUMS.txt` | `sha256sum -c SHA256SUMS.txt` |
+
+            > **macOS Gatekeeper note:** Community builds are not notarized with an Apple Developer ID. On first launch, use **right-click → Open** (or allow under **System Settings → Privacy & Security**).
+
+            See [CHANGELOG.md](https://github.com/DaWasteh/RustyTrace/blob/main/CHANGELOG.md) for full details.

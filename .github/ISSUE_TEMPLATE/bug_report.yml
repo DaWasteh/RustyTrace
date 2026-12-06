@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug, crash, or UI issue in RustyTrace
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Linux (Ubuntu / Debian / Mint)
+        - Linux (Fedora / Arch / Other)
+        - macOS (Apple Silicon arm64)
+        - macOS (Intel x64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: RustyTrace Version
+      placeholder: e.g. v1.1.2 (prebuilt release or git commit SHA)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly. Screenshots or relevant log excerpts from `logs/rustytrace.log` / `logs/crash-*.log` are very helpful.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch RustyTrace (elevated / non-elevated)
+        2. Switch to view '...'
+        3. Click '...'
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware / Renderer (optional)
+      placeholder: e.g. CPU, GPU(s), Vulkan (wgpu) vs OpenGL (glow), display DPI scaling

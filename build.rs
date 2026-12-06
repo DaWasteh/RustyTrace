@@ -67,10 +67,11 @@ fn main() {
                  BEGIN\r\n\
                      BLOCK \"040904B0\"\r\n\
                      BEGIN\r\n\
-                         VALUE \"CompanyName\", \"RustyTrace\\0\"\r\n\
+                         VALUE \"CompanyName\", \"DaWasteh\\0\"\r\n\
                          VALUE \"FileDescription\", \"{file_desc}\\0\"\r\n\
                          VALUE \"FileVersion\", \"{ver_str}.0\\0\"\r\n\
                          VALUE \"InternalName\", \"{bin_name}\\0\"\r\n\
+                         VALUE \"LegalCopyright\", \"Copyright (c) 2026 DaWasteh (MIT License)\\0\"\r\n\
                          VALUE \"OriginalFilename\", \"{orig_name}\\0\"\r\n\
                          VALUE \"ProductName\", \"RustyTrace\\0\"\r\n\
                          VALUE \"ProductVersion\", \"{ver_str}\\0\"\r\n\

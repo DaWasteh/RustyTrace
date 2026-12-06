@@ -44,9 +44,12 @@ if %errorLevel% neq 0 (
 echo [OK] Build successful
 
 REM Find the executable
-for /f "delims=" %%i in ('dir /b /s "target\release\rustytrace.exe"') do set EXE=%%i
+set "EXE="
+if exist "%~dp0target\release\rustytrace.exe" (
+    set "EXE=%~dp0target\release\rustytrace.exe"
+)
 if not defined EXE (
-    echo [ERROR] Could not find rustytrace.exe
+    echo [ERROR] Could not find target\release\rustytrace.exe
     pause
     exit /b 1
 )

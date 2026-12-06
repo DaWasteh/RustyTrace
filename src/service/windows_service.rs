@@ -31,6 +31,7 @@ pub fn run_as_service() -> crate::error::Result<()> {
 }
 
 /// Install Windows Service using sc.exe
+#[cfg(windows)]
 pub fn install_service() -> crate::error::Result<()> {
     tracing::info!("Installing Windows Service");
 
@@ -47,7 +48,6 @@ pub fn install_service() -> crate::error::Result<()> {
         "start=",
         "auto",
     ]);
-    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
@@ -77,13 +77,21 @@ pub fn install_service() -> crate::error::Result<()> {
     }
 }
 
+/// Install Windows Service (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn install_service() -> crate::error::Result<()> {
+    Err(crate::error::AppError::ServiceError(
+        "Windows Service management is only supported on Windows.".to_string(),
+    ))
+}
+
 /// Uninstall Windows Service using sc.exe
+#[cfg(windows)]
 pub fn uninstall_service() -> crate::error::Result<()> {
     tracing::info!("Uninstalling Windows Service");
 
     let mut cmd = std::process::Command::new(crate::platform::windows_system32_exe("sc.exe"));
     cmd.args(["delete", "NetTracer"]);
-    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
@@ -111,4 +119,12 @@ pub fn uninstall_service() -> crate::error::Result<()> {
             )))
         }
     }
+}
+
+/// Uninstall Windows Service (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn uninstall_service() -> crate::error::Result<()> {
+    Err(crate::error::AppError::ServiceError(
+        "Windows Service management is only supported on Windows.".to_string(),
+    ))
 }

@@ -1,23 +1,33 @@
-# Rust
+# Rust build outputs
 /target
 **/*.rs.bk
-Cargo.lock
 
 # Generated root GUI launcher (built from src/bin/launcher.rs)
 /RustyTrace.exe
 
-# IDE
+# Release & packaging staging
+/dist/
+/build/
+/release/
+/stage/
+
+# Local tooling / virtualenvs
+.venv/
+.fallow/
+.pi-subagents/
+
+# Logs & local captures
+*.log
+*.rtrace
+*.rtflight.json
+
+# IDE & editor files
 .idea/
 .vscode/
 *.swp
 *.swo
 *~
 
-# OS
+# OS metadata
 .DS_Store
 Thumbs.db
-
-# Build output
-/dist/
-/build/
-.venv/

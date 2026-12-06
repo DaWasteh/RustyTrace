@@ -781,8 +781,8 @@ mod tests {
             active_renderer: "wgpu (Vulkan) — RX 9070 XT".to_string(),
             renderer_fallback_note: None,
             last_crash_file: None,
-            exe_path: r"L:\LAB\RustyTrace\target\release\rustytrace.exe".to_string(),
-            work_dir: r"L:\LAB\RustyTrace".to_string(),
+            exe_path: r"C:\Program Files\RustyTrace\rustytrace.exe".to_string(),
+            work_dir: r"C:\Program Files\RustyTrace".to_string(),
         };
         let logs = vec![
             LogEntry {

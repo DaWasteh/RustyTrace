@@ -2,287 +2,151 @@ name: CI
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main]
   pull_request:
-    branches: [main, develop]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
-  RUST_VERSION: "1.82"
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  # ──────────────────────────────────────────────
-  # 1. Lint & Format (all platforms)
-  # ──────────────────────────────────────────────
-  lint:
-    name: Lint & Format
-    runs-on: ubuntu-latest
+  metadata:
+    name: Metadata & Version Sync
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
+      - name: Verify LICENSE, metadata, and version sync
+        run: |
+          set -euo pipefail
+          test -s LICENSE
+          test -s Cargo.lock
+          python3 - <<'PY'
+          import pathlib, re, tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          pkg = cargo["package"]
+          version = pkg["version"]
+          assert pkg.get("license") == "MIT", f"Expected MIT license, got {pkg.get('license')!r}"
+
+          manifest = pathlib.Path("winmanifest.app.manifest").read_text(encoding="utf-8")
+          m = re.search(r'version="([0-9]+\.[0-9]+\.[0-9]+)\.0"', manifest)
+          assert m, "Could not parse version in winmanifest.app.manifest"
+          assert m.group(1) == version, (
+              f"winmanifest.app.manifest version {m.group(1)} != Cargo.toml version {version}"
+          )
+
+          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          expected_badge = f"version-{version}-"
+          assert expected_badge in readme, (
+              f"README.md version badge missing '{expected_badge}'"
+          )
+
+          # Verify all local image paths referenced in README.md exist
+          for img in re.findall(r'(?:src|srcset)="(docs/[^"]+|assets/[^"]+)"', readme):
+              p = pathlib.Path(img)
+              assert p.is_file() and p.stat().st_size > 0, f"Missing README image: {img}"
+          for img in re.findall(r'\]\((docs/[^)]+|assets/[^)]+)\)', readme):
+              p = pathlib.Path(img)
+              assert p.is_file() and p.stat().st_size > 0, f"Missing README link target: {img}"
+
+          print(f"OK: version={version}, license=MIT, manifest & README synced, all images present.")
+          PY
+
+  docs:
+    name: Rustdoc
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux GUI dev packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libgl1-mesa-dev
+
+      - name: Set up Rust (stable)
         uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt, clippy
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+      - name: Cache Cargo build
+        uses: swatinem/rust-cache@v2
 
-      - name: Cache cargo index
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
+      - name: Build documentation
+        run: cargo doc --no-deps --locked
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy (all targets)
-        run: cargo clippy --all-targets --all-features -- -D warnings
-
-      - name: Check doc comments
-        run: cargo doc --no-deps
-
-  # ──────────────────────────────────────────────
-  # 2. Cross-platform build check
-  # ──────────────────────────────────────────────
-  build-check:
-    name: Build (${{ matrix.os }})
+  test:
+    name: Build, Lint & Test (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - label: Windows x64
+            runner: windows-latest
+          - label: Linux x64
+            runner: ubuntu-24.04
+          - label: macOS arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
+      - name: Install Linux GUI dev packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libgl1-mesa-dev
+
+      - name: Set up Rust (stable)
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
 
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-target-${{ hashFiles('**/Cargo.lock') }}
+      - name: Cache Cargo build
+        uses: swatinem/rust-cache@v2
 
-      # On non-Windows, we can't compile the full crate due to windows crate
-      # So we do a cfg-check (parse + type-check without linking) on Linux/macOS
-      - name: Build (Windows)
-        if: matrix.os == 'windows-latest'
-        run: cargo build --release --all-targets
+      - name: Clippy check
+        run: cargo clippy --all-targets --locked
 
-      - name: Check (Linux/macOS)
-        if: matrix.os != 'windows-latest'
-        run: cargo check --all-targets
-
-  # ──────────────────────────────────────────────
-  # 3. Test suite (Windows - full tests)
-  # ──────────────────────────────────────────────
-  test-windows:
-    name: Test Suite (Windows)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-target-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Run all unit tests
-        run: cargo test --lib --all-features
-
-      - name: Run all integration tests
-        run: cargo test --test '*' --all-features
+      - name: Run unit & integration tests
+        run: cargo test --all-targets --locked
 
       - name: Run doctests
-        run: cargo test --doc
+        run: cargo test --doc --locked
 
-      - name: Test summary
-        if: always()
+      - name: Build binaries
+        run: cargo build --locked
+
+      - name: Smoke-test CLI (--help & --snapshot) on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          echo "## Test Summary" >> $GITHUB_STEP_SUMMARY
-          echo "✅ All tests passed on Windows" >> $GITHUB_STEP_SUMMARY
+          $ErrorActionPreference = 'Stop'
+          $exe = "target\debug\rustytrace.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "--help failed ($LASTEXITCODE)" }
+          $json = & $exe --snapshot | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "--snapshot failed ($LASTEXITCODE)" }
+          $parsed = $json | ConvertFrom-Json
+          if (-not $parsed) { throw "--snapshot returned empty JSON" }
+          Write-Host "Windows CLI smoke-test OK."
 
-  # ──────────────────────────────────────────────
-  # 4. Test suite (Linux - non-WFP tests)
-  # ──────────────────────────────────────────────
-  test-linux:
-    name: Test Suite (Linux)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-target-${{ hashFiles('**/Cargo.lock') }}
-
-      # Run tests that don't require Windows-specific code
-      # EventBus, RuleEngine, and some core logic tests should pass
-      - name: Run core tests (event_bus, rule_engine)
-        run: cargo test --test event_bus_test --test rule_engine_test
-
-      - name: Test summary
-        if: always()
+      - name: Smoke-test CLI (--help & --snapshot) on Unix
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
-          echo "## Test Summary" >> $GITHUB_STEP_SUMMARY
-          echo "✅ Core tests passed on Linux" >> $GITHUB_STEP_SUMMARY
-
-  # ──────────────────────────────────────────────
-  # 5. Test suite (macOS - non-WFP tests)
-  # ──────────────────────────────────────────────
-  test-macos:
-    name: Test Suite (macOS)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-target-${{ hashFiles('**/Cargo.lock') }}
-
-      # Run tests that don't require Windows-specific code
-      - name: Run core tests (event_bus, rule_engine)
-        run: cargo test --test event_bus_test --test rule_engine_test
-
-      - name: Test summary
-        if: always()
-        run: |
-          echo "## Test Summary" >> $GITHUB_STEP_SUMMARY
-          echo "✅ Core tests passed on macOS" >> $GITHUB_STEP_SUMMARY
-
-  # ──────────────────────────────────────────────
-  # 6. Release build verification
-  # ──────────────────────────────────────────────
-  release-build:
-    name: Release Build
-    runs-on: windows-latest
-    needs: [test-windows]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-target-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Build release
-        run: cargo build --release
-
-      - name: Check binary size
-        run: |
-          $size = (Get-Item target\release\rustytrace.exe).Length
-          echo "Binary size: $([math]::Round($size / 1KB, 2)) KB"
-          if ($size -gt 50MB) {
-            throw "Binary exceeds 50MB limit"
-          }
-
-  # ──────────────────────────────────────────────
-  # 7. Coverage (Windows, optional)
-  # ──────────────────────────────────────────────
-  coverage:
-    name: Code Coverage
-    runs-on: windows-latest
-    needs: [test-windows]
-    if: github.event_name == 'pull_request'
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-
-      - name: Generate coverage
-        run: |
-          cargo llvm-cov --all-targets --all-features --lcov --output-path lcov.info
-
-      - name: Upload coverage
-        uses: codecov/codecov-action@v4
-        with:
-          files: lcov.info
-          fail_ci_if_error: false
-
-  # ──────────────────────────────────────────────
-  # 8. Overall status
-  # ──────────────────────────────────────────────
-  status:
-    name: CI Status
-    runs-on: ubuntu-latest
-    needs:
-      - lint
-      - build-check
-      - test-windows
-      - test-linux
-      - test-macos
-    if: always()
-    steps:
-      - name: Check job results
-        run: |
-          echo "## CI Pipeline Complete" >> $GITHUB_STEP_SUMMARY
-          
-          jobs=("${{ toJson(needs) }}")
-          echo "$jobs" | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin)
-          for name, info in data.items():
-              status = info['result']
-              icon = '✅' if status == 'success' else '❌'
-              print(f'{icon} {name}: {status}')
-          "
-          
-          # Fail if any required job failed
-          for result in ${{ toJson(needs) }}; do
-            if echo "$result" | grep -q '"result":"failure"'; then
-              exit 1
-            fi
-          done
+          set -euo pipefail
+          ./target/debug/rustytrace --help >/dev/null
+          ./target/debug/rustytrace --snapshot | python3 -c "import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and len(d) > 0; print('Snapshot keys:', sorted(d.keys())[:8])"

@@ -2,13 +2,27 @@
   <img src="assets/rustytrace.png" alt="RustyTrace logo" width="96" height="96" />
 </p>
 
-# RustyTrace
+<h1 align="center">RustyTrace</h1>
 
-> Cross-platform network monitor, per-app/per-IP kernel firewall, task manager, and 30 FPS hardware dashboard written in Rust with `egui`.
+<p align="center">
+  <strong>Cross-platform network monitor, per-app/per-IP kernel firewall, task manager, and 30 FPS hardware dashboard written in Rust with <code>egui</code>.</strong>
+</p>
 
-![Version](https://img.shields.io/badge/version-1.1.2-4da3ff?style=flat-square)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
+<p align="center">
+  <a href="https://github.com/DaWasteh/RustyTrace/releases/latest"><img src="https://img.shields.io/badge/version-1.1.2-4da3ff?style=flat-square" alt="Version 1.1.2" /></a>
+  <a href="https://github.com/DaWasteh/RustyTrace/actions/workflows/ci.yml"><img src="https://github.com/DaWasteh/RustyTrace/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/DaWasteh/RustyTrace/actions/workflows/release.yml"><img src="https://github.com/DaWasteh/RustyTrace/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square" alt="Platform: Windows | Linux | macOS" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License: MIT" /></a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/tricorder-light.png" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/tricorder-dark.png" />
+    <img src="docs/screenshots/tricorder-dark.png" alt="RustyTrace System Tricorder — 30 FPS live hardware dashboard" width="100%" />
+  </picture>
+</p>
 
 ---
 
@@ -27,6 +41,49 @@ RustyTrace combines three native tools in one executable (`eframe` / `egui` — 
 | **Windows 10/11** | User-mode **WFP** (`fwpuclnt.dll`, per-app `ALE_APP_ID`, IPv4/IPv6/CIDR, port/protocol, persistent & dynamic TTL sessions) + `SetTcpEntry` socket kill | **ETW** `Microsoft-Windows-Kernel-Network`, **TCP EStats** (bytes & RTT), IP Helper | DXGI + PDH Multi-GPU; **AMD ADLX** & **NVIDIA NVML** (WDDM/TCC); PDH Energy Meter CPU power; SMBIOS DDR4/DDR5; PDH `PhysicalDisk` I/O; hybrid P/E & HT/SMT topology; SCM Services; `StartupApproved`; WTS Users; SMART; native `Shell_NotifyIconW` tray & DWM titlebar theme |
 | **Linux** | **nftables** (`inet rustytrace`) + **cgroup v2** per-app scoping + `ss -K` | `/proc/net/{tcp,tcp6,udp,udp6}`, `/proc/<pid>/fd`, `ss -tinH` (`tcp_info`) | `/proc/stat`, `/proc/meminfo`, DRM sysfs, `/proc/*/fdinfo/*`, `nvidia-smi`, `hwmon`, `powercap` RAPL, `/proc/diskstats`, `cpu_capacity`, `systemd`, XDG autostart, `dpkg-query`, `smartctl` |
 | **macOS** | **pfctl** anchor (`com.rustytrace`, host-wide IP/port scope) | `lsof -i -n -P` | `sysinfo`, `sysctl` P/E cores, `system_profiler`, `launchctl`, `LaunchAgents`, `/Applications` |
+
+---
+
+## Screenshots
+
+### Network Monitor & Kernel Firewall
+
+| Dashboard (`Obsidian Dark`) | Interactive Traffic Graph |
+| :---: | :---: |
+| [![Dashboard](docs/screenshots/dashboard-dark.png)](docs/screenshots/dashboard-dark.png) | [![Traffic Graph](docs/screenshots/traffic-graph.png)](docs/screenshots/traffic-graph.png) |
+
+| Live Connections & DNS | Create Firewall Rule (WFP / nftables / pf) |
+| :---: | :---: |
+| [![Connections](docs/screenshots/connections.png)](docs/screenshots/connections.png) | [![Firewall Rules](docs/screenshots/firewall-rules.png)](docs/screenshots/firewall-rules.png) |
+
+### System Tricorder (`Ctrl+T` · 30 FPS)
+
+| Dark Mode | Light Mode |
+| :---: | :---: |
+| [![System Tricorder Dark](docs/screenshots/tricorder-dark.png)](docs/screenshots/tricorder-dark.png) | [![System Tricorder Light](docs/screenshots/tricorder-light.png)](docs/screenshots/tricorder-light.png) |
+
+### System Monitor & Task Manager
+
+| Performance — CPU & P/E-Core Grid | Performance — Memory Composition |
+| :---: | :---: |
+| [![Performance CPU](docs/screenshots/performance-cpu.png)](docs/screenshots/performance-cpu.png) | [![Performance Memory](docs/screenshots/performance-memory.png)](docs/screenshots/performance-memory.png) |
+
+| Performance — 4-Quadrant GPU & VRAM | Processes, Inspector & CPU Affinity / SMT |
+| :---: | :---: |
+| [![Performance GPU](docs/screenshots/performance-gpu.png)](docs/screenshots/performance-gpu.png) | [![Processes and CPU Affinity](docs/screenshots/processes-affinity.png)](docs/screenshots/processes-affinity.png) |
+
+| Flight Recorder Replay & Bookmarks | Delayed Autostart Sequence |
+| :---: | :---: |
+| [![Flight Recorder](docs/screenshots/flight-recorder.png)](docs/screenshots/flight-recorder.png) | [![Delayed Autostart Sequence](docs/screenshots/startup-sequence.png)](docs/screenshots/startup-sequence.png) |
+
+<details>
+<summary>More built-in themes (Daylight Light &amp; Phosphor Green CRT)</summary>
+
+| Daylight Light | Phosphor Green (CRT) |
+| :---: | :---: |
+| [![Dashboard Daylight Light](docs/screenshots/dashboard-light.png)](docs/screenshots/dashboard-light.png) | [![Dashboard Phosphor Green CRT](docs/screenshots/dashboard-phosphor.png)](docs/screenshots/dashboard-phosphor.png) |
+
+</details>
 
 ---
 
@@ -137,6 +194,8 @@ Stored in the platform config directory (`%APPDATA%\rustytrace\` on Windows, `~/
 assets/
 ├── rustytrace.ico           # Multi-resolution app icon (16..128 DIB + 256 PNG)
 └── rustytrace.png           # 256×256 PNG logo
+docs/
+└── screenshots/             # Live UI screenshots embedded in README.md
 src/
 ├── main.rs                  # CLI dispatcher, startup flags & eframe entry point
 ├── bin/launcher.rs          # Windows no-console UAC GUI launcher (RustyTrace.exe)
@@ -157,9 +216,30 @@ src/
 
 ---
 
+## Download (Prebuilt Releases)
+
+Prebuilt native binaries with SHA-256 checksums are published automatically on [GitHub Releases](https://github.com/DaWasteh/RustyTrace/releases/latest):
+
+| Platform | Archive | Launch |
+|---|---|---|
+| **Windows 10/11 (x64)** | `RustyTrace-Windows-x64.zip` | Extract and double-click `RustyTrace.exe` (click **Elevate (Admin)** or pass `--elevate` for WFP firewall) |
+| **Linux (x64)** | `RustyTrace-Linux-x64.tar.gz` | Extract, then `./rustytrace` (or `sudo -E ./rustytrace` for `nftables` + cgroup v2) |
+| **macOS Apple Silicon (arm64)** | `RustyTrace-macOS-arm64.tar.gz` | Extract, then `./rustytrace` (`sudo ./rustytrace` for `pfctl`) |
+| **macOS Intel (x64)** | `RustyTrace-macOS-x64.tar.gz` | Extract, then `./rustytrace` (`sudo ./rustytrace` for `pfctl`) |
+| **Checksums** | `SHA256SUMS.txt` | Verify with `sha256sum -c SHA256SUMS.txt` or `Get-FileHash` |
+
+> **macOS Gatekeeper note:** Community release binaries are not notarized with an Apple Developer ID. On first launch you may need to allow the binary via **right-click → Open** (or **System Settings → Privacy & Security**).
+
+---
+
 ## Build & Run
 
-Requires **Rust 1.82+** (2021 edition).
+Requires **Rust (stable)** via [rustup.rs](https://rustup.rs/) (2021 edition; `Cargo.lock` v4 uses Rust 1.85+).
+
+```bash
+git clone https://github.com/DaWasteh/RustyTrace.git
+cd RustyTrace
+```
 
 ### Windows
 ```powershell
@@ -276,6 +356,14 @@ RustyTrace uses base-10 rollover versioning per commit/release step:
 
 ---
 
+## Documentation & Community
+
+- [Changelog](CHANGELOG.md) — version history and release highlights
+- [Contributing](CONTRIBUTING.md) — build instructions, style checks, and PR guidelines
+- [Security Policy](SECURITY.md) — private vulnerability reporting and kernel firewall notes
+
+---
+
 ## License
 
-Licensed under the MIT License.
+Copyright © 2026 [DaWasteh](https://github.com/DaWasteh). Licensed under the [MIT License](LICENSE).
