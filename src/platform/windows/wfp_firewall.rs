@@ -480,7 +480,15 @@ impl FirewallDriver for WindowsWfpFirewall {
             resolved.into_iter().map(Some).collect()
         };
 
-        // Determine IP targets (`None` means match all IPv4 & IPv6 destinations)
+        // Validate IP target strictly so malformed rules.toml entries can never widen to * -> *.
+        if rule.has_remote_ip() && rule.parsed_ip_target().is_none() {
+            return Err(format!(
+                "Invalid remote IP/CIDR target '{}'",
+                rule.remote_ip.as_deref().unwrap_or("")
+            ));
+        }
+
+        // Determine IP targets (`None` means match all IPv4 & IPv6 destinations for a specific app)
         let mut ip_targets: Vec<IpTarget> = Vec::new();
         if let Some(t) = rule.parsed_ip_target() {
             ip_targets.push(t);
@@ -500,6 +508,13 @@ impl FirewallDriver for WindowsWfpFirewall {
                 ip_targets.push(t);
             }
         }
+        if rule.is_global_app()
+            && ip_targets.is_empty()
+            && rule.remote_port.is_none()
+            && rule.protocol == crate::types::RuleProtocol::Any
+        {
+            return Err("Refusing to install an unrestricted global '* -> *' kernel filter".to_string());
+        }
 
         let want_out = matches!(rule.direction, RuleDirection::Outbound | RuleDirection::Both);
         let want_in = matches!(rule.direction, RuleDirection::Inbound | RuleDirection::Both);
@@ -514,7 +529,15 @@ impl FirewallDriver for WindowsWfpFirewall {
             for exe_opt in &app_paths {
                 let exe_ref = exe_opt.as_deref();
                 if ip_targets.is_empty() {
-                    // Match all traffic (both IPv4 & IPv6) for this application
+                    if exe_ref.is_none()
+                        && rule.remote_port.is_none()
+                        && rule.protocol == crate::types::RuleProtocol::Any
+                    {
+                        return Err(
+                            "Refusing to install a zero-condition global kernel filter".to_string()
+                        );
+                    }
+                    // Match all traffic (both IPv4 & IPv6) for this application / port / protocol
                     let mut layers = Vec::new();
                     if want_out {
                         layers.push(FWPM_LAYER_ALE_AUTH_CONNECT_V4);
@@ -694,39 +717,53 @@ impl FirewallDriver for WindowsWfpFirewall {
         if !self.elevated {
             return 0;
         }
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
         let mut size = 0u32;
-        unsafe {
-            let _ = GetExtendedTcpTable(
-                None,
-                &mut size,
-                false,
-                AF_INET.0 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            );
-        }
-        if size == 0 {
+        let mut buf: Vec<u64> = Vec::new();
+        let mut ok = false;
+        for _ in 0..4 {
+            let st = unsafe {
+                GetExtendedTcpTable(
+                    if buf.is_empty() {
+                        None
+                    } else {
+                        Some(buf.as_mut_ptr() as *mut _)
+                    },
+                    &mut size,
+                    false,
+                    AF_INET.0 as u32,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
+            };
+            if st == 0 {
+                ok = !buf.is_empty();
+                break;
+            }
+            if st == ERROR_INSUFFICIENT_BUFFER && size > 0 {
+                let words = (size as usize + 1024).div_ceil(std::mem::size_of::<u64>());
+                buf.resize(words, 0);
+                size = (buf.len() * std::mem::size_of::<u64>()) as u32;
+                continue;
+            }
             return 0;
         }
-        let mut buf = vec![0u8; size as usize];
-        let st = unsafe {
-            GetExtendedTcpTable(
-                Some(buf.as_mut_ptr() as *mut _),
-                &mut size,
-                false,
-                AF_INET.0 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            )
-        };
-        if st != 0 {
+        if !ok {
             return 0;
         }
-        let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
+        let byte_len = buf.len() * std::mem::size_of::<u64>();
+        if byte_len < 4 {
+            return 0;
+        }
+        let raw = buf.as_ptr() as *const u8;
+        let num_entries = unsafe { u32::from_ne_bytes(*(raw as *const [u8; 4])) } as usize;
+        let row_off = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let row_sz = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        let max_rows = byte_len.saturating_sub(row_off) / row_sz.max(1);
         let rows = unsafe {
             std::slice::from_raw_parts(
-                table.table.as_ptr() as *const MIB_TCPROW_OWNER_PID,
-                table.dwNumEntries as usize,
+                raw.add(row_off) as *const MIB_TCPROW_OWNER_PID,
+                num_entries.min(max_rows),
             )
         };
 

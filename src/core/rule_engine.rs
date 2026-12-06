@@ -837,6 +837,14 @@ impl RuleEngine {
         let now = current_timestamp_ms();
         let mut active = Vec::new();
         for rule in rules {
+            if let Err(err) = rule.validate() {
+                tracing::warn!(
+                    "[RuleEngine] Skipping invalid rule #{} from disk: {}",
+                    rule.rule_id,
+                    err
+                );
+                continue;
+            }
             if rule.is_expired_at(now) {
                 tracing::info!(
                     "[RuleEngine] Skipping expired temporary rule #{} ({})",

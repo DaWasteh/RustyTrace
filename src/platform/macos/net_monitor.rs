@@ -79,7 +79,7 @@ impl NetMonitorDriver for MacOsNetMonitor {
 
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let Some(first) = line.chars().next() else { continue };
-            let val = &line[1..];
+            let val = &line[first.len_utf8()..];
             match first {
                 'p' => {
                     flush(cur_pid, cur_proto, &mut cur_name, cur_state, &mut results);

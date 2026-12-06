@@ -153,15 +153,26 @@ impl LinuxNftFirewall {
         None
     }
 
+    fn is_safe_cgroup_path(path: &str) -> bool {
+        !path.is_empty()
+            && path.len() <= 512
+            && !path.chars().any(|c| {
+                c.is_control() || matches!(c, '"' | '\\' | ';' | '{' | '}' | '#' | '$' | '`')
+            })
+    }
+
     fn build_expr(
         rule: &AccessRule,
         chain: &str,
         target: Option<IpTarget>,
         cgroup: Option<&(String, usize)>,
-    ) -> String {
+    ) -> Option<String> {
         let mut parts = Vec::new();
         if chain == "output" {
             if let Some((path, level)) = cgroup {
+                if !Self::is_safe_cgroup_path(path) {
+                    return None;
+                }
                 parts.push(format!("socket cgroupv2 level {level} \"{path}\""));
             }
         }
@@ -193,6 +204,10 @@ impl LinuxNftFirewall {
         } else if let Some(pk) = proto_kw {
             parts.push(format!("meta l4proto {pk}"));
         }
+        // Never emit a bare `drop` / `accept` rule without at least one selector condition.
+        if parts.is_empty() {
+            return None;
+        }
         let verdict = match rule.action {
             RuleAction::Block => "drop",
             RuleAction::Allow => "accept",
@@ -201,7 +216,7 @@ impl LinuxNftFirewall {
             "{verdict} comment \"rustytrace_rule_{}\"",
             rule.rule_id
         ));
-        parts.join(" ")
+        Some(parts.join(" "))
     }
 
     fn parse_handle_from_echo(stdout: &str) -> Option<u64> {
@@ -265,6 +280,13 @@ impl FirewallDriver for LinuxNftFirewall {
     ) -> Result<InstalledRuleHandle, String> {
         Self::ensure_table_and_chains()?;
 
+        if rule.has_remote_ip() && rule.parsed_ip_target().is_none() {
+            return Err(format!(
+                "Invalid remote IP/CIDR target '{}'",
+                rule.remote_ip.as_deref().unwrap_or("")
+            ));
+        }
+
         let mut cgroup_match = None;
         let scope = if rule.is_global_app() {
             EnforcementScope::HostWideIp {
@@ -295,10 +317,14 @@ impl FirewallDriver for LinuxNftFirewall {
                     ..Default::default()
                 });
             }
-        } else {
+        } else if rule.has_remote_ip() || !extra_domain_ips.is_empty() || rule.remote_port.is_some() {
             EnforcementScope::HostWideIp {
                 reason: "Kernel cgroup v2 unavailable — enforced host-wide for IP".to_string(),
             }
+        } else {
+            return Err(
+                "Per-app rule without IP/port requires cgroup v2 on Linux".to_string()
+            );
         };
 
         let mut targets: Vec<Option<IpTarget>> = Vec::new();
@@ -326,13 +352,38 @@ impl FirewallDriver for LinuxNftFirewall {
             chains.push("input");
         }
 
-        let mut nft_handles = Vec::new();
+        let mut nft_handles: Vec<(String, u64)> = Vec::new();
         let mut resolved = Vec::new();
         for chain in chains {
+            // `socket cgroupv2` is only valid on output; never emit a host-wide input drop
+            // for an app-only rule with no IP/port filter.
+            if chain == "input"
+                && cgroup_match.is_some()
+                && targets == [None]
+                && rule.remote_port.is_none()
+                && rule.protocol == crate::types::RuleProtocol::Any
+            {
+                continue;
+            }
             for &tgt in &targets {
-                let expr = Self::build_expr(rule, chain, tgt, cgroup_match.as_ref());
+                let Some(expr) = Self::build_expr(rule, chain, tgt, cgroup_match.as_ref()) else {
+                    for (ch, h) in &nft_handles {
+                        let _ = Self::run_nft(&[&format!("delete rule inet {NFT_TABLE} {ch} handle {h}")]);
+                    }
+                    return Err("Refusing to install unsafe/unconditioned nftables rule".to_string());
+                };
                 let full_cmd = format!("add rule inet {NFT_TABLE} {chain} {expr}");
-                let out = Self::run_nft(&["--echo", "--handle", &full_cmd])?;
+                let out = match Self::run_nft(&["--echo", "--handle", &full_cmd]) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        for (ch, h) in &nft_handles {
+                            let _ = Self::run_nft(&[&format!(
+                                "delete rule inet {NFT_TABLE} {ch} handle {h}"
+                            )]);
+                        }
+                        return Err(e);
+                    }
+                };
                 if let Some(h) = Self::parse_handle_from_echo(&out) {
                     nft_handles.push((chain.to_string(), h));
                 }
@@ -341,6 +392,12 @@ impl FirewallDriver for LinuxNftFirewall {
                         .unwrap_or_else(|| "ALL".to_string()),
                 );
             }
+        }
+        if nft_handles.is_empty() {
+            return Err(
+                "nftables cannot enforce inbound-only per-app rules without an IP/port filter"
+                    .to_string(),
+            );
         }
 
         if !rule.temporary {

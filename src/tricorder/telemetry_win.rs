@@ -33,7 +33,9 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
@@ -83,14 +85,17 @@ unsafe fn load_system_dll(dll_name: &str) -> Option<HMODULE> {
     let abs = system32_dll_path(dll_name);
     if abs.is_file() {
         let wide = to_wide_null(&abs.to_string_lossy());
-        if let Ok(h) = LoadLibraryW(PCWSTR(wide.as_ptr())) {
+        if let Ok(h) = LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
             if !h.is_invalid() {
                 return Some(h);
             }
         }
     }
+    // Strictly restrict search to System32 — never search CWD/app dir/PATH while elevated.
     let wide = to_wide_null(dll_name);
-    LoadLibraryW(PCWSTR(wide.as_ptr())).ok().filter(|h| !h.is_invalid())
+    LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        .ok()
+        .filter(|h| !h.is_invalid())
 }
 
 // ── CPU Brand & SMBIOS RAM Type ─────────────────────────────────────────────
@@ -207,7 +212,8 @@ fn count_processor_sockets() -> usize {
     if size == 0 {
         return 1;
     }
-    let mut buf = vec![0u8; size as usize];
+    let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words.max(1)];
     let ok = unsafe {
         GetLogicalProcessorInformationEx(
             RelationProcessorPackage,
@@ -219,19 +225,20 @@ fn count_processor_sockets() -> usize {
     if !ok {
         return 1;
     }
+    let raw_bytes = buf.as_ptr() as *const u8;
+    let total = (size as usize).min(buf.len() * std::mem::size_of::<u64>());
     let mut sockets = 0usize;
     let mut off = 0usize;
-    while off + 8 <= size as usize {
-        let info = unsafe {
-            &*(buf.as_ptr().add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
-        };
-        if info.Size == 0 {
+    while off + 8 <= total {
+        let info = unsafe { &*(raw_bytes.add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) };
+        let rec_size = info.Size as usize;
+        if rec_size < 8 || off.saturating_add(rec_size) > total {
             break;
         }
         if info.Relationship == RelationProcessorPackage {
             sockets += 1;
         }
-        off += info.Size as usize;
+        off += rec_size;
     }
     sockets.max(1)
 }
@@ -246,7 +253,8 @@ fn detect_cpu_topology(cpu_brand: &str) -> CpuTopology {
     }
     let mut cores: Vec<(u8, Vec<usize>)> = Vec::new();
     if size > 0 {
-        let mut buf = vec![0u8; size as usize];
+        let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words.max(1)];
         let ok = unsafe {
             GetLogicalProcessorInformationEx(
                 RelationProcessorCore,
@@ -256,23 +264,30 @@ fn detect_cpu_topology(cpu_brand: &str) -> CpuTopology {
             .is_ok()
         };
         if ok {
+            let raw_bytes = buf.as_ptr() as *const u8;
+            let total = (size as usize).min(buf.len() * std::mem::size_of::<u64>());
+            let min_hdr = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+            let gm_size = std::mem::size_of::<windows::Win32::System::SystemInformation::GROUP_AFFINITY>();
             let mut off = 0usize;
-            while off + 8 <= size as usize {
+            while off + 8 <= total {
                 let info = unsafe {
-                    &*(buf.as_ptr().add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
+                    &*(raw_bytes.add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
                 };
                 let rec_size = info.Size as usize;
-                if rec_size == 0 || off + rec_size > size as usize {
+                if rec_size < 8 || off.saturating_add(rec_size) > total {
                     break;
                 }
-                if info.Relationship == RelationProcessorCore {
+                if info.Relationship == RelationProcessorCore && rec_size >= min_hdr {
                     let proc = unsafe { &info.Anonymous.Processor };
                     let eff = proc.EfficiencyClass;
-                    let group_count = proc.GroupCount as usize;
+                    let masks_base =
+                        (proc.GroupMask.as_ptr() as usize).saturating_sub(raw_bytes as usize + off);
+                    let max_groups = rec_size.saturating_sub(masks_base) / gm_size.max(1);
+                    let group_count = (proc.GroupCount as usize).min(max_groups);
                     let mut logical = Vec::new();
                     let masks_ptr = proc.GroupMask.as_ptr();
                     for gi in 0..group_count {
-                        let gm = unsafe { *masks_ptr.add(gi) };
+                        let gm = unsafe { std::ptr::read_unaligned(masks_ptr.add(gi)) };
                         let grp = gm.Group as usize;
                         let mask = gm.Mask as u64;
                         for bit in 0..64 {
@@ -379,6 +394,56 @@ struct SysProcPerfInfo {
 
 type NtQuerySystemInformationFn =
     unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+type NtQuerySystemInformationExFn =
+    unsafe extern "system" fn(u32, *const c_void, u32, *mut c_void, u32, *mut u32) -> i32;
+
+/// Query `SystemProcessorPerformanceInformation` (class 8) across all active Windows processor
+/// groups for CPUs with >64 logical processors.
+fn query_all_processor_groups_perf(expected_logical: usize) -> Option<Vec<SysProcPerfInfo>> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetActiveProcessorGroupCount() -> u16;
+    }
+    let groups = unsafe { GetActiveProcessorGroupCount() };
+    if groups <= 1 {
+        return None;
+    }
+    let query_ex: NtQuerySystemInformationExFn = unsafe {
+        let ntdll_w = to_wide_null("ntdll.dll");
+        let h = GetModuleHandleW(PCWSTR(ntdll_w.as_ptr())).ok()?;
+        let p = GetProcAddress(h, PCSTR(b"NtQuerySystemInformationEx\0".as_ptr()))?;
+        std::mem::transmute(p)
+    };
+    let item_sz = std::mem::size_of::<SysProcPerfInfo>();
+    let mut all = vec![SysProcPerfInfo::default(); expected_logical.max(groups as usize * 64)];
+    let mut max_filled = 0usize;
+    for grp in 0..groups {
+        let mut g_buf = vec![SysProcPerfInfo::default(); 64];
+        let mut ret_len = 0u32;
+        let status = unsafe {
+            query_ex(
+                8,
+                &grp as *const u16 as *const c_void,
+                std::mem::size_of::<u16>() as u32,
+                g_buf.as_mut_ptr() as *mut c_void,
+                (g_buf.len() * item_sz) as u32,
+                &mut ret_len,
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        let n = (ret_len as usize / item_sz).min(64);
+        let base = (grp as usize) * 64;
+        if base + n > all.len() {
+            all.resize(base + n, SysProcPerfInfo::default());
+        }
+        all[base..base + n].copy_from_slice(&g_buf[..n]);
+        max_filled = max_filled.max(base + n);
+    }
+    all.truncate(max_filled);
+    (!all.is_empty()).then_some(all)
+}
 
 struct WinCpuSampler {
     nt_query: Option<NtQuerySystemInformationFn>,
@@ -414,18 +479,39 @@ impl WinCpuSampler {
         let Some(query) = self.nt_query else {
             return (0.0, per_core);
         };
-        let cap = self.logical_count.max(1);
+        let item_sz = std::mem::size_of::<SysProcPerfInfo>();
+        let mut cap = self.logical_count.max(1);
         let mut curr = vec![SysProcPerfInfo::default(); cap];
         let mut ret_len = 0u32;
-        let byte_len = (cap * std::mem::size_of::<SysProcPerfInfo>()) as u32;
-        let status = unsafe {
-            query(8, curr.as_mut_ptr() as *mut c_void, byte_len, &mut ret_len)
-        };
+        let mut status = -1i32;
+        for _ in 0..3 {
+            let byte_len = (cap * item_sz) as u32;
+            ret_len = 0;
+            status = unsafe { query(8, curr.as_mut_ptr() as *mut c_void, byte_len, &mut ret_len) };
+            // STATUS_INFO_LENGTH_MISMATCH (0xC0000004)
+            if status == 0xC000_0004u32 as i32 && ret_len as usize > cap * item_sz {
+                cap = (ret_len as usize).div_ceil(item_sz).min(1024);
+                curr.resize(cap, SysProcPerfInfo::default());
+                continue;
+            }
+            break;
+        }
         if status < 0 {
             return (0.0, per_core);
         }
-        let count = (ret_len as usize / std::mem::size_of::<SysProcPerfInfo>()).min(cap);
-        curr.truncate(count);
+        let count = (ret_len as usize / item_sz).min(cap);
+        // On multi-group systems (>64 logical CPUs), also query SystemProcessorPerformanceInformationEx
+        // via ntdll!NtQuerySystemInformationEx per processor group when Group 0 alone is smaller.
+        if count < self.logical_count {
+            if let Some(ex_rows) = query_all_processor_groups_perf(self.logical_count) {
+                curr = ex_rows;
+            } else {
+                curr.truncate(count);
+            }
+        } else {
+            curr.truncate(count);
+        }
+        let count = curr.len();
         if self.prev.len() != count {
             self.prev = curr;
             self.prev_pct = vec![0.0; count];
@@ -556,29 +642,43 @@ fn read_pdh_counter_array(counter: PDH_HCOUNTER, lowercase_names: bool) -> Vec<(
     const PDH_MORE_DATA: u32 = 0x8000_07D2;
     let mut buf_size = 0u32;
     let mut item_count = 0u32;
-    let rc = unsafe {
-        PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_size, &mut item_count, None)
-    };
-    if rc != PDH_MORE_DATA || buf_size == 0 {
+    let mut buf: Vec<u64> = Vec::new();
+    let mut ok = false;
+    for _ in 0..4 {
+        let rc = unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W)
+                },
+            )
+        };
+        if rc == 0 {
+            ok = !buf.is_empty() && item_count > 0;
+            break;
+        }
+        if rc == PDH_MORE_DATA && buf_size > 0 {
+            let words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+            buf.resize(words, 0);
+            continue;
+        }
         return Vec::new();
     }
-    let mut buf = vec![0u8; buf_size as usize];
-    let rc = unsafe {
-        PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_size,
-            &mut item_count,
-            Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
-        )
-    };
-    if rc != 0 {
+    if !ok {
         return Vec::new();
     }
+    let item_sz = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    let max_items = (buf.len() * std::mem::size_of::<u64>()) / item_sz.max(1);
+    let safe_count = (item_count as usize).min(max_items);
     let items = unsafe {
         std::slice::from_raw_parts(
             buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
-            item_count as usize,
+            safe_count,
         )
     };
     let mut out = Vec::with_capacity(items.len());
@@ -1339,9 +1439,9 @@ impl Default for NvmlPciInfo {
 
 #[derive(Clone, Debug)]
 struct NvmlReading {
-    usage_percent: f32,
-    vram_used_gb: f32,
-    vram_total_gb: f32,
+    usage_percent: Option<f32>,
+    vram_used_gb: Option<f32>,
+    vram_total_gb: Option<f32>,
     power_watts: Option<f32>,
     codec_percent: f32,
 }
@@ -1514,9 +1614,9 @@ impl NvmlLib {
         }
         const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
         Some(NvmlReading {
-            usage_percent: (util.gpu as f32).clamp(0.0, 100.0),
-            vram_used_gb: (mem.used as f64 / GIB).max(0.0) as f32,
-            vram_total_gb: (mem.total as f64 / GIB).max(0.0) as f32,
+            usage_percent: ok_u.then(|| (util.gpu as f32).clamp(0.0, 100.0)),
+            vram_used_gb: ok_m.then(|| (mem.used as f64 / GIB).max(0.0) as f32),
+            vram_total_gb: ok_m.then(|| (mem.total as f64 / GIB).max(0.0) as f32),
             power_watts,
             codec_percent: codec.clamp(0.0, 100.0),
         })
@@ -1550,7 +1650,8 @@ fn detect_nvml_tcc_gpus() -> Vec<DetectedGpu> {
         let name = nvml.name(h);
         let vram_gb = nvml
             .read(h, false)
-            .map(|r| r.vram_total_gb.ceil() as f64)
+            .and_then(|r| r.vram_total_gb)
+            .map(|v| v.ceil() as f64)
             .unwrap_or(8.0)
             .max(1.0);
         out.push(DetectedGpu {
@@ -2045,21 +2146,25 @@ pub(crate) fn run_monitor_loop(
                     continue;
                 }
                 let eng_idx = extract_eng_index(&inst);
-                let kind = if inst.contains("engtype_3d") || inst.contains("graphics_1") || inst.contains("3d") {
+                let eng_type = inst.split("engtype_").nth(1).unwrap_or("");
+                let kind = if eng_type.starts_with("3d") || eng_type == "graphics_1" {
                     EngKind::D3d
-                } else if inst.contains("compute") || inst.contains("cuda") {
+                } else if eng_type.contains("compute") || eng_type.contains("cuda") {
                     EngKind::Compute
-                } else if inst.contains("copy") {
+                } else if eng_type.contains("copy") {
                     EngKind::Copy
-                } else if inst.contains("codec") || inst.contains("decode") || inst.contains("encode") {
+                } else if eng_type.contains("codec")
+                    || eng_type.contains("decode")
+                    || eng_type.contains("encode")
+                {
                     EngKind::Codec
                 } else {
                     continue;
                 };
+                // Sum across PIDs sharing the same `(luid, eng_idx)` (capped at 100%),
+                // then take the max across distinct engines per category below.
                 let entry = eng_max.entry((luid, eng_idx)).or_insert((0.0, kind));
-                if util > entry.0 {
-                    entry.0 = util;
-                }
+                entry.0 = (entry.0 + util).min(100.0);
             }
 
             let mut copy_order: HashMap<String, Vec<u32>> = HashMap::new();
@@ -2080,8 +2185,8 @@ pub(crate) fn run_monitor_loop(
                     continue;
                 };
                 match kind {
-                    EngKind::D3d => ld.d3d = (ld.d3d + eu).min(100.0),
-                    EngKind::Compute => ld.compute = (ld.compute + eu).min(100.0),
+                    EngKind::D3d => ld.d3d = ld.d3d.max(eu),
+                    EngKind::Compute => ld.compute = ld.compute.max(eu),
                     EngKind::Copy => {
                         if let Some(co) = copy_order.get(&luid) {
                             if co.first() == Some(&ei) {
@@ -2171,13 +2276,14 @@ pub(crate) fn run_monitor_loop(
             if g.dev_key.starts_with("nvml:") {
                 let r = nvml_tcc.get(&g.dev_key);
                 let total_gb = r
-                    .map(|x| x.vram_total_gb)
+                    .and_then(|x| x.vram_total_gb)
                     .filter(|&v| v > 0.0)
                     .unwrap_or(g.vram_total_gb as f32);
                 let used_gb = r
-                    .map(|x| x.vram_used_gb.min(total_gb))
+                    .and_then(|x| x.vram_used_gb)
+                    .map(|v| v.min(total_gb))
                     .unwrap_or(0.0);
-                let util = r.map_or(0.0, |x| x.usage_percent);
+                let util = r.and_then(|x| x.usage_percent).unwrap_or(0.0);
                 gpus.push(GpuSample {
                     name: g.name.clone(),
                     luid: g.dev_key.clone(),
@@ -2230,8 +2336,8 @@ pub(crate) fn run_monitor_loop(
 
             let (total_pct, src_note) = if let Some(u) = adlx_match.as_ref().and_then(|a| a.usage_percent) {
                 (u, "ADLX + WDDM")
-            } else if let Some(nv) = nv_match {
-                (nv.usage_percent, "NVML + WDDM")
+            } else if let Some(u) = nv_match.and_then(|nv| nv.usage_percent) {
+                (u, "NVML + WDDM")
             } else {
                 (engine_total, "WDDM PDH")
             };
@@ -2239,7 +2345,7 @@ pub(crate) fn run_monitor_loop(
             if let Some(dv) = adlx_match
                 .as_ref()
                 .and_then(|a| a.vram_used_gb)
-                .or_else(|| nv_match.map(|n| n.vram_used_gb))
+                .or_else(|| nv_match.and_then(|n| n.vram_used_gb))
             {
                 used_gb = dv.min(total_gb);
             }

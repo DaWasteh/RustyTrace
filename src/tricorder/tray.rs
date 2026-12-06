@@ -177,13 +177,15 @@ mod win_impl {
     use super::TrayAction;
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, OnceLock};
     use std::thread::{self, JoinHandle};
     use windows::core::{BOOL, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
@@ -192,11 +194,12 @@ mod win_impl {
         DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW,
         GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
         IsWindowVisible, IsZoomed, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
-        GWL_EXSTYLE, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_MAXIMIZE,
-        SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WINDOW_EX_STYLE,
-        WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        RegisterWindowMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync, TrackPopupMenu,
+        TranslateMessage, CW_USEDEFAULT, GWL_EXSTYLE, HICON, IDI_APPLICATION, MF_SEPARATOR,
+        MF_STRING, MSG, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_NONOTIFY, TPM_RETURNCMD, WINDOW_EX_STYLE, WM_APP, WM_CANCELMODE, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+        WS_OVERLAPPEDWINDOW,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 101;
@@ -209,8 +212,11 @@ mod win_impl {
 
     static TRAY_TX: OnceLock<std::sync::Mutex<Option<Sender<TrayAction>>>> = OnceLock::new();
     static TRAY_HIDDEN_FLAG: AtomicBool = AtomicBool::new(false);
+    static TRAY_WAS_MAXIMIZED: AtomicBool = AtomicBool::new(false);
     static TRAY_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
     static MAIN_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
+    static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -285,6 +291,51 @@ mod win_impl {
         Some(found)
     }
 
+    /// Lock-free / non-blocking cached main HWND lookup safe to call from the tray thread
+    /// without sending synchronous `WM_GETTEXT` messages to the UI thread.
+    fn cached_main_hwnd_nonblocking() -> Option<HWND> {
+        let cur = MAIN_HWND_GLOBAL.load(Ordering::Relaxed);
+        if cur == 0 {
+            return None;
+        }
+        let h = HWND(cur as *mut c_void);
+        if unsafe { IsWindow(Some(h)).as_bool() } {
+            Some(h)
+        } else {
+            MAIN_HWND_GLOBAL.store(0, Ordering::Relaxed);
+            None
+        }
+    }
+
+    unsafe fn restore_main_async() {
+        if let Some(mh) = cached_main_hwnd_nonblocking() {
+            let cmd = if TRAY_WAS_MAXIMIZED.load(Ordering::Relaxed) {
+                SW_MAXIMIZE
+            } else {
+                SW_RESTORE
+            };
+            let _ = ShowWindowAsync(mh, cmd);
+            let _ = SetForegroundWindow(mh);
+        }
+    }
+
+    unsafe fn build_notify_icon_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_CALLBACK,
+            hIcon: icon,
+            ..Default::default()
+        };
+        let tip = format!("RustyTrace v{}", env!("CARGO_PKG_VERSION"));
+        let tip_w: Vec<u16> = tip.encode_utf16().collect();
+        let copy_len = tip_w.len().min(nid.szTip.len().saturating_sub(1));
+        nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
+        nid
+    }
+
     pub fn sync_titlebar(is_dark: bool) {
         let Some(hwnd) = cached_or_find_main_hwnd() else {
             return;
@@ -293,7 +344,9 @@ mod win_impl {
             crate::app_icon::win32::apply_window_icons(hwnd);
         }
         let dwm_w = to_wide_null("dwmapi.dll");
-        let Ok(dll) = (unsafe { LoadLibraryW(PCWSTR(dwm_w.as_ptr())) }) else {
+        let Ok(dll) = (unsafe {
+            LoadLibraryExW(PCWSTR(dwm_w.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        }) else {
             return;
         };
         if let Some(proc_ptr) =
@@ -330,15 +383,22 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+        if tb_msg != 0 && msg == tb_msg {
+            // Explorer restarted — re-register tray icon so a hidden window is never stranded.
+            let icon_raw = TRAY_ICON_HANDLE.load(Ordering::Relaxed);
+            if icon_raw != 0 {
+                let nid = build_notify_icon_data(hwnd, HICON(icon_raw as *mut c_void));
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            }
+            return LRESULT(0);
+        }
         match msg {
             WM_TRAY_CALLBACK => {
                 let ev = (lparam.0 as u32) & 0xFFFF;
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                    // Restore immediately from Win32 side in case winit pauses redraws while hidden!
-                    if let Some(mh) = cached_or_find_main_hwnd() {
-                        let _ = ShowWindow(mh, SW_RESTORE);
-                        let _ = SetForegroundWindow(mh);
-                    }
+                    // Restore asynchronously so the tray thread never deadlocks with WinTray::stop().
+                    restore_main_async();
                     emit(TrayAction::Restore);
                 } else if ev == WM_RBUTTONUP {
                     let Ok(menu) = CreatePopupMenu() else {
@@ -377,30 +437,25 @@ mod win_impl {
                     match cmd.0 as usize {
                         CMD_TOGGLE => {
                             if hidden {
-                                if let Some(mh) = cached_or_find_main_hwnd() {
-                                    let _ = ShowWindow(mh, SW_RESTORE);
-                                    let _ = SetForegroundWindow(mh);
-                                }
+                                // Emit explicit Restore so a concurrent update() observing the
+                                // already-visible window cannot accidentally re-hide it.
+                                restore_main_async();
+                                emit(TrayAction::Restore);
+                            } else {
+                                emit(TrayAction::ToggleVisibility);
                             }
-                            emit(TrayAction::ToggleVisibility);
                         }
                         CMD_TRICORDER => {
-                            if let Some(mh) = cached_or_find_main_hwnd() {
-                                let _ = ShowWindow(mh, SW_RESTORE);
-                                let _ = SetForegroundWindow(mh);
-                            }
+                            restore_main_async();
                             emit(TrayAction::OpenTricorder);
                         }
                         CMD_OPTIONS => {
-                            if let Some(mh) = cached_or_find_main_hwnd() {
-                                let _ = ShowWindow(mh, SW_RESTORE);
-                                let _ = SetForegroundWindow(mh);
-                            }
+                            restore_main_async();
                             emit(TrayAction::OpenOptions);
                         }
                         CMD_QUIT => {
-                            if let Some(mh) = cached_or_find_main_hwnd() {
-                                let _ = ShowWindow(mh, SW_RESTORE);
+                            if let Some(mh) = cached_main_hwnd_nonblocking() {
+                                let _ = ShowWindowAsync(mh, SW_RESTORE);
                             }
                             emit(TrayAction::Quit);
                         }
@@ -491,6 +546,11 @@ mod win_impl {
                             let _ = ready_tx.send(false);
                             return;
                         };
+                        let tb_name = to_wide_null("TaskbarCreated");
+                        let tb_id = RegisterWindowMessageW(PCWSTR(tb_name.as_ptr()));
+                        if tb_id != 0 {
+                            WM_TASKBAR_CREATED.store(tb_id, Ordering::Relaxed);
+                        }
                         hwnd_arc.store(hwnd.0 as isize, Ordering::SeqCst);
                         TRAY_HWND_GLOBAL.store(hwnd.0 as isize, Ordering::SeqCst);
 
@@ -498,26 +558,16 @@ mod win_impl {
                         let icon = custom_icon
                             .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
                             .unwrap_or_default();
+                        TRAY_ICON_HANDLE.store(icon.0 as isize, Ordering::Relaxed);
 
-                        let mut nid = NOTIFYICONDATAW {
-                            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                            hWnd: hwnd,
-                            uID: TRAY_ICON_ID,
-                            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                            uCallbackMessage: WM_TRAY_CALLBACK,
-                            hIcon: icon,
-                            ..Default::default()
-                        };
-                        let tip = format!("RustyTrace v{}", env!("CARGO_PKG_VERSION"));
-                        let tip_w: Vec<u16> = tip.encode_utf16().collect();
-                        let copy_len = tip_w.len().min(nid.szTip.len().saturating_sub(1));
-                        nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
+                        let nid = build_notify_icon_data(hwnd, icon);
 
                         let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
                         let _ = ready_tx.send(added);
                         if added {
                             let mut msg = MSG::default();
-                            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                            // Strictly check `> 0`: GetMessageW returns -1 on error (`as_bool()` is true!).
+                            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                                 let _ = TranslateMessage(&msg);
                                 DispatchMessageW(&msg);
                             }
@@ -525,6 +575,7 @@ mod win_impl {
                         } else {
                             let _ = DestroyWindow(hwnd);
                         }
+                        TRAY_ICON_HANDLE.store(0, Ordering::Relaxed);
                         if let Some(ci) = custom_icon {
                             let _ = DestroyIcon(ci);
                         }
@@ -540,7 +591,26 @@ mod win_impl {
                             self.thread = Some(h);
                             true
                         } else {
-                            let _ = h.join();
+                            // Signal quit before joining in case NIM_ADD succeeded right after timeout.
+                            let raw = self.hwnd.load(Ordering::SeqCst);
+                            if raw != 0 {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(raw as *mut c_void)),
+                                        WM_TRAY_QUIT,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                            // Only wait briefly so slow Explorer startup never hangs the UI thread.
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                            while !h.is_finished() && std::time::Instant::now() < deadline {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            if h.is_finished() {
+                                let _ = h.join();
+                            }
                             false
                         }
                     }
@@ -557,6 +627,7 @@ mod win_impl {
                 return false;
             };
             unsafe {
+                TRAY_WAS_MAXIMIZED.store(IsZoomed(mh).as_bool(), Ordering::Relaxed);
                 let _ = ShowWindow(mh, SW_HIDE);
                 !IsWindowVisible(mh).as_bool()
             }
@@ -598,16 +669,20 @@ mod win_impl {
             let h = self.hwnd.load(Ordering::SeqCst);
             if h != 0 {
                 unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(h as *mut c_void)),
-                        WM_TRAY_QUIT,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    let target = HWND(h as *mut c_void);
+                    // Cancel any open context menu so TrackPopupMenu exits cleanly before WM_TRAY_QUIT.
+                    let _ = PostMessageW(Some(target), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(target), WM_TRAY_QUIT, WPARAM(0), LPARAM(0));
                 }
             }
             if let Some(t) = self.thread.take() {
-                let _ = t.join();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+                while !t.is_finished() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                if t.is_finished() {
+                    let _ = t.join();
+                }
             }
         }
     }

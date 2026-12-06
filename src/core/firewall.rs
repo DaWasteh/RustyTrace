@@ -514,6 +514,11 @@ impl FirewallManager {
     }
 
     fn apply_single(&mut self, rule: &AccessRule) -> RuleEnforcementState {
+        if let Err(err) = rule.validate() {
+            let st = RuleEnforcementState::Error(format!("Invalid rule: {err}"));
+            self.states.insert(rule.rule_id, st.clone());
+            return st;
+        }
         if !rule.enabled {
             self.states.insert(rule.rule_id, RuleEnforcementState::Disabled);
             return RuleEnforcementState::Disabled;

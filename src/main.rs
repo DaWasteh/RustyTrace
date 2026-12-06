@@ -732,6 +732,40 @@ fn open_trace_file(path: &PathBuf) -> error::Result<()> {
     run_gui(Some(trace), None, None, None, None)
 }
 
+/// Verify a saved window rect intersects at least one active display so disconnecting a
+/// secondary monitor never restores the window off-screen.
+fn window_rect_on_active_monitor(x: f32, y: f32, w: f32, h: f32) -> bool {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return false;
+    }
+    if x < -16_000.0 || y < -16_000.0 || x > 16_000.0 || y > 16_000.0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+        // Check a conservative strip around the title bar / top of the window so the user
+        // can always reach and drag it even after monitor rearrangement or DPI changes.
+        let left = x.round() as i32;
+        let top = y.round() as i32;
+        let right = left.saturating_add((w.max(120.0)).round() as i32);
+        let bottom = top.saturating_add((h.clamp(48.0, 180.0)).round() as i32);
+        let rect = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let hmon = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+        !hmon.is_invalid()
+    }
+    #[cfg(not(windows))]
+    {
+        x > -4000.0 && y > -4000.0 && x < 8000.0 && y < 4500.0
+    }
+}
+
 fn run_gui(
     trace_file: Option<trace_file::TraceFile>,
     initial_view: Option<ui::app::NavView>,
@@ -758,9 +792,19 @@ fn run_gui(
 
     if capture_tour.is_none() {
         if let Some(ref w) = tc_cfg.window {
-            vp = vp.with_inner_size([w.width.clamp(640.0, 7680.0), w.height.clamp(360.0, 4320.0)]);
+            let win_w = if w.width.is_finite() {
+                w.width.clamp(640.0, 7680.0)
+            } else {
+                1440.0
+            };
+            let win_h = if w.height.is_finite() {
+                w.height.clamp(360.0, 4320.0)
+            } else {
+                900.0
+            };
+            vp = vp.with_inner_size([win_w, win_h]);
             if let (Some(x), Some(y)) = (w.x, w.y) {
-                if x.is_finite() && y.is_finite() && x > -4000.0 && y > -4000.0 {
+                if window_rect_on_active_monitor(x, y, win_w, win_h) {
                     vp = vp.with_position([x, y]);
                 }
             }

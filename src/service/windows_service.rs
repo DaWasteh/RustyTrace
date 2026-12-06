@@ -38,7 +38,7 @@ pub fn install_service() -> crate::error::Result<()> {
     let exe_path_str = exe_path.to_string_lossy();
 
     // Use sc.exe to install the service without flashing a console window
-    let mut cmd = std::process::Command::new("sc.exe");
+    let mut cmd = std::process::Command::new(crate::platform::windows_system32_exe("sc.exe"));
     cmd.args([
         "create",
         "NetTracer",
@@ -81,7 +81,7 @@ pub fn install_service() -> crate::error::Result<()> {
 pub fn uninstall_service() -> crate::error::Result<()> {
     tracing::info!("Uninstalling Windows Service");
 
-    let mut cmd = std::process::Command::new("sc.exe");
+    let mut cmd = std::process::Command::new(crate::platform::windows_system32_exe("sc.exe"));
     cmd.args(["delete", "NetTracer"]);
     #[cfg(windows)]
     {

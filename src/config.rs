@@ -171,7 +171,8 @@ impl AppConfig {
 
         if path.exists() {
             let content = fs::read_to_string(&path)?;
-            let config: AppConfig = toml::from_str(&content)?;
+            let mut config: AppConfig = toml::from_str(&content)?;
+            config.sanitize();
             tracing::info!("Configuration loaded from {:?}", path);
             Ok(config)
         } else {
@@ -181,11 +182,30 @@ impl AppConfig {
         }
     }
 
+    /// Guard numeric config fields against `NaN` / `Infinity` or extreme out-of-range values
+    /// (in Rust, `f32::NAN.clamp(a, b)` returns `NaN`!).
+    pub fn sanitize(&mut self) {
+        self.ui_scale = if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(0.7, 2.2)
+        } else {
+            1.0
+        };
+        self.cpu_spike_threshold = if self.cpu_spike_threshold.is_finite() {
+            self.cpu_spike_threshold.clamp(10.0, 100.0)
+        } else {
+            80.0
+        };
+        self.refresh_interval_ms = self.refresh_interval_ms.clamp(100, 10_000);
+        self.target_fps = self.target_fps.clamp(5, 240);
+        self.flight_recorder_seconds = self.flight_recorder_seconds.clamp(60, 86_400);
+        self.max_flows_displayed = self.max_flows_displayed.clamp(50, 50_000);
+    }
+
     /// Save configuration to file
     pub fn save(&self) -> std::io::Result<()> {
         let path = Self::config_path();
 
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
 

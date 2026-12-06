@@ -457,6 +457,7 @@ pub struct TelemetryHub {
     snapshot: Arc<RwLock<Arc<TelemetrySnapshot>>>,
     tx: Sender<HubCommand>,
     stop: Arc<AtomicBool>,
+    next_rule_id_seq: std::sync::atomic::AtomicU32,
     pub disk_analyzer: DiskAnalyzerHandle,
     pub benchmarks: benchmark::BenchmarkRunner,
 }
@@ -479,10 +480,12 @@ impl TelemetryHub {
                 run_hub_loop(cfg_clone, snap_bg, rx, stop_bg);
             });
 
+        let initial_next_id = crate::core::rule_engine::get_rule_set().next_id().max(1);
         Self {
             snapshot,
             tx,
             stop,
+            next_rule_id_seq: std::sync::atomic::AtomicU32::new(initial_next_id),
             disk_analyzer: disk_analyzer::DiskAnalyzer::new(),
             benchmarks: benchmark::BenchmarkRunner::new(),
         }
@@ -499,8 +502,22 @@ impl TelemetryHub {
         let _ = self.tx.send(cmd);
     }
 
+    /// Monotonically allocate a unique rule ID so rapid back-to-back UI quick-blocks
+    /// within the same telemetry tick never collide and overwrite each other.
     pub fn next_rule_id(&self) -> u32 {
-        crate::core::rule_engine::get_rule_set().next_id()
+        let min_from_store = crate::core::rule_engine::get_rule_set().next_id().max(1);
+        loop {
+            let cur = self.next_rule_id_seq.load(Ordering::SeqCst);
+            let alloc = cur.max(min_from_store);
+            let next = alloc.saturating_add(1);
+            if self
+                .next_rule_id_seq
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return alloc;
+            }
+        }
     }
 }
 
@@ -2046,9 +2063,14 @@ fn handle_command(
             cfg.refresh_interval_ms = refresh_ms;
             cfg.reverse_dns_enabled = reverse_dns;
             cfg.flight_recorder_seconds = flight_seconds;
-            cfg.cpu_spike_threshold = cpu_spike_threshold;
+            let safe_thresh = if cpu_spike_threshold.is_finite() {
+                cpu_spike_threshold.clamp(20.0, 99.0)
+            } else {
+                80.0
+            };
+            cfg.cpu_spike_threshold = safe_thresh;
             flight_recorder.set_capacity(flight_seconds);
-            flight_recorder.cpu_spike_threshold = cpu_spike_threshold;
+            flight_recorder.cpu_spike_threshold = safe_thresh;
             None
         }
         HubCommand::ProcessTerminate { pid, force } => match platform::terminate_process(pid, force) {

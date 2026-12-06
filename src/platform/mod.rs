@@ -996,26 +996,41 @@ pub fn open_file_location(path: &str) -> Result<(), String> {
     }
 }
 
-/// Native file picker for selecting an executable path (returns `None` on cancel).
-pub fn pick_executable_file() -> Option<String> {
+/// Resolve an executable inside `%SystemRoot%\System32` on Windows so elevated launches
+/// never fall back to CWD or writable `PATH` entries.
+#[cfg(windows)]
+pub fn windows_system32_exe(exe_name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .unwrap_or_else(|| "C:\\Windows".into());
+    let cand = std::path::PathBuf::from(root).join("System32").join(exe_name);
+    if cand.is_file() {
+        cand
+    } else {
+        std::path::PathBuf::from(exe_name)
+    }
+}
+
+/// Native file picker for opening an arbitrary file with a custom Windows filter string
+/// (pairs separated by `\0`, terminated by `\0\0`). Always sets `OFN_NOCHANGEDIR`.
+pub fn pick_open_file(title_str: &str, win_filter_nul: &str) -> Option<String> {
     #[cfg(windows)]
     {
         use ::windows::core::{PCWSTR, PWSTR};
         use ::windows::Win32::UI::Controls::Dialogs::{
-            GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+            OPENFILENAMEW,
         };
         let mut buf = [0u16; 1024];
-        let filter: Vec<u16> = "Executables (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-        let title: Vec<u16> = "Select executable\0".encode_utf16().collect();
+        let filter: Vec<u16> = win_filter_nul.encode_utf16().collect();
+        let title: Vec<u16> = format!("{title_str}\0").encode_utf16().collect();
         let mut ofn = OPENFILENAMEW::default();
         ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         ofn.lpstrFilter = PCWSTR(filter.as_ptr());
         ofn.lpstrFile = PWSTR(buf.as_mut_ptr());
         ofn.nMaxFile = buf.len() as u32;
         ofn.lpstrTitle = PCWSTR(title.as_ptr());
-        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if unsafe { GetOpenFileNameW(&mut ofn).as_bool() } {
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
@@ -1025,8 +1040,9 @@ pub fn pick_executable_file() -> Option<String> {
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = win_filter_nul;
         let out = std::process::Command::new("zenity")
-            .args(["--file-selection", "--title=Select executable"])
+            .args(["--file-selection", &format!("--title={title_str}")])
             .output()
             .ok()?;
         if out.status.success() {
@@ -1038,8 +1054,11 @@ pub fn pick_executable_file() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = win_filter_nul;
+        let safe_title = title_str.replace('"', "");
+        let script = format!("POSIX path of (choose file with prompt \"{safe_title}\")");
         let out = std::process::Command::new("osascript")
-            .args(["-e", "POSIX path of (choose file with prompt \"Select executable\")"])
+            .args(["-e", &script])
             .output()
             .ok()?;
         if out.status.success() {
@@ -1051,8 +1070,17 @@ pub fn pick_executable_file() -> Option<String> {
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
+        let _ = (title_str, win_filter_nul);
         None
     }
+}
+
+/// Native file picker for selecting an executable path (returns `None` on cancel).
+pub fn pick_executable_file() -> Option<String> {
+    pick_open_file(
+        "Select executable",
+        "Executables (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0",
+    )
 }
 
 /// Heuristic port-based encryption inference when payload is unavailable.

@@ -72,7 +72,8 @@ pub fn detect_core_topology_with_physical(
     if needed == 0 {
         return (result, 0, 0);
     }
-    let mut buf = vec![0u8; needed as usize];
+    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words.max(1)];
     let ok = unsafe {
         GetSystemCpuSetInformation(
             Some(buf.as_mut_ptr() as *mut SYSTEM_CPU_SET_INFORMATION),
@@ -90,14 +91,18 @@ pub fn detect_core_topology_with_physical(
     // Tuple: (group, logical_idx_in_group, core_idx_in_group, efficiency_class)
     let mut entries: Vec<(u16, usize, u8, u8)> = Vec::new();
     let mut group_max_idx: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
+    let raw = buf.as_ptr() as *const u8;
+    let total = (needed as usize).min(buf.len() * std::mem::size_of::<u64>());
+    let min_sz = std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();
     let mut offset = 0usize;
-    while offset + 8 <= needed as usize {
-        let info = unsafe { &*(buf.as_ptr().add(offset) as *const SYSTEM_CPU_SET_INFORMATION) };
-        if info.Size == 0 {
+    while offset + 8 <= total {
+        let info = unsafe { &*(raw.add(offset) as *const SYSTEM_CPU_SET_INFORMATION) };
+        let rec_size = info.Size as usize;
+        if rec_size < 8 || offset.saturating_add(rec_size) > total {
             break;
         }
         // CpuSetInformation == 0
-        if info.Type.0 == 0 {
+        if info.Type.0 == 0 && rec_size >= min_sz {
             let cs = unsafe { &info.Anonymous.CpuSet };
             let grp = cs.Group;
             let lidx = cs.LogicalProcessorIndex as usize;
@@ -105,7 +110,7 @@ pub fn detect_core_topology_with_physical(
             *e = (*e).max(lidx + 1);
             entries.push((grp, lidx, cs.CoreIndex, cs.EfficiencyClass));
         }
-        offset += info.Size as usize;
+        offset += rec_size;
     }
 
     if entries.is_empty() {
@@ -176,31 +181,46 @@ fn extract_luid_key(inst: &str) -> Option<String> {
 }
 
 fn read_pdh_double_array(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
     let mut buf_size = 0u32;
     let mut item_count = 0u32;
-    let rc = unsafe {
-        PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_size, &mut item_count, None)
-    };
-    if rc != 0x8000_07D2 || buf_size == 0 {
+    let mut buf: Vec<u64> = Vec::new();
+    let mut ok = false;
+    for _ in 0..4 {
+        let rc = unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W)
+                },
+            )
+        };
+        if rc == 0 {
+            ok = !buf.is_empty() && item_count > 0;
+            break;
+        }
+        if rc == PDH_MORE_DATA && buf_size > 0 {
+            let words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+            buf.resize(words, 0);
+            continue;
+        }
         return Vec::new();
     }
-    let mut buf = vec![0u8; buf_size as usize];
-    let rc = unsafe {
-        PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_size,
-            &mut item_count,
-            Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
-        )
-    };
-    if rc != 0 {
+    if !ok {
         return Vec::new();
     }
+    let item_sz = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    let max_items = (buf.len() * std::mem::size_of::<u64>()) / item_sz.max(1);
+    let safe_count = (item_count as usize).min(max_items);
     let items = unsafe {
         std::slice::from_raw_parts(
             buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W,
-            item_count as usize,
+            safe_count,
         )
     };
     let mut res = Vec::with_capacity(items.len());
@@ -628,26 +648,46 @@ pub fn list_services() -> Vec<ServiceEntry> {
     };
 
     if needed > 0 {
-        let mut buf = vec![0u8; needed as usize];
         let mut resume2 = 0u32;
-        let res = unsafe {
-            EnumServicesStatusExW(
-                scm,
-                SC_ENUM_PROCESS_INFO,
-                SERVICE_WIN32,
-                SERVICE_STATE_ALL,
-                Some(&mut buf),
-                &mut needed,
-                &mut count,
-                Some(&mut resume2),
-                None,
-            )
-        };
-        if res.is_ok() || res.err().map(|e| e.code() == ERROR_MORE_DATA.to_hresult()).unwrap_or(false) {
+        let mut next_size = (needed as usize).max(4096);
+        for _ in 0..32 {
+            let words = next_size.div_ceil(std::mem::size_of::<u64>());
+            let mut aligned_buf = vec![0u64; words];
+            let byte_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    aligned_buf.as_mut_ptr() as *mut u8,
+                    aligned_buf.len() * std::mem::size_of::<u64>(),
+                )
+            };
+            needed = 0;
+            count = 0;
+            let res = unsafe {
+                EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_STATE_ALL,
+                    Some(byte_slice),
+                    &mut needed,
+                    &mut count,
+                    Some(&mut resume2),
+                    None,
+                )
+            };
+            let more = res
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.code() == ERROR_MORE_DATA.to_hresult());
+            if res.is_err() && !more {
+                break;
+            }
+            let item_sz = std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let max_items = (aligned_buf.len() * std::mem::size_of::<u64>()) / item_sz.max(1);
+            let safe_count = (count as usize).min(max_items);
             let entries = unsafe {
                 std::slice::from_raw_parts(
-                    buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
-                    count as usize,
+                    aligned_buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                    safe_count,
                 )
             };
             for e in entries {
@@ -687,6 +727,10 @@ pub fn list_services() -> Vec<ServiceEntry> {
                     description,
                 });
             }
+            if !more || resume2 == 0 {
+                break;
+            }
+            next_size = (needed as usize).max(4096).min(16 * 1024 * 1024);
         }
     }
 
@@ -1475,7 +1519,8 @@ foreach ($d in $disks) {
 }
 $out | ConvertTo-Json -Compress
 "#;
-    let output = match std::process::Command::new("powershell.exe")
+    let ps_exe = crate::platform::windows_system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    let output = match std::process::Command::new(ps_exe)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()

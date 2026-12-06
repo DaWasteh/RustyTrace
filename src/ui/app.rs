@@ -222,7 +222,13 @@ impl RustyTraceApp {
         }
         let palette = ThemePalette::from_kind(config.theme);
         apply_palette(&cc.egui_ctx, &palette);
-        cc.egui_ctx.set_zoom_factor(config.ui_scale.clamp(0.7, 2.2));
+        let safe_scale = if config.ui_scale.is_finite() {
+            config.ui_scale.clamp(0.7, 2.2)
+        } else {
+            1.0
+        };
+        config.ui_scale = safe_scale;
+        cc.egui_ctx.set_zoom_factor(safe_scale);
 
         let hub = TelemetryHub::start(&config);
         let initial_view = initial_view_override.unwrap_or(if trace_file.is_some() {
@@ -386,6 +392,7 @@ impl RustyTraceApp {
                     zoom_delta = -0.1;
                 } else if i.key_pressed(egui::Key::Num0) {
                     self.config.ui_scale = 1.0;
+                    let _ = self.config.save();
                 }
             }
             if i.key_pressed(egui::Key::F12) {
@@ -399,7 +406,12 @@ impl RustyTraceApp {
             self.rule_modal.open_new(self.config.kill_existing_on_block);
         }
         if zoom_delta.abs() > 0.0 {
-            self.config.ui_scale = (self.config.ui_scale + zoom_delta).clamp(0.7, 2.2);
+            let base = if self.config.ui_scale.is_finite() {
+                self.config.ui_scale
+            } else {
+                1.0
+            };
+            self.config.ui_scale = (base + zoom_delta).clamp(0.7, 2.2);
             let _ = self.config.save();
         }
         if self.active_view == NavView::Tricorder
@@ -486,23 +498,28 @@ impl RustyTraceApp {
         if !self.tray.is_window_hidden() && !self.tray.is_main_window_minimized() && !self.mini_mode
         {
             let maximized = self.tray.is_main_window_maximized();
+            let zoom = ctx.zoom_factor();
+            let z = if zoom.is_finite() && zoom > 0.1 { zoom } else { 1.0 };
             ctx.input(|i| {
                 let vp = i.viewport();
                 if let Some(inner) = vp.inner_rect {
+                    // egui-winit divides logical viewport rects by `zoom_factor`; multiply back so
+                    // restoring at `zoom_factor = 1.0` on startup never shrinks or drifts the window.
+                    let w = (inner.width() * z).clamp(640.0, 7680.0);
+                    let h = (inner.height() * z).clamp(360.0, 4320.0);
                     if !maximized {
                         let outer = vp.outer_rect;
                         self.last_window_rect = Some((
-                            outer.map(|r| r.min.x),
-                            outer.map(|r| r.min.y),
-                            inner.width(),
-                            inner.height(),
+                            outer.map(|r| r.min.x * z),
+                            outer.map(|r| r.min.y * z),
+                            w,
+                            h,
                             false,
                         ));
-                    } else if let Some((x, y, w, h, _)) = self.last_window_rect {
-                        self.last_window_rect = Some((x, y, w, h, true));
+                    } else if let Some((x, y, pw, ph, _)) = self.last_window_rect {
+                        self.last_window_rect = Some((x, y, pw, ph, true));
                     } else {
-                        self.last_window_rect =
-                            Some((None, None, inner.width(), inner.height(), true));
+                        self.last_window_rect = Some((None, None, w, h, true));
                     }
                 }
             });
@@ -1321,6 +1338,9 @@ impl eframe::App for RustyTraceApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.last_applied_theme != Some(self.config.theme) {
             self.set_theme(ctx, self.config.theme);
+        }
+        if !self.config.ui_scale.is_finite() {
+            self.config.ui_scale = 1.0;
         }
         ctx.set_zoom_factor(self.config.ui_scale.clamp(0.7, 2.2));
         self.frame_counter += 1;

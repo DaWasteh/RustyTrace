@@ -66,15 +66,17 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Build an `EVENT_TRACE_PROPERTIES` byte buffer including room for session name.
-fn alloc_trace_properties(session_name: &str) -> Vec<u8> {
+/// Build an 8-byte-aligned `EVENT_TRACE_PROPERTIES` buffer including room for session name.
+fn alloc_trace_properties(session_name: &str) -> Vec<u64> {
     let header_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let name_wide = to_wide_null(session_name);
     let name_bytes = name_wide.len() * 2;
     let total = header_size + name_bytes + 64;
-    let mut buf = vec![0u8; total];
+    let words = total.div_ceil(std::mem::size_of::<u64>());
+    let total_bytes = words * std::mem::size_of::<u64>();
+    let mut buf = vec![0u64; words];
     let props = unsafe { &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES) };
-    props.Wnode.BufferSize = total as u32;
+    props.Wnode.BufferSize = total_bytes as u32;
     props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.Wnode.ClientContext = 1; // QPC
     props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
@@ -86,11 +88,89 @@ fn alloc_trace_properties(session_name: &str) -> Vec<u8> {
     unsafe {
         std::ptr::copy_nonoverlapping(
             name_wide.as_ptr() as *const u8,
-            buf.as_mut_ptr().add(header_size),
+            (buf.as_mut_ptr() as *mut u8).add(header_size),
             name_bytes,
         );
     }
     buf
+}
+
+fn fetch_tcp_table(af: u32) -> Option<Vec<u64>> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut size = 0u32;
+    let mut buf: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        let st = unsafe {
+            GetExtendedTcpTable(
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(buf.as_mut_ptr() as *mut _)
+                },
+                &mut size,
+                false,
+                af,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if st == 0 {
+            return (!buf.is_empty()).then_some(buf);
+        }
+        if st == ERROR_INSUFFICIENT_BUFFER && size > 0 {
+            let words = (size as usize + 1024).div_ceil(std::mem::size_of::<u64>());
+            buf.resize(words, 0);
+            size = (buf.len() * std::mem::size_of::<u64>()) as u32;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn fetch_udp_table(af: u32) -> Option<Vec<u64>> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut size = 0u32;
+    let mut buf: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        let st = unsafe {
+            GetExtendedUdpTable(
+                if buf.is_empty() {
+                    None
+                } else {
+                    Some(buf.as_mut_ptr() as *mut _)
+                },
+                &mut size,
+                false,
+                af,
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if st == 0 {
+            return (!buf.is_empty()).then_some(buf);
+        }
+        if st == ERROR_INSUFFICIENT_BUFFER && size > 0 {
+            let words = (size as usize + 512).div_ceil(std::mem::size_of::<u64>());
+            buf.resize(words, 0);
+            size = (buf.len() * std::mem::size_of::<u64>()) as u32;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+unsafe fn table_rows<Row>(buf: &[u64], row_offset: usize) -> &[Row] {
+    let byte_len = buf.len() * std::mem::size_of::<u64>();
+    if byte_len < 4 || row_offset > byte_len {
+        return &[];
+    }
+    let raw = buf.as_ptr() as *const u8;
+    let count = u32::from_ne_bytes(*(raw as *const [u8; 4])) as usize;
+    let row_sz = std::mem::size_of::<Row>();
+    let max_rows = byte_len.saturating_sub(row_offset) / row_sz.max(1);
+    std::slice::from_raw_parts(raw.add(row_offset) as *const Row, count.min(max_rows))
 }
 
 fn stop_etw_session_by_name() {
@@ -551,37 +631,10 @@ impl NetMonitorDriver for WindowsNetMonitor {
         let mut live_v6_keys = HashSet::new();
 
         // 1. TCP IPv4
-        let mut size = 0u32;
-        unsafe {
-            let _ = GetExtendedTcpTable(
-                None,
-                &mut size,
-                false,
-                AF_INET.0 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            );
-        }
-        if size > 0 {
-            let mut buf = vec![0u8; size as usize];
-            if unsafe {
-                GetExtendedTcpTable(
-                    Some(buf.as_mut_ptr() as *mut _),
-                    &mut size,
-                    false,
-                    AF_INET.0 as u32,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                )
-            } == 0
-            {
-                let table = unsafe { &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
-                let rows = unsafe {
-                    std::slice::from_raw_parts(
-                        table.table.as_ptr() as *const MIB_TCPROW_OWNER_PID,
-                        table.dwNumEntries as usize,
-                    )
-                };
+        if let Some(buf) = fetch_tcp_table(AF_INET.0 as u32) {
+            let rows: &[MIB_TCPROW_OWNER_PID] =
+                unsafe { table_rows(&buf, std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table)) };
+            if true {
                 for row in rows {
                     let l_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
                     let r_ip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
@@ -633,37 +686,10 @@ impl NetMonitorDriver for WindowsNetMonitor {
         }
 
         // 2. TCP IPv6
-        size = 0;
-        unsafe {
-            let _ = GetExtendedTcpTable(
-                None,
-                &mut size,
-                false,
-                AF_INET6.0 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            );
-        }
-        if size > 0 {
-            let mut buf = vec![0u8; size as usize];
-            if unsafe {
-                GetExtendedTcpTable(
-                    Some(buf.as_mut_ptr() as *mut _),
-                    &mut size,
-                    false,
-                    AF_INET6.0 as u32,
-                    TCP_TABLE_OWNER_PID_ALL,
-                    0,
-                )
-            } == 0
-            {
-                let table = unsafe { &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID) };
-                let rows = unsafe {
-                    std::slice::from_raw_parts(
-                        table.table.as_ptr() as *const MIB_TCP6ROW_OWNER_PID,
-                        table.dwNumEntries as usize,
-                    )
-                };
+        if let Some(buf) = fetch_tcp_table(AF_INET6.0 as u32) {
+            let rows: &[MIB_TCP6ROW_OWNER_PID] =
+                unsafe { table_rows(&buf, std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table)) };
+            if true {
                 for row in rows {
                     let l_ip = Ipv6Addr::from(row.ucLocalAddr);
                     let r_ip = Ipv6Addr::from(row.ucRemoteAddr);
@@ -719,37 +745,10 @@ impl NetMonitorDriver for WindowsNetMonitor {
         self.estats_v6_enabled.retain(|k| live_v6_keys.contains(k));
 
         // 3. UDP IPv4 bound endpoints (listening/local sockets)
-        size = 0;
-        unsafe {
-            let _ = GetExtendedUdpTable(
-                None,
-                &mut size,
-                false,
-                AF_INET.0 as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            );
-        }
-        if size > 0 {
-            let mut buf = vec![0u8; size as usize];
-            if unsafe {
-                GetExtendedUdpTable(
-                    Some(buf.as_mut_ptr() as *mut _),
-                    &mut size,
-                    false,
-                    AF_INET.0 as u32,
-                    UDP_TABLE_OWNER_PID,
-                    0,
-                )
-            } == 0
-            {
-                let table = unsafe { &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID) };
-                let rows = unsafe {
-                    std::slice::from_raw_parts(
-                        table.table.as_ptr() as *const MIB_UDPROW_OWNER_PID,
-                        table.dwNumEntries as usize,
-                    )
-                };
+        if let Some(buf) = fetch_udp_table(AF_INET.0 as u32) {
+            let rows: &[MIB_UDPROW_OWNER_PID] =
+                unsafe { table_rows(&buf, std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table)) };
+            if true {
                 for row in rows {
                     let l_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
                     let l_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
@@ -776,37 +775,10 @@ impl NetMonitorDriver for WindowsNetMonitor {
         }
 
         // 4. UDP IPv6 bound endpoints
-        size = 0;
-        unsafe {
-            let _ = GetExtendedUdpTable(
-                None,
-                &mut size,
-                false,
-                AF_INET6.0 as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            );
-        }
-        if size > 0 {
-            let mut buf = vec![0u8; size as usize];
-            if unsafe {
-                GetExtendedUdpTable(
-                    Some(buf.as_mut_ptr() as *mut _),
-                    &mut size,
-                    false,
-                    AF_INET6.0 as u32,
-                    UDP_TABLE_OWNER_PID,
-                    0,
-                )
-            } == 0
-            {
-                let table = unsafe { &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID) };
-                let rows = unsafe {
-                    std::slice::from_raw_parts(
-                        table.table.as_ptr() as *const MIB_UDP6ROW_OWNER_PID,
-                        table.dwNumEntries as usize,
-                    )
-                };
+        if let Some(buf) = fetch_udp_table(AF_INET6.0 as u32) {
+            let rows: &[MIB_UDP6ROW_OWNER_PID] =
+                unsafe { table_rows(&buf, std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table)) };
+            if true {
                 for row in rows {
                     let l_ip = Ipv6Addr::from(row.ucLocalAddr);
                     let l_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);

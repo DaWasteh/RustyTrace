@@ -96,7 +96,11 @@ impl FlightRecorder {
             frames: VecDeque::with_capacity(cap.min(1024)),
             next_seq: 1,
             recording: true,
-            cpu_spike_threshold: cpu_spike_threshold.clamp(20.0, 99.0),
+            cpu_spike_threshold: if cpu_spike_threshold.is_finite() {
+                cpu_spike_threshold.clamp(20.0, 99.0)
+            } else {
+                80.0
+            },
             rolling_net_bps: 0.0,
             prev_conn_count: 0,
         }
@@ -142,7 +146,17 @@ impl FlightRecorder {
         if frame.ram_pct >= 90.0 {
             spikes.push(SpikeKind::MemoryHigh);
         }
-        let total_net = frame.net_rx_bps + frame.net_tx_bps;
+        let rx = if frame.net_rx_bps.is_finite() && frame.net_rx_bps >= 0.0 {
+            frame.net_rx_bps
+        } else {
+            0.0
+        };
+        let tx = if frame.net_tx_bps.is_finite() && frame.net_tx_bps >= 0.0 {
+            frame.net_tx_bps
+        } else {
+            0.0
+        };
+        let total_net = rx + tx;
         if self.frames.len() >= 5
             && total_net > 512.0 * 1024.0
             && total_net > self.rolling_net_bps * 3.5
@@ -154,7 +168,7 @@ impl FlightRecorder {
         }
         frame.spikes = spikes;
 
-        self.rolling_net_bps = if self.rolling_net_bps == 0.0 {
+        self.rolling_net_bps = if !self.rolling_net_bps.is_finite() || self.rolling_net_bps == 0.0 {
             total_net
         } else {
             self.rolling_net_bps * 0.85 + total_net * 0.15

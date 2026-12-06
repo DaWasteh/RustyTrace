@@ -405,8 +405,9 @@ impl FlowTableWidget {
                 let values: [String; 9] = [
                     format!("{}", flow.flow_id),
                     format!("{}", flow.process_pid),
-                    if flow.process_name.len() > 16 {
-                        format!("{}…", &flow.process_name[..14])
+                    if flow.process_name.chars().count() > 16 {
+                        let truncated: String = flow.process_name.chars().take(14).collect();
+                        format!("{truncated}…")
                     } else {
                         flow.process_name.clone()
                     },

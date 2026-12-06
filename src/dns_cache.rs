@@ -176,15 +176,18 @@ pub fn ensure_reverse_dns_worker() {
                 };
                 match next_ip {
                     Some(ip_str) => {
-                        let resolved = perform_ptr_lookup(&ip_str);
-                        {
-                            let mut cache = REVERSE_DNS_CACHE.write().unwrap();
+                        if let Some(resolved) = perform_ptr_lookup_cacheable(&ip_str) {
+                            let mut cache = REVERSE_DNS_CACHE
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner());
                             if cache.len() > 8192 {
                                 cache.clear();
                             }
                             cache.insert(ip_str.clone(), resolved);
                         }
-                        let mut q = REVERSE_DNS_QUEUE.lock().unwrap();
+                        let mut q = REVERSE_DNS_QUEUE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         q.1.remove(&ip_str);
                     }
                     None => std::thread::sleep(Duration::from_millis(200)),
@@ -220,13 +223,31 @@ fn is_special_non_routable_for_rdns(ip: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn perform_ptr_lookup(ip_str: &str) -> Option<String> {
+fn ensure_winsock_initialized() -> bool {
+    use std::sync::OnceLock;
+    use windows::Win32::Networking::WinSock::{WSAStartup, WSADATA};
+    static WSA_OK: OnceLock<bool> = OnceLock::new();
+    *WSA_OK.get_or_init(|| unsafe {
+        let mut data = WSADATA::default();
+        WSAStartup(0x0202, &mut data) == 0
+    })
+}
+
+/// Returns `Some(result)` when the PTR result may be cached, or `None` on transient init failure.
+#[cfg(windows)]
+fn perform_ptr_lookup_cacheable(ip_str: &str) -> Option<Option<String>> {
     use windows::Win32::Networking::WinSock::{
         getnameinfo, socklen_t, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0,
-        NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0,
+        NI_NAMEREQD, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_0, WSANOTINITIALISED,
+        WSATRY_AGAIN,
     };
 
-    let ip: IpAddr = ip_str.parse().ok()?;
+    if !ensure_winsock_initialized() {
+        return None;
+    }
+    let Ok(ip) = ip_str.parse::<IpAddr>() else {
+        return Some(None);
+    };
     let mut host_buf = [0u8; 256];
     let rc = unsafe {
         match ip {
@@ -269,8 +290,11 @@ fn perform_ptr_lookup(ip_str: &str) -> Option<String> {
             }
         }
     };
-    if rc != 0 {
+    if rc == WSANOTINITIALISED.0 || rc == WSATRY_AGAIN.0 {
         return None;
+    }
+    if rc != 0 {
+        return Some(None);
     }
     let nul = host_buf.iter().position(|&b| b == 0).unwrap_or(host_buf.len());
     let name = String::from_utf8_lossy(&host_buf[..nul])
@@ -278,10 +302,15 @@ fn perform_ptr_lookup(ip_str: &str) -> Option<String> {
         .trim_end_matches('.')
         .to_lowercase();
     if name.is_empty() || name == ip_str {
-        None
+        Some(None)
     } else {
-        Some(name)
+        Some(Some(name))
     }
+}
+
+#[cfg(unix)]
+fn perform_ptr_lookup_cacheable(ip_str: &str) -> Option<Option<String>> {
+    Some(perform_ptr_lookup(ip_str))
 }
 
 #[cfg(unix)]
@@ -466,7 +495,8 @@ fn parse_windows_displaydns(ip_to_names: &mut HashMap<String, Vec<String>>) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let output = match std::process::Command::new("ipconfig")
+    let ipconfig_exe = crate::platform::windows_system32_exe("ipconfig.exe");
+    let output = match std::process::Command::new(ipconfig_exe)
         .args(["/displaydns"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
