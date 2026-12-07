@@ -21,7 +21,7 @@ eframe = { version = "0.30", default-features = false, features = [
     "wayland",
     "x11",
 ] }
-egui = { version = "0.30", features = ["default"] }
+egui = { version = "0.34", features = ["default"] }
 
 # Cross-platform system telemetry (CPU, RAM, Processes, Disks, Networks, Sensors, Users)
 sysinfo = "0.33"
