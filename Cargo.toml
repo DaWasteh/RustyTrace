@@ -40,7 +40,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
 regex = "1"
 dirs = "5"
-toml = "0.8"
+toml = "1.1"
 
 [target.'cfg(windows)'.dependencies]
 # Native Vulkan DXGI swapchain via wgpu avoids legacy WGL OpenGL white-screen stalls under UAC
