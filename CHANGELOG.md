@@ -3,6 +3,14 @@
 All notable changes to RustyTrace are documented here.
 RustyTrace uses base-10 rollover versioning (`1.0.9 → 1.1.0`, `1.9.9 → 2.0.0`).
 
+## [1.1.4] - 2026-12-07
+
+### Fixed & Improved
+- **System Tricorder v2.8.0 Parity & Multi-GPU VRAM Hardening** — replaced positional Windows Registry VRAM fallback with PCI DeviceId/name-matched entries querying both `HardwareInformation.qwMemorySize` and `HardwareInformation.MemorySize` while excluding virtual adapters and integrated GPUs (prevents recent Intel iGPU drivers' 27+ GB shared memory entry from corrupting discrete GPU VRAM); unified `round_vram_gb()` (`(gb - 0.05).ceil().max(1.0)`) across DXGI, Registry fallback, and NVML TCC; checked `AMD_IGPU_DEV_IDS` *before* `vram_gb >= 2.0` so Ryzen APUs with ≥ 2 GB BIOS UMA stay classified as iGPUs; accepted both `PDH_CSTATUS_VALID_DATA` (`0`) and `PDH_CSTATUS_NEW_DATA` (`1`) in Windows PDH array readers; added throttled slow-sensor warning logs; added `TB`/`TiB` parsing, `instinct`/`firepro` markers, and `dt == 0` CPU carry-forward on Linux.
+- **Elevated System Tray & Logon Autostart Reliability** — called `ChangeWindowMessageFilterEx(MSGFLT_ALLOW)` for `TaskbarCreated` so elevated RustyTrace instances recover their tray icon after `explorer.exe` restarts; retried early-logon `Shell_NotifyIconW(NIM_ADD)` when Explorer's taskbar starts slightly later; handled `WM_QUERYENDSESSION`/`WM_ENDSESSION` so `close_to_tray` never blocks Windows shutdown or logoff; trimmed whitespace in `is_windows_hkcu_run_enabled()`; logged OS autostart register/remove operations in `rustytrace.log`; synced the autostart checkbox accurately with the live OS state.
+- **Settings Autostart Unsaved Indicator & OBS Capture Tip** — added a visible amber **`UNSAVED — click Save & Apply`** pill, accent-highlighted **`Save & Apply *`** button, and cross-tab reminder on `About & Updates` so draft login autostart changes cannot be silently lost by closing the modal or switching tabs; added a concise OBS Studio Window Capture tip (`Windows 10 (1903+) [WGC]` + matching Admin privilege when RustyTrace is elevated) under Settings → Diagnostics.
+- **Tricorder UI, Legacy Import/Export & Updater Hardening** — rendered `Live3s` hover crosshair tooltips on the unclipped `Order::Tooltip` layer; fixed legacy `~/.tricorder_layout.json` import to preserve dormant custom colors and clear `follow_app_theme`; clamped `min_row_h` / `MAX_TILE_ID_LEN` and included `global_collapsed`, `cpu_collapsed`, and `autostart_delay_secs` in legacy export; translated leftover German reset toast to English; fixed OS-accurate logo tooltip; hardened updater URL port validation (`443` only), rejected draft/prerelease `/releases/latest` payloads, added `Updater.lean` Phase 0 `current_exe.is_file()` backup guard, and deferred `.update-old` cleanup until 5 seconds after GUI startup.
+
 ## [1.1.3] - 2026-12-06
 
 ### Added

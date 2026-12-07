@@ -434,10 +434,10 @@ pub struct TricorderViewState {
 impl TricorderViewState {
     pub fn new() -> Self {
         let mut config = TricorderConfig::load_default();
-        // Sync autostart toggle truthfully with OS entry if present
+        // Sync autostart toggle truthfully with OS entry state
         let os_kind = detect_os_autostart_kind();
+        config.autostart = os_kind.is_enabled();
         if os_kind.is_enabled() {
-            config.autostart = true;
             config.autostart_elevated = os_kind.is_elevated();
         }
 
@@ -551,7 +551,7 @@ impl TricorderViewState {
             open: true,
             minimize_to_tray: self.config.minimize_to_tray,
             close_to_tray: self.config.close_to_tray,
-            autostart: os_kind.is_enabled() || self.config.autostart,
+            autostart: os_kind.is_enabled(),
             autostart_elevated: if os_kind.is_enabled() {
                 os_kind.is_elevated()
             } else {
@@ -773,7 +773,15 @@ impl TricorderViewState {
             (self.tile_order.clone(), self.hidden_tiles.clone())
         };
 
-        let mut persisted_colors: BTreeMap<String, String> = existing.tile_colors;
+        let mut persisted_colors: BTreeMap<String, String> = if preserve_dormant {
+            existing.tile_colors
+        } else {
+            self.config
+                .tile_colors
+                .iter()
+                .filter_map(|(k, v)| normalize_color_hex(v).map(|norm| (k.clone(), norm)))
+                .collect()
+        };
         for tid in &self.tile_ids_ordered {
             if let Some(col) = self.config.tile_colors.get(tid) {
                 if let Some(norm) = normalize_color_hex(col) {
@@ -799,6 +807,9 @@ impl TricorderViewState {
         self.config.max_row_h = DEFAULT_MAX_ROW_H.max(self.config.min_row_h);
         self.config.tile_colors = imported.tile_colors;
         self.config.theme = imported.theme;
+        self.config.follow_app_theme = false;
+        self.config.global_collapsed = imported.global_collapsed;
+        self.config.cpu_collapsed = imported.cpu_collapsed;
         if let Some(raw_order) = imported.tile_order {
             let fo: Vec<String> = raw_order
                 .into_iter()
@@ -1083,7 +1094,14 @@ impl TricorderViewState {
             // RustyTrace logo emblem
             let (icon_r, icon_resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
             crate::app_icon::paint_logo(ui, icon_r);
-            let mut src_info = vec!["PDH 30 FPS".to_string()];
+            let base_src = if cfg!(windows) {
+                "PDH 30 FPS"
+            } else if cfg!(target_os = "linux") {
+                "sysfs / proc 30 FPS"
+            } else {
+                "Native 30 FPS"
+            };
+            let mut src_info = vec![base_src.to_string()];
             if self.adlx_active {
                 src_info.push("AMD ADLX".to_string());
             }
@@ -1330,7 +1348,7 @@ impl TricorderViewState {
                         self.config.max_row_h = DEFAULT_MAX_ROW_H;
                         self.persist_layout(false);
                         events.toast =
-                            Some((true, "Tricorder-Layout auf Standard zurückgesetzt".to_string()));
+                            Some((true, "Tricorder layout reset to default".to_string()));
                     }
 
                     // › = shorter rows (-30px)
@@ -3196,8 +3214,13 @@ fn paint_tricorder_sparkline(
                     format_raw_unit(raw_v, unit),
                     format_age_short(age_secs)
                 );
+                // Render guide line & dot inside plot rect, tooltip on unclipped foreground
+                // layer so compact CPU core cells never crop the readout.
+                let tip_painter = painter
+                    .ctx()
+                    .layer_painter(LayerId::new(Order::Tooltip, Id::new("tc_live3s_hover_tip")));
                 paint_hover_crosshair(
-                    &p,
+                    &tip_painter,
                     rect,
                     hp,
                     &data,

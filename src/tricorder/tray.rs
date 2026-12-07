@@ -21,6 +21,19 @@ pub fn is_system_tray_available() -> bool {
     cfg!(windows)
 }
 
+/// Return `true` once the OS has signalled a user logoff or shutdown (`WM_QUERYENDSESSION` /
+/// `WM_ENDSESSION`), so `close_to_tray` never blocks Windows shutdown or reboot.
+pub fn is_session_ending() -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::is_session_ending()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Synchronise the native Windows titlebar dark/light mode (`DwmSetWindowAttribute` 20/19).
 pub fn sync_native_titlebar_theme(is_dark: bool) {
     #[cfg(windows)]
@@ -59,6 +72,10 @@ impl SystemTrayController {
 
     pub fn is_window_hidden(&self) -> bool {
         self.window_hidden
+    }
+
+    pub fn is_icon_visible(&self) -> bool {
+        self.visible
     }
 
     /// Show or hide the tray icon depending on config (`minimize_to_tray || close_to_tray || in_tray`).
@@ -217,6 +234,30 @@ mod win_impl {
     static MAIN_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
     static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
     static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+    static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
+
+    const WM_QUERYENDSESSION_MSG: u32 = 0x0011;
+    const WM_ENDSESSION_MSG: u32 = 0x0016;
+    const MSGFLT_ALLOW: u32 = 1;
+
+    pub fn is_session_ending() -> bool {
+        SESSION_ENDING.load(Ordering::Relaxed)
+    }
+
+    /// Allow medium-integrity `explorer.exe` broadcasts (such as `TaskbarCreated`) to reach our
+    /// tray window even when RustyTrace is running elevated as Administrator (UIPI bypass for
+    /// this specific notification message).
+    unsafe fn allow_uipi_message(hwnd: HWND, msg: u32) {
+        let user32_w = to_wide_null("user32.dll");
+        let Ok(dll) = GetModuleHandleW(PCWSTR(user32_w.as_ptr())) else {
+            return;
+        };
+        if let Some(fp) = GetProcAddress(dll, PCSTR(b"ChangeWindowMessageFilterEx\0".as_ptr())) {
+            type FilterExFn = unsafe extern "system" fn(HWND, u32, u32, *mut c_void) -> BOOL;
+            let f: FilterExFn = std::mem::transmute(fp);
+            let _ = f(hwnd, msg, MSGFLT_ALLOW, std::ptr::null_mut());
+        }
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -394,6 +435,21 @@ mod win_impl {
             return LRESULT(0);
         }
         match msg {
+            WM_QUERYENDSESSION_MSG => {
+                SESSION_ENDING.store(true, Ordering::Relaxed);
+                emit(TrayAction::Quit);
+                return LRESULT(1);
+            }
+            WM_ENDSESSION_MSG => {
+                if wparam.0 != 0 {
+                    SESSION_ENDING.store(true, Ordering::Relaxed);
+                    emit(TrayAction::Quit);
+                } else {
+                    // Shutdown was cancelled by user/another app.
+                    SESSION_ENDING.store(false, Ordering::Relaxed);
+                }
+                return LRESULT(0);
+            }
             WM_TRAY_CALLBACK => {
                 let ev = (lparam.0 as u32) & 0xFFFF;
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
@@ -550,6 +606,7 @@ mod win_impl {
                         let tb_id = RegisterWindowMessageW(PCWSTR(tb_name.as_ptr()));
                         if tb_id != 0 {
                             WM_TASKBAR_CREATED.store(tb_id, Ordering::Relaxed);
+                            allow_uipi_message(hwnd, tb_id);
                         }
                         hwnd_arc.store(hwnd.0 as isize, Ordering::SeqCst);
                         TRAY_HWND_GLOBAL.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -562,7 +619,18 @@ mod win_impl {
 
                         let nid = build_notify_icon_data(hwnd, icon);
 
-                        let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                        // Retry briefly on early Windows logon when explorer.exe's taskbar may not
+                        // have initialized the notification area yet.
+                        let mut added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                        if !added {
+                            for _ in 0..5 {
+                                std::thread::sleep(std::time::Duration::from_millis(250));
+                                added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                                if added {
+                                    break;
+                                }
+                            }
+                        }
                         let _ = ready_tx.send(added);
                         if added {
                             let mut msg = MSG::default();
@@ -585,7 +653,7 @@ mod win_impl {
                 match handle {
                     Ok(h) => {
                         let ok = ready_rx
-                            .recv_timeout(std::time::Duration::from_secs(2))
+                            .recv_timeout(std::time::Duration::from_millis(2600))
                             .unwrap_or(false);
                         if ok {
                             self.thread = Some(h);

@@ -359,7 +359,16 @@ impl TricorderConfig {
             .unwrap_or_default();
         obj.insert("version".to_string(), Value::String(CONFIG_VERSION.to_string()));
         obj.insert("theme".to_string(), Value::String(normalize_theme(&self.theme)));
-        obj.insert("min_row_h".to_string(), Value::Number(self.min_row_h.into()));
+        let clamped_min_h = self.min_row_h.clamp(MIN_ROW_H_FLOOR, MIN_ROW_H_CEIL);
+        obj.insert("min_row_h".to_string(), Value::Number(clamped_min_h.into()));
+        obj.insert("global_collapsed".to_string(), Value::Bool(self.global_collapsed));
+        obj.insert("cpu_collapsed".to_string(), Value::Bool(self.cpu_collapsed));
+        if self.autostart_delay_secs > 0 {
+            obj.insert(
+                "autostart_delay_secs".to_string(),
+                Value::Number(self.autostart_delay_secs.min(600).into()),
+            );
+        }
         if let Some(ref order) = self.tile_order {
             obj.insert(
                 "tile_order".to_string(),
@@ -372,8 +381,10 @@ impl TricorderConfig {
         );
         let mut colors = Map::new();
         for (k, v) in &self.tile_colors {
-            if let Some(norm) = normalize_color_hex(v) {
-                colors.insert(k.clone(), Value::String(norm));
+            if !k.is_empty() && k.chars().count() <= MAX_TILE_ID_LEN {
+                if let Some(norm) = normalize_color_hex(v) {
+                    colors.insert(k.clone(), Value::String(norm));
+                }
             }
         }
         obj.insert("tile_colors".to_string(), Value::Object(colors));

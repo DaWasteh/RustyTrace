@@ -729,7 +729,9 @@ fn read_pdh_counter_array(counter: PDH_HCOUNTER, lowercase_names: bool) -> Vec<(
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if item.FmtValue.CStatus != 0 || item.szName.0.is_null() {
+        // Accept both PDH_CSTATUS_VALID_DATA (0) and PDH_CSTATUS_NEW_DATA (1)
+        // to match System Tricorder and avoid dropping fresh counter samples.
+        if (item.FmtValue.CStatus != 0 && item.FmtValue.CStatus != 1) || item.szName.0.is_null() {
             continue;
         }
         let val = unsafe { item.FmtValue.Anonymous.doubleValue };
@@ -913,7 +915,70 @@ struct DxgiAdapterInfo {
     is_igpu: bool,
 }
 
-fn read_registry_gpu_vrams() -> Vec<f64> {
+/// Round reported dedicated VRAM (GiB) up to the nominal hardware capacity.
+/// Matches System Tricorder v2.8.0: handles ~100–350 MiB firmware carve-outs
+/// (`15.81 -> 16`, `31.72 -> 32`, `15.4 -> 16`) without bumping slight float
+/// overshoot (`16.01 -> 16`).
+pub(crate) fn round_vram_gb(vram_gb: f64) -> f64 {
+    if !vram_gb.is_finite() || vram_gb < 0.5 {
+        return 0.0;
+    }
+    (vram_gb - 0.05).ceil().max(1.0)
+}
+
+fn read_reg_sz_value(hkey: HKEY, name: &str) -> String {
+    let val_w = to_wide_null(name);
+    let mut buf = [0u8; 512];
+    let mut len = buf.len() as u32;
+    let mut kind = REG_VALUE_TYPE::default();
+    let res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    if res.is_ok() && kind == REG_SZ && len >= 2 {
+        let words: Vec<u16> = buf[..len as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        wide_slice_to_string(&words)
+    } else {
+        String::new()
+    }
+}
+
+fn parse_pci_ven_dev(matching_id: &str) -> (u32, u32, String) {
+    let low = matching_id.to_ascii_lowercase();
+    let ven = low
+        .find("ven_")
+        .and_then(|p| low.get(p + 4..p + 8))
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .unwrap_or(0);
+    let dev = low
+        .find("dev_")
+        .and_then(|p| low.get(p + 4..p + 8))
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .unwrap_or(0);
+    let dev_hex = if dev != 0 {
+        format!("0x{dev:04X}")
+    } else {
+        String::new()
+    };
+    (ven, dev, dev_hex)
+}
+
+/// Read discrete GPU `(dev_id_hex, driver_desc, rounded_vram_gb)` rows from Registry.
+///
+/// Queries both `HardwareInformation.qwMemorySize` (64-bit) and
+/// `HardwareInformation.MemorySize` (32-bit fallback), and excludes virtual
+/// adapters and integrated GPUs (recent Intel iGPU drivers write 27+ GB of
+/// *shared* system RAM into `qwMemorySize`).
+fn read_registry_gpu_vram_entries() -> Vec<(String, String, f64)> {
     const DISPLAY_CLASS: &str =
         r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
     let class_w = to_wide_null(DISPLAY_CLASS);
@@ -931,7 +996,7 @@ fn read_registry_gpu_vrams() -> Vec<f64> {
     {
         return Vec::new();
     }
-    let mut vrams = Vec::new();
+    let mut entries = Vec::new();
     let mut idx = 0u32;
     loop {
         let mut name_buf = [0u16; 64];
@@ -964,32 +1029,59 @@ fn read_registry_gpu_vrams() -> Vec<f64> {
         {
             continue;
         }
-        let qw_name = to_wide_null("HardwareInformation.qwMemorySize");
-        let mut data = [0u8; 8];
-        let mut data_len = data.len() as u32;
-        let mut kind = REG_VALUE_TYPE::default();
-        if unsafe {
-            RegQueryValueExW(
-                sk,
-                PCWSTR(qw_name.as_ptr()),
-                None,
-                Some(&mut kind),
-                Some(data.as_mut_ptr()),
-                Some(&mut data_len),
-            )
-        }
-        .is_ok()
-        {
-            let bytes = match (kind, data_len) {
-                (REG_QWORD, 8) | (REG_BINARY, 8) => u64::from_le_bytes(data),
-                (REG_DWORD, 4) | (REG_BINARY, 4) => {
-                    u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as u64
+        let desc = read_reg_sz_value(sk, "DriverDesc");
+        let matching_id = read_reg_sz_value(sk, "MatchingDeviceId");
+        let nl = desc.to_ascii_lowercase();
+        let is_virtual = !nl.is_empty() && VIRTUAL_GPU_NAMES.iter().any(|v| nl.contains(v));
+        let (ven_id, dev_num, dev_hex) = parse_pci_ven_dev(&matching_id);
+        let inferred_ven = if ven_id != 0 {
+            ven_id
+        } else if nl.contains("intel") {
+            0x8086
+        } else if nl.contains("amd") || nl.contains("radeon") {
+            0x1002
+        } else if nl.contains("nvidia") || nl.contains("geforce") {
+            0x10DE
+        } else {
+            0
+        };
+        // Never pass Registry qwMemorySize as dedicated VRAM when classifying iGPUs.
+        let is_igpu = (!desc.is_empty() || dev_num != 0)
+            && classify_windows_igpu(&desc, inferred_ven, dev_num, 0.0);
+
+        if !is_virtual && !is_igpu {
+            let mut best_gb = 0.0f64;
+            for val_name in ["HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"] {
+                let qw_name = to_wide_null(val_name);
+                let mut data = [0u8; 8];
+                let mut data_len = data.len() as u32;
+                let mut kind = REG_VALUE_TYPE::default();
+                if unsafe {
+                    RegQueryValueExW(
+                        sk,
+                        PCWSTR(qw_name.as_ptr()),
+                        None,
+                        Some(&mut kind),
+                        Some(data.as_mut_ptr()),
+                        Some(&mut data_len),
+                    )
                 }
-                _ => 0,
-            };
-            let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            if gb >= 0.5 {
-                vrams.push(gb);
+                .is_ok()
+                {
+                    let bytes = match (kind, data_len) {
+                        (REG_QWORD, 8) | (REG_BINARY, 8) => u64::from_le_bytes(data),
+                        (REG_DWORD, 4) | (REG_BINARY, 4) => {
+                            u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as u64
+                        }
+                        _ => 0,
+                    };
+                    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                    best_gb = best_gb.max(gb);
+                }
+            }
+            let rounded = round_vram_gb(best_gb);
+            if rounded >= 1.0 {
+                entries.push((dev_hex, desc, rounded));
             }
         }
         unsafe {
@@ -999,8 +1091,8 @@ fn read_registry_gpu_vrams() -> Vec<f64> {
     unsafe {
         let _ = RegCloseKey(root);
     }
-    vrams.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    vrams
+    entries.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    entries
 }
 
 fn classify_windows_igpu(name: &str, vendor_id: u32, device_id: u32, vram_gb: f64) -> bool {
@@ -1008,16 +1100,26 @@ fn classify_windows_igpu(name: &str, vendor_id: u32, device_id: u32, vram_gb: f6
     let dev_hex = format!("{device_id:04x}");
     match vendor_id {
         0x1002 | 0x1022 => {
+            // Check known AMD APU device IDs *before* VRAM size so Ryzen APUs with
+            // >= 2 GB BIOS UMA framebuffer carved out stay classified as iGPUs.
+            if device_id != 0 && AMD_IGPU_DEV_IDS.contains(&dev_hex.as_str()) {
+                return true;
+            }
+            if nl.contains("rx ")
+                || nl.contains("radeon rx")
+                || nl.contains("ai pro")
+                || nl.contains("radeon pro")
+                || nl.contains("instinct")
+                || nl.contains("firepro")
+            {
+                return false;
+            }
             if vram_gb >= 2.0 {
                 return false;
             }
-            if AMD_IGPU_DEV_IDS.contains(&dev_hex.as_str()) {
-                return true;
-            }
-            if nl.contains("rx ") || nl.contains("radeon rx") || nl.contains("ai pro") || nl.contains("radeon pro") {
-                return false;
-            }
-            (nl.contains("radeon(tm) graphics") || nl.contains("radeon graphics")) && vram_gb < 2.0
+            nl.contains("radeon(tm) graphics")
+                || nl.contains("radeon graphics")
+                || nl.contains("vega")
         }
         0x8086 => {
             let is_arc_dgpu = vram_gb >= 2.0 || ARC_DMODEL.iter().any(|m| nl.contains(m));
@@ -1697,9 +1799,9 @@ fn detect_nvml_tcc_gpus() -> Vec<DetectedGpu> {
         let vram_gb = nvml
             .read(h, false)
             .and_then(|r| r.vram_total_gb)
-            .map(|v| v.ceil() as f64)
-            .unwrap_or(8.0)
-            .max(1.0);
+            .map(|v| round_vram_gb(v as f64))
+            .filter(|&v| v >= 1.0)
+            .unwrap_or(8.0);
         out.push(DetectedGpu {
             name: if name.is_empty() {
                 "NVIDIA GPU".to_string()
@@ -1722,18 +1824,42 @@ pub(crate) fn analyze_hardware() -> TricorderHardware {
     let topology = detect_cpu_topology(&cpu_brand);
     let ram_type = detect_ram_type_smbios();
 
-    let reg_vrams = read_registry_gpu_vrams();
+    let reg_entries = read_registry_gpu_vram_entries();
+    let mut reg_by_dev: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut reg_by_name: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut reg_fallback: Vec<f64> = Vec::with_capacity(reg_entries.len());
+    for (rdev, rdesc, rvram) in reg_entries {
+        if !rdev.is_empty() {
+            reg_by_dev.entry(rdev.to_ascii_uppercase()).or_default().push(rvram);
+        }
+        let nk = collapse_ws_lower(&rdesc);
+        if !nk.is_empty() {
+            reg_by_name.entry(nk).or_default().push(rvram);
+        }
+        reg_fallback.push(rvram);
+    }
+
     let adapters = enumerate_dxgi_adapters();
     let has_igpu = adapters.iter().any(|a| a.is_igpu);
     let mut dgpus: Vec<DetectedGpu> = adapters
         .into_iter()
         .filter(|a| !a.is_igpu)
-        .enumerate()
-        .map(|(i, a)| {
+        .map(|a| {
             let vram = if a.vram_gb >= 0.5 {
-                a.vram_gb.round().max(1.0)
+                round_vram_gb(a.vram_gb)
             } else {
-                reg_vrams.get(i).copied().unwrap_or(8.0)
+                let dk = a.dev_id.to_ascii_uppercase();
+                let nk = collapse_ws_lower(&a.name);
+                reg_by_dev
+                    .get_mut(&dk)
+                    .and_then(|v| (!v.is_empty()).then(|| v.remove(0)))
+                    .or_else(|| {
+                        reg_by_name
+                            .get_mut(&nk)
+                            .and_then(|v| (!v.is_empty()).then(|| v.remove(0)))
+                    })
+                    .or_else(|| (!reg_fallback.is_empty()).then(|| reg_fallback.remove(0)))
+                    .unwrap_or(8.0)
             };
             let vendor = match a.vendor_id {
                 0x1002 | 0x1022 => "amd",
@@ -1752,13 +1878,19 @@ pub(crate) fn analyze_hardware() -> TricorderHardware {
         })
         .collect();
 
+    dgpus.sort_by(|a, b| {
+        b.vram_total_gb
+            .partial_cmp(&a.vram_total_gb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
     // Append NVIDIA TCC-mode GPUs invisible to DXGI
     dgpus.extend(detect_nvml_tcc_gpus());
 
     if dgpus.is_empty() && !has_igpu {
         dgpus.push(DetectedGpu {
             name: "GPU".to_string(),
-            vram_total_gb: reg_vrams.first().copied().unwrap_or(8.0),
+            vram_total_gb: reg_fallback.first().copied().unwrap_or(8.0),
             dev_key: String::new(),
             vendor: "gpu".to_string(),
             card_dir: String::new(),

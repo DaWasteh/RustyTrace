@@ -225,7 +225,8 @@ fn read_pdh_double_array(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
     };
     let mut res = Vec::with_capacity(items.len());
     for item in items {
-        if item.FmtValue.CStatus != 0 || item.szName.0.is_null() {
+        // Accept both PDH_CSTATUS_VALID_DATA (0) and PDH_CSTATUS_NEW_DATA (1).
+        if (item.FmtValue.CStatus != 0 && item.FmtValue.CStatus != 1) || item.szName.0.is_null() {
             continue;
         }
         let val = unsafe { item.FmtValue.Anonymous.doubleValue };

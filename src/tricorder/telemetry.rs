@@ -5,7 +5,7 @@
 //! - Slow/driver-backed sensors (ADLX, NVML, Energy Meter, GPU adapter memory, physical disk I/O)
 //!   run in dedicated `_SensorPoller` threads with `max_age` stale-data expiry so a stalling GPU
 //!   driver ages one metric instead of freezing the entire UI.
-//! - Adaptive polling cadence: 30 FPS (~33 ms) when Tricorder is visible, low-overhead 1 Hz idle
+//! - Adaptive polling cadence: 30 FPS (~33 ms) when Tricorder is visible, low-overhead 2 Hz idle
 //!   keepalive when viewing another RustyTrace tab, paused while hidden in the system tray.
 
 use chrono::{DateTime, Local};
@@ -455,13 +455,15 @@ impl<T: Clone + Send + 'static> SensorPoller<T> {
         let slot_bg = Arc::clone(&slot);
         let stop_bg = Arc::clone(&stop);
 
+        let sensor_name = name.to_string();
         let handle = thread::Builder::new()
-            .name(format!("tc-{name}"))
+            .name(format!("tc-{sensor_name}"))
             .spawn(move || {
                 #[cfg(windows)]
                 backend::raise_current_thread_priority();
 
                 let mut state = init();
+                let mut last_slow_warn: Option<Instant> = None;
                 while !stop_bg.load(Ordering::Relaxed) {
                     if paused.load(Ordering::Relaxed) {
                         sleep_interruptible(&stop_bg, Duration::from_millis(120));
@@ -473,7 +475,18 @@ impl<T: Clone + Send + 'static> SensorPoller<T> {
                             *guard = Some((Instant::now(), value));
                         }
                     }
-                    let wait = interval.saturating_sub(started.elapsed());
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_millis(500)
+                        && last_slow_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    {
+                        last_slow_warn = Some(Instant::now());
+                        tracing::warn!(
+                            "[Tricorder] Slow {} sensor call: {:.3} s (dashboard unaffected)",
+                            sensor_name,
+                            elapsed.as_secs_f64()
+                        );
+                    }
+                    let wait = interval.saturating_sub(elapsed);
                     if !wait.is_zero() {
                         sleep_interruptible(&stop_bg, wait);
                     }

@@ -1017,3 +1017,50 @@ fn windows_live_tricorder_topology_matches_system_info() {
         assert_eq!(topo.e_cores, 0);
     }
 }
+
+#[test]
+fn updater_rejects_non_443_ports_and_draft_or_prerelease() {
+    use rustytrace::tricorder::updater::{parse_github_release_json, validate_update_url};
+
+    assert!(validate_update_url("https://github.com:443/DaWasteh/RustyTrace/releases").is_ok());
+    assert!(validate_update_url("https://github.com:8443/DaWasteh/RustyTrace/releases").is_err());
+    assert!(validate_update_url("https://api.github.com:80/repos/a/b").is_err());
+
+    let draft_json = r#"{"tag_name":"v9.9.9","draft":true,"prerelease":false,"assets":[]}"#;
+    assert!(parse_github_release_json(draft_json, "windows", "x86_64").is_err());
+
+    let pre_json = r#"{"tag_name":"v9.9.9-rc1","draft":false,"prerelease":true,"assets":[]}"#;
+    assert!(parse_github_release_json(pre_json, "windows", "x86_64").is_err());
+}
+
+#[test]
+fn legacy_export_clamps_min_row_h_and_preserves_collapse_and_delay() {
+    use rustytrace::tricorder::config::{TricorderConfig, MIN_ROW_H_CEIL};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "rustytrace_legacy_export_{}_{}.json",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut cfg = TricorderConfig::default();
+    cfg.min_row_h = 9999;
+    cfg.global_collapsed = true;
+    cfg.cpu_collapsed = false;
+    cfg.autostart_delay_secs = 25;
+    cfg.tile_colors
+        .insert("cpu_total".to_string(), "#00AAFF".to_string());
+    cfg.tile_colors.insert("".to_string(), "#ff0000".to_string());
+    cfg.tile_colors
+        .insert("x".repeat(300), "#00ff00".to_string());
+    cfg.export_layout_to_legacy(&tmp).expect("export failed");
+
+    let text = std::fs::read_to_string(&tmp).expect("read exported file");
+    let _ = std::fs::remove_file(&tmp);
+    let val: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+    assert_eq!(val["min_row_h"].as_i64(), Some(MIN_ROW_H_CEIL as i64));
+    assert_eq!(val["global_collapsed"].as_bool(), Some(true));
+    assert_eq!(val["cpu_collapsed"].as_bool(), Some(false));
+    assert_eq!(val["autostart_delay_secs"].as_u64(), Some(25));
+    assert_eq!(val["tile_colors"]["cpu_total"].as_str(), Some("#00aaff"));
+    assert!(val["tile_colors"].as_object().unwrap().len() == 1);
+}

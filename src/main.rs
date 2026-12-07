@@ -131,7 +131,8 @@ fn main() -> error::Result<()> {
     });
     rustytrace::diagnostics::init(&configured_level, boot.debug_mode, console_attached);
     rustytrace::diagnostics::install_panic_hook(!is_capture_tour && !is_cli_only);
-    rustytrace::tricorder::updater::cleanup_stale_update_backup();
+    // NOTE: Stale `.update-old` rollback backup cleanup is deferred until the GUI has
+    // stayed alive for 5 seconds (mirrors System Tricorder v2.8.0 / Updater.lean).
 
     let diag = rustytrace::diagnostics::runtime_info();
     info!(

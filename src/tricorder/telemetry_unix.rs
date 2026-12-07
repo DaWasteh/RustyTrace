@@ -229,14 +229,22 @@ fn linux_detect_gpus() -> (Vec<DetectedGpu>, bool, String, String) {
                 "0x1002" | "0x1022" => {
                     let nm = lspci.get(&slot).map(String::as_str).unwrap_or("AMD GPU");
                     let nl = nm.to_ascii_lowercase();
-                    let ig = if vram_gb > 0.0 {
-                        false
-                    } else if AMD_IGPU_DEV_IDS.contains(&dev_id.as_str()) {
+                    let ig = if AMD_IGPU_DEV_IDS.contains(&dev_id.as_str()) {
                         true
                     } else if nl.contains("radeon rx")
                         || nl.contains("radeon pro")
                         || nl.contains("ai pro")
+                        || nl.contains("instinct")
+                        || nl.contains("firepro")
                         || nl.contains("navi")
+                    {
+                        false
+                    } else if vram_gb >= 2.0 {
+                        false
+                    } else if vram_gb > 0.0
+                        && !nl.contains("radeon graphics")
+                        && !nl.contains("radeon(tm) graphics")
+                        && !nl.contains("vega")
                     {
                         false
                     } else {
@@ -592,6 +600,7 @@ impl LinuxDrmFdinfoSampler {
                                         "kb" | "kib" => n *= 1024.0,
                                         "mb" | "mib" => n *= 1024.0 * 1024.0,
                                         "gb" | "gib" => n *= 1024.0 * 1024.0 * 1024.0,
+                                        "tb" | "tib" => n *= 1024.0 * 1024.0 * 1024.0 * 1024.0,
                                         _ => {}
                                     }
                                     *vram_used.entry(slot.clone()).or_default() +=
@@ -785,6 +794,8 @@ pub(crate) fn run_monitor_loop(
         .map(|(_, _, rows)| rows.into_iter().map(|(id, t, i)| (id, (t, i))).collect())
         .unwrap_or_default();
     #[cfg(target_os = "linux")]
+    let mut prev_cpu_pct: HashMap<usize, f32> = HashMap::new();
+    #[cfg(target_os = "linux")]
     let mut prev_disk = linux_read_diskstats();
     #[cfg(target_os = "linux")]
     let mut last_disk_t = Instant::now();
@@ -835,9 +846,12 @@ pub(crate) fn run_monitor_loop(
                         let dt = t.saturating_sub(pt) as f64;
                         let di = i.saturating_sub(pi) as f64;
                         let pct = if dt > 0.0 {
-                            (((dt - di).max(0.0) / dt) * 100.0).clamp(0.0, 100.0) as f32
+                            let p = (((dt - di).max(0.0) / dt) * 100.0).clamp(0.0, 100.0) as f32;
+                            prev_cpu_pct.insert(id, p);
+                            p
                         } else {
-                            0.0
+                            // Carry forward last reading if no kernel jiffy elapsed at 30 Hz.
+                            prev_cpu_pct.get(&id).copied().unwrap_or(0.0)
                         };
                         if id == usize::MAX {
                             total_pct = pct;

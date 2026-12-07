@@ -583,6 +583,7 @@ pub fn set_os_autostart_ex(
             set_rc
                 .ok()
                 .map_err(|e| format!("Could not save autostart entry: {e}"))?;
+            tracing::info!("[Autostart] Registered HKCU\\...\\Run\\{WINDOWS_RUN_VALUE_NAME}: {cmd}");
         } else {
             let mut hkey = HKEY::default();
             if unsafe {
@@ -596,9 +597,12 @@ pub fn set_os_autostart_ex(
             }
             .is_ok()
             {
-                let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) };
+                let del_rc = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) };
                 unsafe {
                     let _ = RegCloseKey(hkey);
+                }
+                if del_rc.is_ok() {
+                    tracing::info!("[Autostart] Removed HKCU\\...\\Run\\{WINDOWS_RUN_VALUE_NAME}");
                 }
             }
         }
@@ -849,6 +853,13 @@ pub fn install_windows_elevated_task(
     ]);
     let _ = std::fs::remove_file(&tmp_path);
     res?;
+    tracing::info!(
+        "[Autostart] Registered elevated Windows Task Scheduler logon task \\{} (user={}, exe={}, args={:?})",
+        WINDOWS_TASK_NAME,
+        user_id,
+        executable.display(),
+        task_args
+    );
 
     // Clear standard HKCU\...\Run entry so Windows does not start a duplicate unelevated instance.
     let _ = set_os_autostart_ex(false, mode, open_tricorder, 0, false);
@@ -876,6 +887,7 @@ pub fn remove_windows_elevated_task() -> Result<(), String> {
         OsStr::new(WINDOWS_TASK_NAME),
         OsStr::new("/F"),
     ])?;
+    tracing::info!("[Autostart] Removed elevated Windows Task Scheduler task \\{WINDOWS_TASK_NAME}");
     Ok(())
 }
 
@@ -1031,10 +1043,37 @@ fn is_windows_hkcu_run_enabled() -> bool {
         )
     }
     .is_ok();
+    if !ok || kind != REG_SZ || len <= 2 || len > 16_384 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return false;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let ok2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    }
+    .is_ok();
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    ok && kind == REG_SZ && len > 2
+    if !ok2 {
+        return false;
+    }
+    let words: Vec<u16> = buf[..len as usize]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = words.iter().position(|&c| c == 0).unwrap_or(words.len());
+    let text = String::from_utf16_lossy(&words[..end]);
+    !text.trim().is_empty()
 }
 
 /// Return true if RustyTrace's login autostart entry (standard or elevated Task Scheduler) is registered.

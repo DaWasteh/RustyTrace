@@ -153,6 +153,8 @@ pub struct RustyTraceApp {
     last_titlebar_dark: Option<bool>,
     last_window_rect: Option<(Option<f32>, Option<f32>, f32, f32, bool)>,
     frame_counter: u64,
+    update_backup_cleaned: bool,
+    last_tray_retry: Instant,
 
     // Shell modals / mini-mode / TMOG window modes
     show_settings: bool,
@@ -366,6 +368,8 @@ impl RustyTraceApp {
             last_titlebar_dark: None,
             last_window_rect: None,
             frame_counter: 0,
+            update_backup_cleaned: false,
+            last_tray_retry: Instant::now(),
             show_settings: false,
             settings_tab: SettingsTab::General,
             settings_autostart: SettingsAutostartDraft::default(),
@@ -590,6 +594,30 @@ impl RustyTraceApp {
     fn handle_tray_and_lifecycle(&mut self, ctx: &egui::Context) {
         self.tray.capture_main_window();
 
+        // Delayed post-startup rollback backup cleanup (5 s after GUI stays alive,
+        // matching System Tricorder v2.8.0 / Updater.lean).
+        if !self.update_backup_cleaned
+            && self.capture_tour.is_none()
+            && self.started_at.elapsed() >= Duration::from_secs(5)
+        {
+            self.update_backup_cleaned = true;
+            crate::tricorder::updater::cleanup_stale_update_backup();
+        }
+
+        // Retry tray icon creation during early Windows logon if Explorer wasn't ready yet.
+        let want_tray = self.tricorder_state.config.minimize_to_tray
+            || self.tricorder_state.config.close_to_tray
+            || self.tray.is_window_hidden();
+        if want_tray
+            && !self.tray.is_icon_visible()
+            && self.tray.is_available()
+            && self.capture_tour.is_none()
+            && self.last_tray_retry.elapsed() >= Duration::from_secs(3)
+        {
+            self.last_tray_retry = Instant::now();
+            let _ = self.tray.set_icon_visible(true);
+        }
+
         if self.pending_startup_queue {
             let snap_now = self.hub.snapshot();
             if snap_now.tick >= 1 {
@@ -709,6 +737,7 @@ impl RustyTraceApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             let can_hide = self.tricorder_state.config.close_to_tray
                 && !self.force_quit
+                && !crate::tricorder::tray::is_session_ending()
                 && !self.tray.is_window_hidden()
                 && self.tray.is_available()
                 && self.capture_tour.is_none();
@@ -757,7 +786,7 @@ impl RustyTraceApp {
         let os_kind = crate::tricorder::autostart::detect_os_autostart_kind();
         let tc = &self.tricorder_state.config;
         self.settings_autostart = SettingsAutostartDraft {
-            enabled: os_kind.is_enabled() || tc.autostart,
+            enabled: os_kind.is_enabled(),
             elevated: if os_kind.is_enabled() {
                 os_kind.is_elevated()
             } else {
@@ -799,6 +828,17 @@ impl RustyTraceApp {
         let upd_avail = self.updater.has_available_update();
         let upd_ready = self.updater.is_ready_to_relaunch();
 
+        let autostart_dirty = {
+            let want_elev = cfg!(windows) && self.settings_autostart.elevated;
+            let tc = &self.tricorder_state.config;
+            self.settings_autostart.enabled != self.settings_autostart.os_kind.is_enabled()
+                || (self.settings_autostart.enabled
+                    && (want_elev != self.settings_autostart.os_kind.is_elevated()
+                        || self.settings_autostart.mode != tc.autostart_mode
+                        || self.settings_autostart.open_tricorder != tc.autostart_open_tricorder
+                        || self.settings_autostart.delay_secs != tc.autostart_delay_secs))
+        };
+
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
@@ -827,6 +867,13 @@ impl RustyTraceApp {
                     ui.horizontal(|ui| {
                         if ui.button("Close").clicked() {
                             close_clicked = true;
+                        }
+                        if autostart_dirty {
+                            ui.add_space(8.0);
+                            crate::ui::charts::badge_pill(ui, "UNSAVED AUTOSTART", p.amber);
+                            if ui.small_button("< Back to Save & Apply").clicked() {
+                                self.settings_tab = SettingsTab::General;
+                            }
                         }
                     });
                     return;
@@ -1010,6 +1057,13 @@ impl RustyTraceApp {
                                 self.settings_autostart.os_kind.badge_label(),
                                 status_col,
                             );
+                            if autostart_dirty {
+                                crate::ui::charts::badge_pill(
+                                    ui,
+                                    "UNSAVED — click Save & Apply",
+                                    p.amber,
+                                );
+                            }
                         });
                         ui.add_space(2.0);
                         ui.checkbox(
@@ -1334,6 +1388,19 @@ impl RustyTraceApp {
                                 );
                                 ui.end_row();
 
+                                #[cfg(windows)]
+                                {
+                                    ui.label("OBS Capture Tip");
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Window Capture > Windows 10 (1903+) [WGC], not Automatic/BitBlt.\nRun OBS as Admin when RustyTrace is elevated.",
+                                        )
+                                        .size(9.6)
+                                        .color(p.text_muted),
+                                    );
+                                    ui.end_row();
+                                }
+
                                 ui.label("Process / Privileges");
                                 ui.label(
                                     egui::RichText::new(format!(
@@ -1430,8 +1497,25 @@ impl RustyTraceApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Save & Apply").clicked() {
+                    let save_btn = if autostart_dirty {
+                        egui::Button::new(
+                            egui::RichText::new("Save & Apply *")
+                                .strong()
+                                .color(crate::ui::theme::best_text_on(p.accent)),
+                        )
+                        .fill(p.accent)
+                    } else {
+                        egui::Button::new("Save & Apply")
+                    };
+                    if ui.add(save_btn).clicked() {
                         save_clicked = true;
+                    }
+                    if autostart_dirty {
+                        ui.label(
+                            egui::RichText::new("Pending Login Autostart change — apply to update OS.")
+                                .size(10.0)
+                                .color(p.amber),
+                        );
                     }
                 });
             });

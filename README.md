@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DaWasteh/RustyTrace/releases/latest"><img src="https://img.shields.io/badge/version-1.1.3-4da3ff?style=flat-square" alt="Version 1.1.3" /></a>
+  <a href="https://github.com/DaWasteh/RustyTrace/releases/latest"><img src="https://img.shields.io/badge/version-1.1.4-4da3ff?style=flat-square" alt="Version 1.1.4" /></a>
   <a href="https://github.com/DaWasteh/RustyTrace/actions/workflows/ci.yml"><img src="https://github.com/DaWasteh/RustyTrace/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/DaWasteh/RustyTrace/actions/workflows/release.yml"><img src="https://github.com/DaWasteh/RustyTrace/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square" alt="Platform: Windows | Linux | macOS" />

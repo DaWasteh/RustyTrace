@@ -325,11 +325,16 @@ pub fn validate_update_url(url: &str) -> Result<String, String> {
     if authority.contains('@') {
         return Err("URLs with credentials are not allowed.".to_string());
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let (host_raw, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port) = port_opt {
+        if port != "443" {
+            return Err(format!("Disallowed update port: {port} (only 443 is permitted)."));
+        }
+    }
+    let host = host_raw.to_ascii_lowercase();
     if ALLOWED_UPDATE_HOSTS.contains(&host.as_str()) {
         Ok(trimmed.to_string())
     } else {
@@ -352,6 +357,12 @@ pub fn expected_release_asset_name(os: &str, arch: &str) -> Option<&'static str>
 pub fn parse_github_release_json(body: &str, os: &str, arch: &str) -> Result<ReleaseInfo, String> {
     let val: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| format!("Invalid JSON from GitHub Releases API: {e}"))?;
+    if val.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+        return Err("Ignoring draft GitHub release.".to_string());
+    }
+    if val.get("prerelease").and_then(|v| v.as_bool()) == Some(true) {
+        return Err("Ignoring pre-release GitHub release.".to_string());
+    }
     let tag_name = val
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -1344,7 +1355,11 @@ fn swap_executable_atomically(current_exe: &Path, new_binary: &Path) -> Result<(
         }
     }
 
-    let _ = std::fs::remove_file(&backup);
+    // Phase 0 crash-safety guard (mirrors System Tricorder Updater.lean):
+    // never delete an existing rollback backup unless `current_exe` is still present on disk.
+    if current_exe.is_file() {
+        let _ = std::fs::remove_file(&backup);
+    }
 
     #[cfg(windows)]
     {
