@@ -558,3 +558,39 @@ impl TricorderTimeWindow {
         matches!(self, TricorderTimeWindow::LogAll)
     }
 }
+
+/// How GPUs are displayed inside the Flight Recorder timeline view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FlightGpuDisplayMode {
+    /// Overlay all visible GPUs directly on the main Flight Recorder timeline.
+    #[default]
+    Combined,
+    /// Render a dedicated synchronized timeline strip for each GPU below the main timeline.
+    Separate,
+}
+
+impl FlightGpuDisplayMode {
+    pub const ALL: &'static [FlightGpuDisplayMode] = &[
+        FlightGpuDisplayMode::Combined,
+        FlightGpuDisplayMode::Separate,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FlightGpuDisplayMode::Combined => "Combined",
+            FlightGpuDisplayMode::Separate => "Separate",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            FlightGpuDisplayMode::Combined => {
+                "Overlay all GPUs directly on the main CPU/RAM/Net Flight Recorder timeline."
+            }
+            FlightGpuDisplayMode::Separate => {
+                "Show a dedicated synchronized timeline strip (utilization, VRAM & spikes) for each GPU."
+            }
+        }
+    }
+}

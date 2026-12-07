@@ -308,7 +308,7 @@ fn parse_nav_view(s: &str) -> Option<ui::app::NavView> {
         "processes" | "procs" => Some(NavView::Processes),
         "tricorder" | "system-tricorder" | "systricorder" => Some(NavView::Tricorder),
         "performance" | "perf" => Some(NavView::Performance),
-        "flight" | "recorder" => Some(NavView::FlightRecorder),
+        "flight" | "flight_recorder" | "flight-recorder" | "recorder" => Some(NavView::FlightRecorder),
         "history" => Some(NavView::AppHistory),
         "services" => Some(NavView::Services),
         "startup" => Some(NavView::StartupApps),

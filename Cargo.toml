@@ -1,6 +1,6 @@
 [package]
 name = "rustytrace"
-version = "1.1.4"
+version = "1.1.5"
 edition = "2021"
 description = "Cross-platform network monitor, per-app/per-IP kernel firewall, task manager, and 30 FPS hardware dashboard"
 authors = ["DaWasteh"]

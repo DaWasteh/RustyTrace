@@ -363,6 +363,10 @@ impl TricorderConfig {
         obj.insert("min_row_h".to_string(), Value::Number(clamped_min_h.into()));
         obj.insert("global_collapsed".to_string(), Value::Bool(self.global_collapsed));
         obj.insert("cpu_collapsed".to_string(), Value::Bool(self.cpu_collapsed));
+        obj.insert(
+            "time_window".to_string(),
+            Value::String(self.time_window.as_str().to_string()),
+        );
         if self.autostart_delay_secs > 0 {
             obj.insert(
                 "autostart_delay_secs".to_string(),

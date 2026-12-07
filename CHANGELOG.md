@@ -3,6 +3,14 @@
 All notable changes to RustyTrace are documented here.
 RustyTrace uses base-10 rollover versioning (`1.0.9 → 1.1.0`, `1.9.9 → 2.0.0`).
 
+## [1.1.5] - 2026-12-07
+
+### Added
+- **Flight Recorder Multi-GPU Display (Combined & Separate)** — records telemetry for **every detected GPU** (`FlightGpuEntry`: index, name, vendor, utilization %, dedicated VRAM used/total, temperature) on every frame while staying 100% backward-compatible with older `.rtflight.json` recordings. Switch directly in the Flight Recorder toolbar (or Global Settings) between **Combined** (color-coded multi-GPU overlay on the main timeline with per-GPU toggle chips and peak summary cards) and **Separate** (synchronized per-GPU Utilization % + VRAM % timeline strips with dashed spike threshold lines and `Peak` / `Spike` jump buttons).
+- **Per-GPU Spike Checks & Filtering** — independent spike detection for every GPU covering sustained high load (configurable `GPU Spike Marker (%)`, default `90%`), sudden load bursts (per-GPU EMA jump detector), and high VRAM pressure (`≥ 92%`). Added per-GPU spike filter dropdown (`All Spikes`, `All GPUs`, `GPU 0 …`, `GPU 1 …`, `CPU`, `Memory`, `Net/Disk`, `Bookmarks`), color-coded spike pins (`Load`, `Burst`, `VRAM`), and per-GPU breakdown cards in every frame snapshot.
+- **Optional Local Documents Archive for Flight Recorder** — opt-in persistent archive stored in the OS Documents directory (`<Documents>/RustyTrace/FlightRecorderArchive` on Windows, Linux, and macOS) for post-hoc debugging. Automatically saves session checkpoints and rotates files (`sessions/flight_*.rtflight.json`), appends every spike/marker event to a cross-session `spike_events.jsonl` debugging log, maintains an `index.json` summary cache, enforces configurable retention days (`1–365 d`, default `14 d`) and storage cap (`20–4096 MB`, default `250 MB`), and includes an integrated **Archive Browser** (`Sessions` & filterable `Spike Events` tabs, 1-click `Inspect` frame jump, `Archive Buffer Now`, `Open Folder`, and non-destructive offline replay that keeps the live Flight Recorder capturing in the background).
+- **System Tricorder `time_window` Legacy Export Parity** — exported `time_window` (`"3s"`, `"log"`, `"30s"`, `"120s"`, `"5m"`) to `~/.tricorder_layout.json` for seamless sync with standalone System Tricorder v2.8.1.
+
 ## [1.1.4] - 2026-12-07
 
 ### Fixed & Improved

@@ -25,7 +25,8 @@ use crate::platform::{
 use crate::tricorder::telemetry::CpuTopology;
 use crate::types::{current_timestamp_ms, ProtocolType, RuleAction};
 use flight_recorder::{
-    FlightDestinationEntry, FlightFrame, FlightProcessEntry, FlightRecorder,
+    default_archive_dir, FlightArchiveManager, FlightArchiveStatus, FlightDestinationEntry,
+    FlightFrame, FlightGpuEntry, FlightProcessEntry, FlightRecorder,
 };
 use history::{LogSeriesSnapshot, LogTimeSeries, RingSeries};
 use serde::{Deserialize, Serialize};
@@ -302,6 +303,8 @@ pub struct TelemetrySnapshot {
     pub flight_frames: Vec<FlightFrame>,
     pub flight_recording: bool,
     pub flight_capacity: usize,
+    pub flight_gpu_spike_threshold: f32,
+    pub flight_archive: FlightArchiveStatus,
 
     // On-demand slow system lists (cached in background)
     pub services: Vec<ServiceEntry>,
@@ -404,6 +407,8 @@ impl Default for TelemetrySnapshot {
             flight_frames: Vec::new(),
             flight_recording: true,
             flight_capacity: 900,
+            flight_gpu_spike_threshold: 90.0,
+            flight_archive: FlightArchiveStatus::default(),
             services: Vec::new(),
             services_loaded: false,
             startup_apps: Vec::new(),
@@ -472,11 +477,22 @@ pub enum HubCommand {
     ClearFlightRecorder,
     ImportFlightFrames(Vec<FlightFrame>),
     DropFlightMarker(String),
+    SetFlightArchiveEnabled {
+        enabled: bool,
+        max_days: u32,
+        max_mb: u32,
+    },
+    SaveFlightArchiveNow,
+    DeleteFlightArchiveSession(String),
     UpdateConfig {
         refresh_ms: u64,
         reverse_dns: bool,
         flight_seconds: usize,
         cpu_spike_threshold: f32,
+        gpu_spike_threshold: f32,
+        flight_archive_enabled: bool,
+        flight_archive_max_days: u32,
+        flight_archive_max_mb: u32,
     },
     ProcessTerminate {
         pid: u32,
@@ -647,12 +663,22 @@ fn run_hub_loop(
     let mut firewall = FirewallManager::new(RuleEngine::global());
     let mut net_mon = platform::create_net_monitor();
     let mut app_history = AppHistoryTracker::load_default();
-    let mut flight_recorder =
-        FlightRecorder::new(cfg.flight_recorder_seconds, cfg.cpu_spike_threshold);
+    let mut flight_recorder = FlightRecorder::with_thresholds(
+        cfg.flight_recorder_seconds,
+        cfg.cpu_spike_threshold,
+        cfg.gpu_spike_threshold,
+    );
 
     let (cpu_sockets, l1_cache_bytes, l2_cache_bytes, l3_cache_bytes) =
         platform::read_cpu_cache_and_sockets();
     let hostname = System::host_name().unwrap_or_else(|| "localhost".to_string());
+    let mut flight_archive = FlightArchiveManager::new(
+        default_archive_dir(),
+        cfg.flight_archive_enabled,
+        cfg.flight_archive_max_days,
+        cfg.flight_archive_max_mb,
+        hostname.clone(),
+    );
     let hardware = HardwareInfo {
         os_name: System::name().unwrap_or_else(|| std::env::consts::OS.to_string()),
         os_version: System::long_os_version()
@@ -757,6 +783,7 @@ fn run_hub_loop(
         // WITHOUT forcing out-of-cadence telemetry samples (preserves exact rate & LogTimeSeries timing!).
         loop {
             if stop.load(Ordering::Relaxed) {
+                flight_archive.flush_now();
                 let _ = app_history.save();
                 return;
             }
@@ -785,6 +812,7 @@ fn run_hub_loop(
                         &last_pid_parents,
                         &mut app_history,
                         &mut flight_recorder,
+                        &mut flight_archive,
                         &mut affinity_store,
                         &mut applied_affinity_ids,
                     );
@@ -825,6 +853,8 @@ fn run_hub_loop(
                             patched.sockets_killed = firewall.sockets_killed;
                             patched.flight_recording = flight_recorder.recording;
                             patched.flight_capacity = flight_recorder.capacity();
+                            patched.flight_gpu_spike_threshold = flight_recorder.gpu_spike_threshold;
+                            patched.flight_archive = flight_archive.status();
                             patched.flight_frames = flight_recorder.snapshot_frames();
                             patched.refresh_interval_ms = cfg.refresh_interval_ms;
                             patched.user_sessions = user_sessions_cache.clone();
@@ -1924,8 +1954,24 @@ fn run_hub_loop(
             .iter()
             .filter_map(|g| g.utilization_pct)
             .reduce(f32::max);
+        let flight_gpus: Vec<FlightGpuEntry> = gpus
+            .iter()
+            .map(|g| FlightGpuEntry {
+                index: g.index,
+                name: g.name.clone(),
+                vendor: g.vendor.clone(),
+                utilization_pct: g.utilization_pct,
+                engine_3d_pct: g.engine_3d_pct,
+                engine_compute_pct: g.engine_compute_pct,
+                engine_copy_pct: g.engine_copy_pct,
+                engine_video_pct: g.engine_video_pct,
+                vram_used_bytes: g.vram_used_bytes,
+                vram_total_bytes: g.vram_total_bytes,
+                temperature_c: g.temperature_c,
+            })
+            .collect();
 
-        flight_recorder.push(FlightFrame {
+        if let Some(recorded_frame) = flight_recorder.push(FlightFrame {
             seq: 0,
             timestamp_ms: now_ms,
             cpu_pct: cpu_global,
@@ -1933,6 +1979,7 @@ fn run_hub_loop(
             ram_pct,
             ram_used_bytes: ram_used,
             top_gpu_pct,
+            gpus: flight_gpus,
             net_rx_bps: net_total_rx_bps,
             net_tx_bps: net_total_tx_bps,
             disk_read_bps: disk_total_read_bps,
@@ -1941,11 +1988,14 @@ fn run_hub_loop(
             process_count: processes.len(),
             active_rules: rules.iter().filter(|r| r.enabled && !r.is_expired()).count(),
             spikes: Vec::new(),
+            gpu_spikes: Vec::new(),
             marker_note: None,
             top_processes_cpu: top_proc_cpu,
             top_processes_net: top_proc_net,
             top_destinations: top_dest_flight,
-        });
+        }) {
+            flight_archive.on_frame(&recorded_frame);
+        }
 
         // Thermals (honest — never synthesize fake temperatures!)
         let thermals: Vec<ThermalSensor> = components
@@ -2117,6 +2167,8 @@ fn run_hub_loop(
             flight_frames: flight_recorder.snapshot_frames(),
             flight_recording: flight_recorder.recording,
             flight_capacity: flight_recorder.capacity(),
+            flight_gpu_spike_threshold: flight_recorder.gpu_spike_threshold,
+            flight_archive: flight_archive.status(),
             services: services_list,
             services_loaded,
             startup_apps: startup_list,
@@ -2133,6 +2185,7 @@ fn run_hub_loop(
             *w = Arc::new(snap);
         }
     }
+    flight_archive.flush_now();
     let _ = app_history.save();
 }
 
@@ -2154,6 +2207,7 @@ fn handle_command(
     last_pid_parents: &[(u32, Option<u32>)],
     app_history: &mut AppHistoryTracker,
     flight_recorder: &mut FlightRecorder,
+    flight_archive: &mut FlightArchiveManager,
     affinity_store: &mut AffinityRuleStore,
     applied_affinity_ids: &mut HashSet<ProcessIdentity>,
 ) -> Option<(bool, String)> {
@@ -2434,14 +2488,68 @@ fn handle_command(
             ))
         }
         HubCommand::DropFlightMarker(note) => match flight_recorder.drop_marker(note) {
-            Some(seq) => Some((true, format!("Dropped Flight Recorder marker on frame #{seq}"))),
+            Some((seq, label)) => {
+                flight_archive.on_marker_dropped(seq, &label);
+                Some((true, format!("Dropped Flight Recorder marker on frame #{seq}")))
+            }
             None => Some((false, "No recorded frame available to bookmark yet.".to_string())),
         },
+        HubCommand::SetFlightArchiveEnabled {
+            enabled,
+            max_days,
+            max_mb,
+        } => {
+            cfg.flight_archive_enabled = enabled;
+            cfg.flight_archive_max_days = max_days.clamp(1, 365);
+            cfg.flight_archive_max_mb = max_mb.clamp(20, 4096);
+            flight_archive.configure(
+                cfg.flight_archive_enabled,
+                cfg.flight_archive_max_days,
+                cfg.flight_archive_max_mb,
+            );
+            Some((
+                true,
+                if enabled {
+                    format!(
+                        "Flight Recorder archive enabled ({})",
+                        flight_archive.root().display()
+                    )
+                } else {
+                    "Flight Recorder archive paused (existing archives kept)".to_string()
+                },
+            ))
+        }
+        HubCommand::SaveFlightArchiveNow => {
+            let frames = flight_recorder.snapshot_frames();
+            match flight_archive.save_snapshot_frames(&frames) {
+                Ok(summary) => Some((
+                    true,
+                    format!(
+                        "Archived {} frame(s) ({} spikes) → {}",
+                        summary.frame_count, summary.spike_count, summary.file_name
+                    ),
+                )),
+                Err(e) => Some((false, format!("Archive snapshot failed: {e}"))),
+            }
+        }
+        HubCommand::DeleteFlightArchiveSession(file_name) => {
+            match FlightArchiveManager::delete_session(flight_archive.root(), &file_name) {
+                Ok(()) => {
+                    flight_archive.refresh_cached_stats();
+                    Some((true, format!("Deleted archived session {file_name}")))
+                }
+                Err(e) => Some((false, format!("Delete failed: {e}"))),
+            }
+        }
         HubCommand::UpdateConfig {
             refresh_ms,
             reverse_dns,
             flight_seconds,
             cpu_spike_threshold,
+            gpu_spike_threshold,
+            flight_archive_enabled,
+            flight_archive_max_days,
+            flight_archive_max_mb,
         } => {
             cfg.refresh_interval_ms = refresh_ms;
             cfg.reverse_dns_enabled = reverse_dns;
@@ -2451,9 +2559,24 @@ fn handle_command(
             } else {
                 80.0
             };
+            let safe_gpu_thresh = if gpu_spike_threshold.is_finite() {
+                gpu_spike_threshold.clamp(20.0, 99.0)
+            } else {
+                90.0
+            };
             cfg.cpu_spike_threshold = safe_thresh;
+            cfg.gpu_spike_threshold = safe_gpu_thresh;
+            cfg.flight_archive_enabled = flight_archive_enabled;
+            cfg.flight_archive_max_days = flight_archive_max_days.clamp(1, 365);
+            cfg.flight_archive_max_mb = flight_archive_max_mb.clamp(20, 4096);
             flight_recorder.set_capacity(flight_seconds);
             flight_recorder.cpu_spike_threshold = safe_thresh;
+            flight_recorder.gpu_spike_threshold = safe_gpu_thresh;
+            flight_archive.configure(
+                cfg.flight_archive_enabled,
+                cfg.flight_archive_max_days,
+                cfg.flight_archive_max_mb,
+            );
             None
         }
         HubCommand::ProcessTerminate { pid, force } => match platform::terminate_process(pid, force) {

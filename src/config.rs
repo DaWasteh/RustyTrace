@@ -1,7 +1,7 @@
 /// Configuration management for RustyTrace
 ///
 /// Handles loading, saving, and accessing application configuration.
-use crate::types::{GraphStyle, ThemeKind, TimeAxisMode};
+use crate::types::{FlightGpuDisplayMode, GraphStyle, ThemeKind, TimeAxisMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -61,6 +61,21 @@ pub struct AppConfig {
     /// CPU spike threshold (%) for Flight Recorder automatic markers
     #[serde(default = "default_cpu_spike_threshold")]
     pub cpu_spike_threshold: f32,
+    /// Per-GPU utilization spike threshold (%) for Flight Recorder automatic markers
+    #[serde(default = "default_gpu_spike_threshold")]
+    pub gpu_spike_threshold: f32,
+    /// How GPUs are rendered in Flight Recorder (`combined` overlay vs `separate` per-GPU strips)
+    #[serde(default)]
+    pub flight_gpu_display_mode: FlightGpuDisplayMode,
+    /// Opt-in local Flight Recorder archive saved in the OS Documents folder (off by default)
+    #[serde(default)]
+    pub flight_archive_enabled: bool,
+    /// Retention window (days) for archived Flight Recorder sessions & spike events
+    #[serde(default = "default_flight_archive_max_days")]
+    pub flight_archive_max_days: u32,
+    /// Maximum disk footprint (MB) for archived Flight Recorder sessions
+    #[serde(default = "default_flight_archive_max_mb")]
+    pub flight_archive_max_mb: u32,
     /// Per-view graph display style overrides (all default to `TmogOscilloscope`)
     #[serde(default)]
     pub dashboard_graph_style: GraphStyle,
@@ -117,6 +132,15 @@ fn default_flight_recorder_secs() -> usize {
 fn default_cpu_spike_threshold() -> f32 {
     80.0
 }
+fn default_gpu_spike_threshold() -> f32 {
+    90.0
+}
+fn default_flight_archive_max_days() -> u32 {
+    14
+}
+fn default_flight_archive_max_mb() -> u32 {
+    250
+}
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -138,6 +162,11 @@ impl Default for AppConfig {
             show_listening_sockets: false,
             show_loopback: false,
             cpu_spike_threshold: default_cpu_spike_threshold(),
+            gpu_spike_threshold: default_gpu_spike_threshold(),
+            flight_gpu_display_mode: FlightGpuDisplayMode::Combined,
+            flight_archive_enabled: false,
+            flight_archive_max_days: default_flight_archive_max_days(),
+            flight_archive_max_mb: default_flight_archive_max_mb(),
             dashboard_graph_style: GraphStyle::TmogOscilloscope,
             performance_graph_style: GraphStyle::TmogOscilloscope,
             flight_graph_style: GraphStyle::TmogOscilloscope,
@@ -195,6 +224,13 @@ impl AppConfig {
         } else {
             80.0
         };
+        self.gpu_spike_threshold = if self.gpu_spike_threshold.is_finite() {
+            self.gpu_spike_threshold.clamp(20.0, 99.0)
+        } else {
+            90.0
+        };
+        self.flight_archive_max_days = self.flight_archive_max_days.clamp(1, 365);
+        self.flight_archive_max_mb = self.flight_archive_max_mb.clamp(20, 4096);
         self.refresh_interval_ms = self.refresh_interval_ms.clamp(100, 10_000);
         self.target_fps = self.target_fps.clamp(5, 240);
         self.flight_recorder_seconds = self.flight_recorder_seconds.clamp(60, 86_400);

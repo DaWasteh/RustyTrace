@@ -194,6 +194,7 @@ fn test_live_blocklist_rules_flight_and_rtrace_roundtrip() {
             ram_pct: 40.0,
             ram_used_bytes: 8_000_000_000,
             top_gpu_pct: if i == 6 { Some(96.0) } else { Some(12.0) },
+            gpus: Vec::new(),
             net_rx_bps: 1000.0,
             net_tx_bps: 500.0,
             disk_read_bps: if i == 6 { 120_000_000.0 } else { 1_000_000.0 },
@@ -202,13 +203,14 @@ fn test_live_blocklist_rules_flight_and_rtrace_roundtrip() {
             process_count: 100,
             active_rules: 2,
             spikes: Vec::new(),
+            gpu_spikes: Vec::new(),
             marker_note: None,
             top_processes_cpu: Vec::new(),
             top_processes_net: Vec::new(),
             top_destinations: Vec::new(),
         });
     }
-    let marked_seq = rec.drop_marker("E2E Live Bookmark".into()).unwrap();
+    let (marked_seq, _) = rec.drop_marker("E2E Live Bookmark".into()).unwrap();
     let frames = rec.snapshot_frames();
     let last = frames.last().unwrap();
     assert_eq!(last.seq, marked_seq);

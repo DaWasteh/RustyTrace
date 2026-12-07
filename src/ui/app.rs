@@ -220,6 +220,7 @@ struct CaptureTourState {
     stage_since: Instant,
     orig_theme: ThemeKind,
     orig_tc_theme: TricorderThemeMode,
+    orig_flight_gpu_mode: crate::types::FlightGpuDisplayMode,
 }
 
 impl RustyTraceApp {
@@ -282,6 +283,7 @@ impl RustyTraceApp {
 
         let tricorder_state = TricorderViewState::new();
         let orig_tc_theme = tricorder_state.config.theme_mode();
+        let orig_flight_gpu_mode = config.flight_gpu_display_mode;
         let capture_tour = capture_tour_dir.map(|dir| {
             let _ = std::fs::create_dir_all(&dir);
             CaptureTourState {
@@ -324,12 +326,18 @@ impl RustyTraceApp {
                     ("35_settings_about_uptodate_dark", NavView::Dashboard, ThemeKind::ObsidianDark, false),
                     ("36_settings_about_update_dark", NavView::Dashboard, ThemeKind::ObsidianDark, false),
                     ("37_settings_about_update_light", NavView::Dashboard, ThemeKind::DaylightLight, false),
+                    ("38_flight_gpu_combined_dark", NavView::FlightRecorder, ThemeKind::ObsidianDark, false),
+                    ("39_flight_gpu_separate_dark", NavView::FlightRecorder, ThemeKind::ObsidianDark, false),
+                    ("40_flight_gpu_separate_light", NavView::FlightRecorder, ThemeKind::DaylightLight, false),
+                    ("41_flight_archive_dark", NavView::FlightRecorder, ThemeKind::ObsidianDark, false),
+                    ("42_flight_archive_light", NavView::FlightRecorder, ThemeKind::DaylightLight, false),
                 ],
                 index: 0,
                 stage: 0,
                 stage_since: Instant::now(),
                 orig_theme,
                 orig_tc_theme,
+                orig_flight_gpu_mode,
             }
         });
 
@@ -994,7 +1002,70 @@ impl RustyTraceApp {
                                     .suffix("%"),
                                 );
                                 ui.end_row();
+
+                                ui.label("GPU Spike Marker (%)");
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.config.gpu_spike_threshold,
+                                        30.0..=98.0,
+                                    )
+                                    .suffix("%"),
+                                );
+                                ui.end_row();
+
+                                ui.label("Flight Recorder GPUs");
+                                ui.horizontal(|ui| {
+                                    for &gm in crate::types::FlightGpuDisplayMode::ALL {
+                                        ui.selectable_value(
+                                            &mut self.config.flight_gpu_display_mode,
+                                            gm,
+                                            gm.label(),
+                                        )
+                                        .on_hover_text(gm.description());
+                                    }
+                                });
+                                ui.end_row();
                             });
+
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.config.flight_archive_enabled,
+                            "Archive Flight Recorder sessions & spike events in Documents",
+                        )
+                        .on_hover_text(
+                            "Opt-in local archive saved to your OS Documents folder (RustyTrace/FlightRecorderArchive) for later debugging.",
+                        );
+                        ui.indent("settings_flight_archive_indent", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Retention:");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.config.flight_archive_max_days)
+                                        .range(1..=365)
+                                        .suffix(" days"),
+                                );
+                                ui.label("Max size:");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.config.flight_archive_max_mb)
+                                        .range(20..=4096)
+                                        .speed(10.0)
+                                        .suffix(" MB"),
+                                );
+                                let arch_dir =
+                                    crate::telemetry::flight_recorder::default_archive_dir();
+                                if ui.small_button("Open Folder").clicked() {
+                                    let _ = crate::platform::open_folder_in_file_manager(&arch_dir);
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Path: {}",
+                                    crate::telemetry::flight_recorder::default_archive_dir()
+                                        .display()
+                                ))
+                                .font(mono(9.0))
+                                .color(p.text_dim),
+                            );
+                        });
 
                         ui.add_space(6.0);
                         ui.checkbox(
@@ -1581,6 +1652,10 @@ impl RustyTraceApp {
                         reverse_dns: self.config.reverse_dns_enabled,
                         flight_seconds: self.config.flight_recorder_seconds,
                         cpu_spike_threshold: self.config.cpu_spike_threshold,
+                        gpu_spike_threshold: self.config.gpu_spike_threshold,
+                        flight_archive_enabled: self.config.flight_archive_enabled,
+                        flight_archive_max_days: self.config.flight_archive_max_days,
+                        flight_archive_max_mb: self.config.flight_archive_max_mb,
                     });
                     let toast_msg = if need_auto_sync
                         && self.settings_autostart.enabled
@@ -2613,6 +2688,10 @@ impl eframe::App for RustyTraceApp {
                                 reverse_dns: self.config.reverse_dns_enabled,
                                 flight_seconds: self.config.flight_recorder_seconds,
                                 cpu_spike_threshold: self.config.cpu_spike_threshold,
+                                gpu_spike_threshold: self.config.gpu_spike_threshold,
+                                flight_archive_enabled: self.config.flight_archive_enabled,
+                                flight_archive_max_days: self.config.flight_archive_max_days,
+                                flight_archive_max_mb: self.config.flight_archive_max_mb,
                             });
                         }
 
@@ -3160,8 +3239,7 @@ impl eframe::App for RustyTraceApp {
                         &snap,
                         &self.hub,
                         &mut self.flight_state,
-                        &mut self.config.flight_graph_style,
-                        &mut self.config.time_axis_mode,
+                        &mut self.config,
                     ) {
                         let _ = self.config.save();
                     }
@@ -3345,6 +3423,7 @@ impl RustyTraceApp {
             tour.stage_since = Instant::now();
             if tour.index >= tour.steps.len() {
                 self.config.theme = tour.orig_theme;
+                self.config.flight_gpu_display_mode = tour.orig_flight_gpu_mode;
                 self.palette = ThemePalette::from_kind(tour.orig_theme);
                 apply_palette(ctx, &self.palette);
                 self.last_applied_theme = Some(tour.orig_theme);
@@ -3588,6 +3667,127 @@ impl RustyTraceApp {
                     },
                 );
             }
+            "38_flight_gpu_combined_dark" => {
+                self.config.flight_gpu_display_mode = crate::types::FlightGpuDisplayMode::Combined;
+                self.flight_state.archive_panel_open = false;
+                self.flight_state.archived_replay = None;
+            }
+            "39_flight_gpu_separate_dark" | "40_flight_gpu_separate_light" => {
+                self.config.flight_gpu_display_mode = crate::types::FlightGpuDisplayMode::Separate;
+                self.flight_state.archive_panel_open = false;
+                self.flight_state.archived_replay = None;
+            }
+            "41_flight_archive_dark" | "42_flight_archive_light" => {
+                self.config.flight_gpu_display_mode = crate::types::FlightGpuDisplayMode::Combined;
+                self.flight_state.archive_panel_open = true;
+                self.flight_state.archive_loaded_once = true;
+                self.flight_state.archive_tab = if step_name.ends_with("_light") {
+                    crate::ui::flight_recorder_view::ArchiveTab::SpikeEvents
+                } else {
+                    crate::ui::flight_recorder_view::ArchiveTab::Sessions
+                };
+                if self.flight_state.archive_sessions.is_empty() {
+                    let now_ms = crate::types::current_timestamp_ms();
+                    self.flight_state.archive_sessions = vec![
+                        crate::telemetry::flight_recorder::FlightArchiveSessionSummary {
+                            file_name: "flight_20261207_181500_workstation.rtflight.json".into(),
+                            started_ms: now_ms.saturating_sub(1_800_000),
+                            ended_ms: now_ms.saturating_sub(120_000),
+                            hostname: "WORKSTATION".into(),
+                            frame_count: 1680,
+                            file_size_bytes: 2_480_120,
+                            spike_count: 4,
+                            marker_count: 1,
+                            peak_cpu_pct: 94.2,
+                            peak_ram_pct: 81.5,
+                            gpu_peaks: vec![
+                                crate::telemetry::flight_recorder::FlightGpuPeakSummary {
+                                    gpu_index: 0,
+                                    gpu_name: "AMD Radeon RX 9070 XT".into(),
+                                    vendor: "AMD".into(),
+                                    peak_util_pct: 97.4,
+                                    avg_util_pct: 41.2,
+                                    peak_vram_pct: Some(89.5),
+                                    peak_temp_c: Some(68.0),
+                                    spike_count: 3,
+                                    load_spike_count: 3,
+                                    vram_spike_count: 0,
+                                    peak_frame_idx: 420,
+                                },
+                                crate::telemetry::flight_recorder::FlightGpuPeakSummary {
+                                    gpu_index: 1,
+                                    gpu_name: "AMD Radeon AI PRO R9700".into(),
+                                    vendor: "AMD".into(),
+                                    peak_util_pct: 93.1,
+                                    avg_util_pct: 52.0,
+                                    peak_vram_pct: Some(96.8),
+                                    peak_temp_c: Some(64.0),
+                                    spike_count: 2,
+                                    load_spike_count: 1,
+                                    vram_spike_count: 1,
+                                    peak_frame_idx: 812,
+                                },
+                            ],
+                        },
+                    ];
+                }
+                if self.flight_state.archive_spike_events.is_empty() {
+                    let now_ms = crate::types::current_timestamp_ms();
+                    self.flight_state.archive_spike_events = vec![
+                        crate::telemetry::flight_recorder::FlightSpikeLogEntry {
+                            timestamp_ms: now_ms.saturating_sub(360_000),
+                            session_file: "flight_20261207_181500_workstation.rtflight.json".into(),
+                            frame_seq: 812,
+                            cpu_pct: 58.0,
+                            ram_pct: 79.4,
+                            net_rx_bps: 1_250_000.0,
+                            net_tx_bps: 180_000.0,
+                            disk_read_bps: 0.0,
+                            disk_write_bps: 0.0,
+                            spikes: vec![crate::telemetry::flight_recorder::SpikeKind::GpuSpike],
+                            gpu_spikes: vec![
+                                crate::telemetry::flight_recorder::GpuSpikeEvent {
+                                    gpu_index: 1,
+                                    gpu_name: "Radeon AI PRO R9700".into(),
+                                    utilization_pct: 93.1,
+                                    vram_pct: Some(96.8),
+                                    kind: crate::telemetry::flight_recorder::GpuSpikeReason::VramHigh,
+                                },
+                            ],
+                            marker_note: Some("LLM batch inference".into()),
+                            top_cpu_process: Some("llama-server.exe (8412) 41.2%".into()),
+                            top_net_process: None,
+                        },
+                        crate::telemetry::flight_recorder::FlightSpikeLogEntry {
+                            timestamp_ms: now_ms.saturating_sub(610_000),
+                            session_file: "flight_20261207_181500_workstation.rtflight.json".into(),
+                            frame_seq: 420,
+                            cpu_pct: 94.2,
+                            ram_pct: 74.0,
+                            net_rx_bps: 420_000.0,
+                            net_tx_bps: 90_000.0,
+                            disk_read_bps: 0.0,
+                            disk_write_bps: 0.0,
+                            spikes: vec![
+                                crate::telemetry::flight_recorder::SpikeKind::CpuSpike,
+                                crate::telemetry::flight_recorder::SpikeKind::GpuSpike,
+                            ],
+                            gpu_spikes: vec![
+                                crate::telemetry::flight_recorder::GpuSpikeEvent {
+                                    gpu_index: 0,
+                                    gpu_name: "RX 9070 XT".into(),
+                                    utilization_pct: 97.4,
+                                    vram_pct: Some(89.5),
+                                    kind: crate::telemetry::flight_recorder::GpuSpikeReason::LoadHigh,
+                                },
+                            ],
+                            marker_note: None,
+                            top_cpu_process: Some("shader_compile.exe (3104) 72.5%".into()),
+                            top_net_process: None,
+                        },
+                    ];
+                }
+            }
             _ => {}
         }
 
@@ -3612,6 +3812,7 @@ impl RustyTraceApp {
             if tour.index >= tour.steps.len() {
                 // Restore original themes so capture-tour timeouts never overwrite user config.
                 self.config.theme = tour.orig_theme;
+                self.config.flight_gpu_display_mode = tour.orig_flight_gpu_mode;
                 self.palette = ThemePalette::from_kind(tour.orig_theme);
                 apply_palette(ctx, &self.palette);
                 self.tricorder_state.config.set_theme_mode(tour.orig_tc_theme);

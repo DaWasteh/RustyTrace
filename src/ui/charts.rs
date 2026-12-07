@@ -1,12 +1,12 @@
 //! Precision-instrumentation vector charts, sparklines, badges, treemaps, and formatters.
 use crate::platform::CoreKind;
 use crate::telemetry::disk_analyzer::DiskItem;
-use crate::telemetry::flight_recorder::{FlightFrame, SpikeKind};
+use crate::telemetry::flight_recorder::{FlightFrame, GpuSpikeReason, SpikeKind};
 use crate::telemetry::history::{
     format_age_short, format_span_label, log_age_to_u, pick_time_ticks, u_to_log_age,
     LogSeriesSnapshot, PlotPoint, ProjectedSeries,
 };
-use crate::types::{GraphStyle, TimeAxisMode};
+use crate::types::{FlightGpuDisplayMode, GraphStyle, TimeAxisMode};
 use crate::ui::theme::{best_text_on, blend_over, ensure_contrast, mono, prop, with_alpha, ThemePalette};
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
 
@@ -3654,8 +3654,24 @@ pub fn core_tile_log(
     ));
 }
 
+/// Distinct high-contrast color per GPU index inside Flight Recorder charts (avoiding CPU/RAM/Net hues).
+pub fn flight_gpu_color(p: &ThemePalette, gpu_idx: usize) -> Color32 {
+    match gpu_idx % 4 {
+        0 => p.cyan,
+        1 => p.orange,
+        2 => if p.is_light {
+            Color32::from_rgb(176, 32, 114)
+        } else {
+            Color32::from_rgb(255, 108, 184)
+        },
+        _ => p.amber,
+    }
+}
+
 /// Interactive Flight Recorder rewind scrubber supporting BOTH TMOG `Logarithmic` compressed
-/// time-axis (peak-preserving!) and `Linear` mode, with polyline decimation and `net_max` scale badge.
+/// time-axis (peak-preserving!) and `Linear` mode, optional multi-GPU overlay (`Combined`)
+/// or clean CPU/RAM/Net view (`Separate`), per-GPU spike markers, and hover readout.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_flight_timeline_log(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -3664,6 +3680,8 @@ pub fn draw_flight_timeline_log(
     height: f32,
     style: GraphStyle,
     mode: TimeAxisMode,
+    gpu_display: FlightGpuDisplayMode,
+    gpu_list: &[(usize, String, bool)],
 ) -> bool {
     let w = ui.available_width().max(200.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click_and_drag());
@@ -3708,7 +3726,7 @@ pub fn draw_flight_timeline_log(
 
     // Build peak-preserving decimated ProjectedSeries so even 7,200 frames stay silky @ 60Hz!
     let cols = (plot.width() * 0.55).round().clamp(32.0, 420.0) as usize;
-    let build_proj = |extract: fn(&FlightFrame) -> f32| -> ProjectedSeries {
+    let build_proj = |extract: &dyn Fn(&FlightFrame) -> f32| -> ProjectedSeries {
         let mut pts: Vec<PlotPoint> = Vec::with_capacity(frames.len().min(cols + 2));
         let mut last_col: Option<usize> = None;
         let mut vpeak = 0.0_f32;
@@ -3762,10 +3780,32 @@ pub fn draw_flight_timeline_log(
         }
     };
 
-    let cpu_proj = build_proj(|f| f.cpu_pct);
-    let ram_proj = build_proj(|f| f.ram_pct);
-    let net_proj = build_proj(|f| (f.net_rx_bps + f.net_tx_bps) as f32);
+    let cpu_proj = build_proj(&|f| f.cpu_pct);
+    let ram_proj = build_proj(&|f| f.ram_pct);
+    let net_proj = build_proj(&|f| (f.net_rx_bps + f.net_tx_bps) as f32);
     let net_max = nice_upper_bound(net_proj.visible_peak).max(1024.0);
+
+    let overlay_gpus: Vec<(usize, &str, ProjectedSeries)> = if gpu_display == FlightGpuDisplayMode::Combined {
+        gpu_list
+            .iter()
+            .filter(|(_, _, vis)| *vis)
+            .map(|(gi, name, _)| {
+                let target_idx = *gi;
+                let proj = build_proj(&|f: &FlightFrame| {
+                    if let Some(g) = f.gpu_by_index(target_idx) {
+                        g.utilization_pct.unwrap_or(0.0)
+                    } else if target_idx == 0 && f.gpus.is_empty() {
+                        f.top_gpu_pct.unwrap_or(0.0)
+                    } else {
+                        0.0
+                    }
+                });
+                (target_idx, name.as_str(), proj)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let pct_fmt = |v: f32| format!("{v:.0}%");
     paint_log_plot_grid(
@@ -3783,6 +3823,7 @@ pub fn draw_flight_timeline_log(
         Some(&pct_fmt),
     );
 
+    let total_series = 3 + overlay_gpus.len();
     if frames.len() >= 2 {
         paint_projected_series_styled(
             &painter,
@@ -3795,9 +3836,9 @@ pub fn draw_flight_timeline_log(
                 is_light: p.is_light,
                 crt_glow: p.crt_glow,
                 stroke_width: 1.25,
-                fill_alpha: 38,
+                fill_alpha: 34,
                 show_endpoint_dot: false,
-                series_slot: (0, 3),
+                series_slot: (0, total_series),
                 avg_primary: false,
             },
         );
@@ -3814,7 +3855,7 @@ pub fn draw_flight_timeline_log(
                 stroke_width: 1.35,
                 fill_alpha: 0,
                 show_endpoint_dot: false,
-                series_slot: (1, 3),
+                series_slot: (1, total_series),
                 avg_primary: false,
             },
         );
@@ -3829,12 +3870,32 @@ pub fn draw_flight_timeline_log(
                 is_light: p.is_light,
                 crt_glow: p.crt_glow,
                 stroke_width: 1.85,
-                fill_alpha: 60,
+                fill_alpha: 56,
                 show_endpoint_dot: false,
-                series_slot: (2, 3),
+                series_slot: (2, total_series),
                 avg_primary: false,
             },
         );
+        for (slot, (gi, _, gproj)) in overlay_gpus.iter().enumerate() {
+            let gcol = flight_gpu_color(p, *gi);
+            paint_projected_series_styled(
+                &painter,
+                plot,
+                gproj,
+                100.0,
+                gcol,
+                style,
+                SeriesOpts {
+                    is_light: p.is_light,
+                    crt_glow: p.crt_glow,
+                    stroke_width: 1.75,
+                    fill_alpha: 24,
+                    show_endpoint_dot: false,
+                    series_slot: (3 + slot, total_series),
+                    avg_primary: false,
+                },
+            );
+        }
     }
 
     // Spike & manual bookmark markers along top edge (mapped on exact same time axis!)
@@ -3847,13 +3908,20 @@ pub fn draw_flight_timeline_log(
             );
             painter.circle_filled(Pos2::new(x, plot.min.y + 4.0), 3.0, p.cyan);
         }
-        if f.spikes.is_empty() {
+        let show_gpu_spike_here = gpu_display == FlightGpuDisplayMode::Combined
+            && (!f.gpu_spikes.is_empty() || f.spikes.contains(&SpikeKind::GpuSpike));
+        let has_non_gpu_spike = f.spikes.iter().any(|s| *s != SpikeKind::GpuSpike);
+        if !has_non_gpu_spike && !show_gpu_spike_here {
             continue;
         }
         let scol = if f.spikes.contains(&SpikeKind::CpuSpike) {
             p.red
-        } else if f.spikes.contains(&SpikeKind::GpuSpike) {
-            p.cyan
+        } else if show_gpu_spike_here {
+            if let Some(first_gs) = f.gpu_spikes.first() {
+                flight_gpu_color(p, first_gs.gpu_index)
+            } else {
+                p.cyan
+            }
         } else if f.spikes.contains(&SpikeKind::DiskBurst) {
             p.orange
         } else if f.spikes.contains(&SpikeKind::NetworkBurst) {
@@ -3869,32 +3937,36 @@ pub fn draw_flight_timeline_log(
     }
 
     // Interactive scrubbing (logarithmic-aware!)
+    let resolve_idx_at_x = |pos_x: f32| -> usize {
+        let frac = ((pos_x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+        match mode {
+            TimeAxisMode::Linear => {
+                ((frac * (frames.len().saturating_sub(1)) as f32).round() as usize)
+                    .min(frames.len() - 1)
+            }
+            TimeAxisMode::Logarithmic => {
+                let target_age_ms = (u_to_log_age(frac, span_secs, knee) * 1000.0).round() as u64;
+                let target_ts = last_ms.saturating_sub(target_age_ms);
+                let p_idx = frames.partition_point(|f| f.timestamp_ms < target_ts);
+                if p_idx == 0 {
+                    0
+                } else if p_idx >= frames.len() {
+                    frames.len() - 1
+                } else if target_ts.saturating_sub(frames[p_idx - 1].timestamp_ms)
+                    <= frames[p_idx].timestamp_ms.saturating_sub(target_ts)
+                {
+                    p_idx - 1
+                } else {
+                    p_idx
+                }
+            }
+        }
+    };
+
     let mut scrubbed = false;
     if resp.clicked() || resp.dragged() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let frac = ((pos.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
-            *selected_idx = match mode {
-                TimeAxisMode::Linear => {
-                    ((frac * (frames.len().saturating_sub(1)) as f32).round() as usize)
-                        .min(frames.len() - 1)
-                }
-                TimeAxisMode::Logarithmic => {
-                    let target_age_ms = (u_to_log_age(frac, span_secs, knee) * 1000.0).round() as u64;
-                    let target_ts = last_ms.saturating_sub(target_age_ms);
-                    let p_idx = frames.partition_point(|f| f.timestamp_ms < target_ts);
-                    if p_idx == 0 {
-                        0
-                    } else if p_idx >= frames.len() {
-                        frames.len() - 1
-                    } else if target_ts.saturating_sub(frames[p_idx - 1].timestamp_ms)
-                        <= frames[p_idx].timestamp_ms.saturating_sub(target_ts)
-                    {
-                        p_idx - 1
-                    } else {
-                        p_idx
-                    }
-                }
-            };
+            *selected_idx = resolve_idx_at_x(pos.x);
             scrubbed = true;
         }
     }
@@ -3908,14 +3980,29 @@ pub fn draw_flight_timeline_log(
     );
     painter.circle_filled(Pos2::new(px, plot.max.y), 4.5, p.amber);
 
-    // Legend + net scale readout
-    painter.text(
-        Pos2::new(rect.min.x + 10.0, rect.min.y + 4.0),
-        Align2::LEFT_TOP,
-        "● CPU %   ● RAM %   ● Net (auto)   ● Spikes",
-        mono(10.0),
-        p.text_muted,
-    );
+    // Color-coded Legend (CPU, RAM, Net + overlaid GPUs in Combined mode)
+    let right_reserved = 185.0;
+    let max_legend_x = (rect.max.x - right_reserved).max(rect.min.x + 120.0);
+    let mut lx = rect.min.x + 10.0;
+    let ly = rect.min.y + 10.0;
+    let mut draw_legend_item = |col: Color32, text: &str| {
+        let g = painter.layout_no_wrap(text.to_string(), mono(9.8), p.text_muted);
+        let item_w = 10.0 + g.size().x + 10.0;
+        if lx + item_w > max_legend_x {
+            return;
+        }
+        painter.circle_filled(Pos2::new(lx + 3.0, ly), 3.0, col);
+        painter.galley(Pos2::new(lx + 9.0, rect.min.y + 4.0), g, p.text_muted);
+        lx += item_w;
+    };
+    draw_legend_item(p.accent, "CPU %");
+    draw_legend_item(p.purple, "RAM %");
+    draw_legend_item(p.green, "Net");
+    for (gi, gname, _) in &overlay_gpus {
+        let short: String = gname.chars().take(14).collect();
+        draw_legend_item(flight_gpu_color(p, *gi), &format!("GPU {gi} {short}"));
+    }
+
     painter.text(
         Pos2::new(rect.max.x - 10.0, rect.min.y + 4.5),
         Align2::RIGHT_TOP,
@@ -3954,6 +4041,388 @@ pub fn draw_flight_timeline_log(
             mono(9.3),
             p.text_dim,
         );
+    }
+
+    // Hover crosshair + instant multi-metric & multi-GPU readout
+    if let Some(hover) = resp.hover_pos() {
+        if plot.contains(hover) && !resp.dragged() {
+            let h_idx = resolve_idx_at_x(hover.x);
+            let hf = &frames[h_idx];
+            let hx = plot.min.x + frame_u(hf.timestamp_ms, h_idx) * plot.width();
+            painter.line_segment(
+                [Pos2::new(hx, plot.min.y), Pos2::new(hx, plot.max.y)],
+                Stroke::new(1.0_f32, with_alpha(p.text_muted, 150)),
+            );
+            let mut parts = vec![
+                format_time_hms(hf.timestamp_ms),
+                format!("CPU {:.0}%", hf.cpu_pct),
+                format!("RAM {:.0}%", hf.ram_pct),
+            ];
+            if gpu_display == FlightGpuDisplayMode::Combined {
+                for g in &hf.gpus {
+                    if let Some(u) = g.utilization_pct {
+                        parts.push(format!("GPU{} {:.0}%", g.index, u));
+                    }
+                }
+            }
+            if !hf.gpu_spikes.is_empty() {
+                let s: Vec<String> = hf.gpu_spikes.iter().map(|s| s.badge_label()).collect();
+                parts.push(format!("SPIKE: {}", s.join(", ")));
+            }
+            paint_inline_tooltip(
+                &painter,
+                plot,
+                Pos2::new(hx, plot.min.y + 18.0),
+                &parts.join(" · "),
+                p,
+            );
+        }
+    }
+
+    scrubbed
+}
+
+/// Synchronized dedicated per-GPU Flight Recorder timeline strip (`Separate` mode).
+/// Plots Utilization % (primary) + VRAM % (secondary), dashed spike threshold line,
+/// per-GPU spike markers (`Load` / `Burst` / `VRAM`), and scrubs the shared `selected_idx`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_flight_gpu_strip_log(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    frames: &[FlightFrame],
+    gpu_index: usize,
+    selected_idx: &mut usize,
+    height: f32,
+    style: GraphStyle,
+    mode: TimeAxisMode,
+    gpu_spike_threshold: f32,
+) -> bool {
+    let w = ui.available_width().max(200.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, Rounding::same(6.0), p.chart_bg);
+    painter.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, p.border));
+
+    if frames.is_empty() {
+        return false;
+    }
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.min.x + 8.0, rect.min.y + 18.0),
+        Pos2::new(rect.max.x - 8.0, rect.max.y - 14.0),
+    );
+
+    let first_ms = frames.first().unwrap().timestamp_ms;
+    let last_ms = frames.last().unwrap().timestamp_ms.max(first_ms);
+    let span_secs = ((last_ms.saturating_sub(first_ms)) as f32 / 1000.0).max(1.0);
+    let knee = TMOG_LOG_KNEE_SECS;
+    let gcol = flight_gpu_color(p, gpu_index);
+
+    let frame_u = |ts_ms: u64, idx: usize| -> f32 {
+        if frames.len() <= 1 {
+            return 1.0;
+        }
+        match mode {
+            TimeAxisMode::Logarithmic => {
+                let age = last_ms.saturating_sub(ts_ms) as f32 / 1000.0;
+                log_age_to_u(age, span_secs, knee)
+            }
+            TimeAxisMode::Linear => idx as f32 / (frames.len() - 1) as f32,
+        }
+    };
+
+    let cols = (plot.width() * 0.55).round().clamp(32.0, 420.0) as usize;
+    let build_proj = |extract: &dyn Fn(&FlightFrame) -> f32| -> ProjectedSeries {
+        let mut pts: Vec<PlotPoint> = Vec::with_capacity(frames.len().min(cols + 2));
+        let mut last_col: Option<usize> = None;
+        let mut vpeak = 0.0_f32;
+        let mut has_comp = false;
+        for (i, f) in frames.iter().enumerate() {
+            let v = extract(f);
+            let v = if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 };
+            if v > vpeak {
+                vpeak = v;
+            }
+            let age = last_ms.saturating_sub(f.timestamp_ms) as f32 / 1000.0;
+            let u = frame_u(f.timestamp_ms, i);
+            let col = ((u * (cols - 1) as f32).round() as usize).min(cols - 1);
+            if last_col == Some(col) {
+                if let Some(prev) = pts.last_mut() {
+                    let tot = prev.count + 1;
+                    prev.avg = (prev.avg * prev.count as f32 + v) / tot as f32;
+                    prev.min = prev.min.min(v);
+                    prev.max = prev.max.max(v);
+                    prev.count = tot;
+                    prev.age_old_secs = prev.age_old_secs.max(age);
+                    prev.age_new_secs = prev.age_new_secs.min(age);
+                    prev.u = u;
+                    if (prev.max - prev.avg) > 0.1 {
+                        has_comp = true;
+                    }
+                    continue;
+                }
+            }
+            last_col = Some(col);
+            pts.push(PlotPoint {
+                u,
+                min: v,
+                avg: v,
+                max: v,
+                count: 1,
+                age_old_secs: age,
+                age_new_secs: age,
+            });
+        }
+        ProjectedSeries {
+            points: pts,
+            mode,
+            display_span_secs: span_secs,
+            recorded_span_secs: span_secs,
+            knee_secs: knee,
+            visible_peak: vpeak,
+            all_time_peak: vpeak,
+            has_compression: has_comp,
+            total_samples: frames.len() as u64,
+        }
+    };
+
+    let util_proj = build_proj(&|f: &FlightFrame| {
+        if let Some(g) = f.gpu_by_index(gpu_index) {
+            g.utilization_pct.unwrap_or(0.0)
+        } else if gpu_index == 0 && f.gpus.is_empty() {
+            f.top_gpu_pct.unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    });
+    let has_vram = frames
+        .iter()
+        .any(|f| f.gpu_by_index(gpu_index).and_then(|g| g.vram_pct()).is_some());
+    let vram_proj = if has_vram {
+        Some(build_proj(&|f: &FlightFrame| {
+            f.gpu_by_index(gpu_index)
+                .and_then(|g| g.vram_pct())
+                .unwrap_or(0.0)
+        }))
+    } else {
+        None
+    };
+
+    let pct_fmt = |v: f32| format!("{v:.0}%");
+    paint_log_plot_grid(
+        &painter,
+        plot,
+        p.grid,
+        p.text_dim,
+        style,
+        mode,
+        span_secs,
+        knee,
+        false,
+        None,
+        Some(100.0),
+        Some(&pct_fmt),
+    );
+
+    // Dashed spike threshold guideline
+    let thresh = gpu_spike_threshold.clamp(20.0, 99.0);
+    let ty = plot.max.y - (thresh / 100.0) * plot.height();
+    let dash_col = with_alpha(p.red, if p.is_light { 125 } else { 110 });
+    let mut dx = plot.min.x;
+    while dx < plot.max.x {
+        let x2 = (dx + 5.0).min(plot.max.x);
+        painter.line_segment(
+            [Pos2::new(dx, ty), Pos2::new(x2, ty)],
+            Stroke::new(0.9_f32, dash_col),
+        );
+        dx += 9.0;
+    }
+
+    if frames.len() >= 2 {
+        if let Some(ref vp) = vram_proj {
+            paint_projected_series_styled(
+                &painter,
+                plot,
+                vp,
+                100.0,
+                with_alpha(p.purple, 200),
+                style,
+                SeriesOpts {
+                    is_light: p.is_light,
+                    crt_glow: false,
+                    stroke_width: 1.25,
+                    fill_alpha: 0,
+                    show_endpoint_dot: false,
+                    series_slot: (0, 2),
+                    avg_primary: false,
+                },
+            );
+        }
+        paint_projected_series_styled(
+            &painter,
+            plot,
+            &util_proj,
+            100.0,
+            gcol,
+            style,
+            SeriesOpts {
+                is_light: p.is_light,
+                crt_glow: p.crt_glow,
+                stroke_width: 1.8,
+                fill_alpha: 54,
+                show_endpoint_dot: false,
+                series_slot: (1, 2),
+                avg_primary: false,
+            },
+        );
+    }
+
+    // Per-GPU spike markers on this strip
+    for (i, f) in frames.iter().enumerate() {
+        let mut gpu_ev: Option<GpuSpikeReason> = None;
+        for sp in &f.gpu_spikes {
+            if sp.gpu_index == gpu_index {
+                gpu_ev = Some(match gpu_ev {
+                    Some(GpuSpikeReason::LoadHigh) => GpuSpikeReason::LoadHigh,
+                    _ => sp.kind,
+                });
+            }
+        }
+        if gpu_ev.is_none()
+            && gpu_index == 0
+            && f.gpus.is_empty()
+            && f.spikes.contains(&SpikeKind::GpuSpike)
+        {
+            gpu_ev = Some(GpuSpikeReason::LoadHigh);
+        }
+        let Some(reason) = gpu_ev else {
+            continue;
+        };
+        let x = plot.min.x + frame_u(f.timestamp_ms, i) * plot.width();
+        let scol = match reason {
+            GpuSpikeReason::LoadHigh => p.red,
+            GpuSpikeReason::VramHigh => p.purple,
+            GpuSpikeReason::LoadBurst => p.amber,
+        };
+        painter.line_segment(
+            [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
+            Stroke::new(1.0_f32, with_alpha(scol, 90)),
+        );
+        painter.circle_filled(Pos2::new(x, plot.min.y - 3.5), 2.8, scol);
+    }
+
+    let resolve_idx_at_x = |pos_x: f32| -> usize {
+        let frac = ((pos_x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+        match mode {
+            TimeAxisMode::Linear => {
+                ((frac * (frames.len().saturating_sub(1)) as f32).round() as usize)
+                    .min(frames.len() - 1)
+            }
+            TimeAxisMode::Logarithmic => {
+                let target_age_ms = (u_to_log_age(frac, span_secs, knee) * 1000.0).round() as u64;
+                let target_ts = last_ms.saturating_sub(target_age_ms);
+                let p_idx = frames.partition_point(|f| f.timestamp_ms < target_ts);
+                if p_idx == 0 {
+                    0
+                } else if p_idx >= frames.len() {
+                    frames.len() - 1
+                } else if target_ts.saturating_sub(frames[p_idx - 1].timestamp_ms)
+                    <= frames[p_idx].timestamp_ms.saturating_sub(target_ts)
+                {
+                    p_idx - 1
+                } else {
+                    p_idx
+                }
+            }
+        }
+    };
+
+    let mut scrubbed = false;
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            *selected_idx = resolve_idx_at_x(pos.x);
+            scrubbed = true;
+        }
+    }
+
+    // Synchronized playhead
+    let clamped = (*selected_idx).min(frames.len() - 1);
+    let px = plot.min.x + frame_u(frames[clamped].timestamp_ms, clamped) * plot.width();
+    painter.line_segment(
+        [Pos2::new(px, rect.min.y + 14.0), Pos2::new(px, plot.max.y)],
+        Stroke::new(1.8_f32, p.amber),
+    );
+    painter.circle_filled(Pos2::new(px, plot.max.y), 3.6, p.amber);
+
+    // Mini legend & threshold note
+    let mut lx = rect.min.x + 10.0;
+    painter.circle_filled(Pos2::new(lx + 3.0, rect.min.y + 9.0), 2.8, gcol);
+    let ug = painter.layout_no_wrap("Util %".to_string(), mono(9.0), p.text_muted);
+    let uw = ug.size().x;
+    painter.galley(Pos2::new(lx + 9.0, rect.min.y + 3.0), ug, p.text_muted);
+    lx += uw + 18.0;
+    if has_vram {
+        painter.circle_filled(Pos2::new(lx + 3.0, rect.min.y + 9.0), 2.8, p.purple);
+        painter.text(
+            Pos2::new(lx + 9.0, rect.min.y + 3.0),
+            Align2::LEFT_TOP,
+            "VRAM %",
+            mono(9.0),
+            p.text_muted,
+        );
+    }
+    painter.text(
+        Pos2::new(rect.max.x - 10.0, rect.min.y + 3.5),
+        Align2::RIGHT_TOP,
+        format!("Spike ≥ {:.0}%  |  VRAM ≥ 92%", thresh),
+        mono(8.8),
+        p.text_dim,
+    );
+
+    if let Some(hover) = resp.hover_pos() {
+        if plot.contains(hover) && !resp.dragged() {
+            let h_idx = resolve_idx_at_x(hover.x);
+            let hf = &frames[h_idx];
+            let hx = plot.min.x + frame_u(hf.timestamp_ms, h_idx) * plot.width();
+            painter.line_segment(
+                [Pos2::new(hx, plot.min.y), Pos2::new(hx, plot.max.y)],
+                Stroke::new(1.0_f32, with_alpha(p.text_muted, 150)),
+            );
+            let mut parts = vec![format_time_hms(hf.timestamp_ms)];
+            if let Some(g) = hf.gpu_by_index(gpu_index) {
+                if let Some(u) = g.utilization_pct {
+                    parts.push(format!("Util {u:.1}%"));
+                }
+                if let Some(vp) = g.vram_pct() {
+                    parts.push(format!(
+                        "VRAM {:.0}% ({}/{})",
+                        vp,
+                        format_bytes(g.vram_used_bytes),
+                        format_bytes(g.vram_total_bytes)
+                    ));
+                }
+                if let Some(tc) = g.temperature_c {
+                    parts.push(format!("{tc:.0}°C"));
+                }
+            }
+            let g_spikes: Vec<String> = hf
+                .gpu_spikes
+                .iter()
+                .filter(|s| s.gpu_index == gpu_index)
+                .map(|s| s.kind.label().to_string())
+                .collect();
+            if !g_spikes.is_empty() {
+                parts.push(format!("SPIKE: {}", g_spikes.join("+")));
+            }
+            paint_inline_tooltip(
+                &painter,
+                plot,
+                Pos2::new(hx, plot.min.y + 16.0),
+                &parts.join(" · "),
+                p,
+            );
+        }
     }
 
     scrubbed

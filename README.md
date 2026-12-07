@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DaWasteh/RustyTrace/releases/latest"><img src="https://img.shields.io/badge/version-1.1.4-4da3ff?style=flat-square" alt="Version 1.1.4" /></a>
+  <a href="https://github.com/DaWasteh/RustyTrace/releases/latest"><img src="https://img.shields.io/badge/version-1.1.5-4da3ff?style=flat-square" alt="Version 1.1.5" /></a>
   <a href="https://github.com/DaWasteh/RustyTrace/actions/workflows/ci.yml"><img src="https://github.com/DaWasteh/RustyTrace/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/DaWasteh/RustyTrace/actions/workflows/release.yml"><img src="https://github.com/DaWasteh/RustyTrace/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=flat-square" alt="Platform: Windows | Linux | macOS" />
@@ -134,7 +134,7 @@ RustyTrace combines three native tools in one executable (`eframe` / `egui` — 
 - **Logarithmic Time Axis (`[ Log | Lin ]`)** — cascading 15-tier power-of-2 `LogTimeSeries` (>24 days @ 1 Hz in ~25 KB per series) compresses older samples toward the left instead of dropping them. Brief spikes are preserved via exact max-pooling and drawn as a translucent `avg..max` band.
 - **Processes (`Ctrl+5`)** — persistent `(pid, start_time)` identity, Flat / Tree (ancestor-preserving search) / Grouped views, multi-term search, CPU & RAM heat bars, per-process Threads & Handles and optional split Disk R/W (`Columns ▾`), hung-window `NOT RESPONDING` badges (Windows), right-click context menu (incl. quick `Physical Cores Only (No SMT/HT)`), CSV export, self-monitoring pill, Process Inspector drawer (Copy Details, clickable Parent PID, cross-view jumps to Connections / Traffic Graph / Services, sparklines, open sockets, End Task / End Tree with confirmation, Suspend/Resume, Priority incl. `Realtime`, **CPU Affinity & SMT** modal on Windows & Linux with grouped physical/sibling cores, `Physical Only (No SMT/HT)`, P/E-core & half-core presets, and persistent auto-apply rules in `affinity_rules.json`, Windows 11 EcoQoS Efficiency Mode, Open Folder), and **Run New Task (`Ctrl+Shift+R`)**.
 - **Performance (`Ctrl+6`)** — left sparkline strip for CPU (with `Kernel Times` red overlay, cache/socket/thread/handle boxes, and P/E-core grid with `PARKED` core indicators), Memory (stacked `In Use | Modified | Standby | Free` composition bar, committed/cached/pool stats, clickable Top Memory Consumers), per-GPU 4-quadrant engine + Dedicated & Shared VRAM charts, aggregate and per-physical-disk oscilloscopes (Windows PDH & Linux `/proc/diskstats`), network adapters, and power/thermals. Double-click any graph for Summary View (`Esc` to exit).
-- **Flight Recorder (`Ctrl+7`)** — rolling background ring buffer with automatic CPU/RAM/Network/Connection/Disk/GPU spike detection, manual bookmark markers (`Drop Marker`), logarithmic timeline scrubber, pause/rewind/step (`←`/`→`/`Space`)/jump-to-spike replay, historical process & destination snapshots, and `.rtflight.json` export & import.
+- **Flight Recorder (`Ctrl+7`)** — rolling background ring buffer with **every GPU** tracked individually and switchable between **Combined** (color-coded multi-GPU overlay with per-GPU visibility toggles and peak summary cards) and **Separate** (synchronized per-GPU Utilization % + VRAM % timeline strips with dashed spike threshold lines), automatic **per-GPU spike checks** (load threshold, sudden load bursts, and ≥ 92% VRAM spikes) alongside CPU/RAM/Network/Connection/Disk spike detection, per-GPU spike filter & navigation, manual bookmark markers (`Drop Marker`), logarithmic timeline scrubber, pause/rewind/step (`←`/`→`/`Space`)/jump-to-spike replay, historical process & destination snapshots, `.rtflight.json` export & import, and an **optional opt-in Local Documents Archive** (`<Documents>/RustyTrace/FlightRecorderArchive` on Windows/Linux/macOS) with automatic session rotation, a cross-session `spike_events.jsonl` debugging log, retention/size pruning, and non-destructive offline session replay while live capture keeps running in the background.
 - **App History** — sortable persistent per-app CPU time, peak RAM, Disk R/W, Network Tx/Rx, connections seen, and unique remote IPs, with CSV export.
 - **Services (`Ctrl+8`) & Startup Apps** — sortable async OS service listing (`Start` / `Stop` / `Restart`, clickable PID → Process, right-click menu, CSV export), **Delayed Autostart Sequence** (`startup_queue.json`) for launching apps in custom order (`▲`/`▼`) with per-app time delays (`After Previous` chaining or `From Start` offsets), initial grace wait, visual timeline preview, live countdown with `Skip Wait` / `Stop`, optional per-app CPU affinity / No-SMT on spawn, and 1-click adoption from OS startup entries (`Delay +`), plus non-destructive OS startup toggles (`StartupApproved` on Windows, XDG `.desktop` on Linux, `LaunchAgents` on macOS) with CSV export.
 - **Storage & SMART (`Ctrl+9`)** — mounted volumes, SMART/NVMe health counters, and cancellable async disk-space treemap.
@@ -177,7 +177,7 @@ Only external third-party projects and feature ideas are listed here (exact attr
 
 Stored in the platform config directory (`%APPDATA%\rustytrace\` on Windows, `~/.config/rustytrace/` on Linux, `~/Library/Application Support/rustytrace/` on macOS):
 
-- `config.toml` — general settings (theme, refresh interval, FPS, zoom scale, graph styles, Flight Recorder window, DNS/firewall options).
+- `config.toml` — general settings (theme, refresh interval, FPS, zoom scale, graph styles, Flight Recorder window, GPU spike threshold, GPU display mode, opt-in Documents archive retention/size limits, DNS/firewall options).
 - `rules.toml` — saved permanent & temporary firewall rules (atomic writes).
 - `startup_queue.json` — ordered delayed autostart application sequence, timing mode, delays, and per-app launch affinity presets (atomic writes).
 - `affinity_rules.json` — persistent per-process CPU core affinity & No-SMT auto-apply rules (atomic writes).
@@ -185,6 +185,7 @@ Stored in the platform config directory (`%APPDATA%\rustytrace\` on Windows, `~/
 - `benchmarks.json` — saved hardware benchmark results.
 - `logs/rustytrace.log` — rotating diagnostic log (`2 MiB × 3` backups).
 - `logs/crash-*.log` — panic crash reports with stack backtraces.
+- `<Documents>/RustyTrace/FlightRecorderArchive/` *(optional, opt-in)* — local Flight Recorder session archive (`sessions/*.rtflight.json`, cross-session `spike_events.jsonl` debugging log, and `index.json` cache) on Windows, Linux, and macOS.
 
 ---
 

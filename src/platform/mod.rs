@@ -1419,6 +1419,39 @@ pub fn pick_executable_file() -> Option<String> {
     )
 }
 
+/// Open a local directory in the OS file manager (Explorer / Finder / xdg-open).
+pub fn open_folder_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|e| format!("Failed to create folder: {e}"))?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch Explorer: {e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch Finder: {e}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch file manager: {e}"))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Err("Opening folders is unsupported on this OS".to_string())
+    }
+}
+
 /// Heuristic port-based encryption inference when payload is unavailable.
 pub fn infer_encryption_from_port(remote_port: u16, local_port: u16, proto: ProtocolType) -> EncryptionType {
     let p = remote_port.min(local_port);
